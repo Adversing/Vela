@@ -1,0 +1,261 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmLanguage/master/tmLanguage.schema.json",
+  "name": "Vela Assembly",
+  "scopeName": "source.vela.asm",
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#hash-shift-lines"
+    },
+    {
+      "include": "#invalid-hash-comment"
+    },
+    {
+      "include": "#sections"
+    },
+    {
+      "include": "#labels"
+    },
+    {
+      "include": "#variable-definitions"
+    },
+    {
+      "include": "#instructions"
+    },
+    {
+      "include": "#registers"
+    },
+    {
+      "include": "#immediates"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#punctuation"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.vela.asm",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.vela.asm",
+          "begin": "/\\*",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.comment.begin.vela.asm"
+            }
+          },
+          "end": "\\*/",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.comment.end.vela.asm"
+            }
+          }
+        }
+      ]
+    },
+    "invalid-hash-comment": {
+      "patterns": [
+        {
+          "name": "invalid.illegal.hash-comment.vela.asm",
+          "match": "#.*$"
+        }
+      ]
+    },
+    "hash-shift-lines": {
+      "patterns": [
+        {
+          "begin": "(?i)(?:^[ \\t]*|(?<=\\*/)[ \\t]*)(?=(?:LSL|LSR|ASR|ROR)(?:S)?(?:EQ|NE|CS|CC|MI|PL|VS|VC|HI|LS|GE|LT|GT|LE|AL|NV)?\\b)",
+          "end": "$",
+          "patterns": [
+            {
+              "include": "#shift-line-tokens"
+            }
+          ]
+        },
+        {
+          "begin": "(?i)\\b(?:LSL|LSR|ASR|ROR)\\b(?=(?:[ \\t]+|/\\*[^\\r\\n]*?\\*/)+#[ \\t]*(?:VB[ \\t]*[+-]?[01](?:_?[01])*|V[ \\t]*[+-]?[0-9](?:_?[0-9])*|[+-]?[0-9](?:_?[0-9])*)(?=[ \\t]*(?://|/\\*|$)))",
+          "beginCaptures": {
+            "0": {
+              "name": "keyword.mnemonic.vela.asm"
+            }
+          },
+          "end": "$",
+          "patterns": [
+            {
+              "include": "#shift-line-tokens"
+            }
+          ]
+        }
+      ]
+    },
+    "shift-line-tokens": {
+      "patterns": [
+        {
+          "include": "#comments"
+        },
+        {
+          "include": "#strings"
+        },
+        {
+          "name": "constant.numeric.immediate.vela.asm",
+          "match": "(?i)#[ \\t]*(?:VB[ \\t]*[+-]?[01](?:_?[01])*|V[ \\t]*[+-]?[0-9](?:_?[0-9])*|[+-]?[0-9](?:_?[0-9])*)(?=[ \\t]*(?://|/\\*|$))"
+        },
+        {
+          "include": "#invalid-hash-comment"
+        },
+        {
+          "include": "#instructions"
+        },
+        {
+          "include": "#registers"
+        },
+        {
+          "include": "#immediates"
+        },
+        {
+          "include": "#numbers"
+        },
+        {
+          "include": "#punctuation"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.vela.asm",
+          "begin": "\"",
+          "end": "\"|$",
+          "patterns": [
+            {
+              "name": "constant.character.escape.vela.asm",
+              "match": "\\\\."
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.single.vela.asm",
+          "begin": "'",
+          "end": "'|$",
+          "patterns": [
+            {
+              "name": "constant.character.escape.vela.asm",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "sections": {
+      "patterns": [
+        {
+          "name": "meta.section.vela.asm",
+          "match": "(?i)^\\s*(space|main)\\s*(:)",
+          "captures": {
+            "1": {
+              "name": "entity.name.section.vela.asm"
+            },
+            "2": {
+              "name": "punctuation.separator.section.vela.asm"
+            }
+          }
+        }
+      ]
+    },
+    "labels": {
+      "patterns": [
+        {
+          "name": "meta.label.vela.asm",
+          "match": "^\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(:)",
+          "captures": {
+            "1": {
+              "name": "entity.name.label.vela.asm"
+            },
+            "2": {
+              "name": "punctuation.separator.label.vela.asm"
+            }
+          }
+        }
+      ]
+    },
+    "variable-definitions": {
+      "patterns": [
+        {
+          "name": "variable.other.definition.vela.asm",
+          "match": "^\\s*([A-Za-z_][A-Za-z0-9_]*)(?=\\s*(?:=|:))"
+        }
+      ]
+    },
+    "instructions": {
+      "patterns": [
+        {
+          "name": "keyword.mnemonic.vela.asm",
+          "match": "(?i)\\b(?:PIXELNB|WAITKNB|SAVEM|MOVM|WAITK|PIXEL|FADD|FSUB|FMUL|FDIV|FCMP|FMOV|TEXT|MADD|PUSH|POP|WAIT|AND|EOR|SUB|RSB|ADD|MUL|DIV|ADC|SBC|RSC|TST|TEQ|CMP|CMN|ORR|SAVE|MOV|BIC|MVN|ABS|MAX|MIN|LSL|LSR|ASR|ROR|BL|B)(?:S)?(?:EQ|NE|CS|CC|MI|PL|VS|VC|HI|LS|GE|LT|GT|LE|AL|NV)?\\b"
+        }
+      ]
+    },
+    "registers": {
+      "patterns": [
+        {
+          "name": "variable.language.register.vela.asm",
+          "match": "(?i)\\b(?:R(?:1[0-5]|[0-9])|SP|LR|PC|LE|HEX)\\b"
+        }
+      ]
+    },
+    "immediates": {
+      "patterns": [
+        {
+          "name": "constant.numeric.float.vela.asm",
+          "match": "(?i)\\bF(?:[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:E[+-]?[0-9]+)?|[+-]?(?:INF|NAN))(?=$|[^A-Za-z0-9_])"
+        },
+        {
+          "name": "constant.numeric.immediate.vela.asm",
+          "match": "(?i)\\bVB[+-]?[01]+\\b"
+        },
+        {
+          "name": "constant.numeric.immediate.vela.asm",
+          "match": "(?i)\\bV[+-]?[0-9]+\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.integer.decimal.vela.asm",
+          "match": "(?<![A-Za-z0-9_])[+-]?[0-9]+\\b"
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "name": "keyword.operator.vela.asm",
+          "match": "="
+        },
+        {
+          "name": "punctuation.separator.comma.vela.asm",
+          "match": ","
+        },
+        {
+          "name": "punctuation.section.vela.asm",
+          "match": "[\\[\\]{}()]"
+        },
+        {
+          "name": "punctuation.separator.colon.vela.asm",
+          "match": ":"
+        }
+      ]
+    }
+  }
+}

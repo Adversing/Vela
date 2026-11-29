@@ -1,0 +1,489 @@
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { beforeAll, describe, expect, it } from "vitest";
+import { INITIAL, parseRawGrammar, Registry, type IGrammar } from "vscode-textmate";
+import { loadWASM, OnigScanner, OnigString } from "vscode-oniguruma";
+
+const root = resolve(process.cwd());
+
+let grammar: IGrammar;
+let asmGrammar: IGrammar;
+
+beforeAll(async () => {
+  const wasmPath = join(root, "node_modules", "vscode-oniguruma", "release", "onig.wasm");
+  const wasm = readFileSync(wasmPath);
+  await loadWASM(wasm.buffer.slice(wasm.byteOffset, wasm.byteOffset + wasm.byteLength));
+
+  const registry = new Registry({
+    onigLib: Promise.resolve({
+      createOnigScanner: (patterns) => new OnigScanner(patterns),
+      createOnigString: (text) => new OnigString(text),
+    }),
+    loadGrammar: (scopeName) => {
+      const file = scopeName === "source.vela.asm"
+        ? join(root, "syntaxes", "vela-asm.tmLanguage.json")
+        : join(root, "syntaxes", "vela.tmLanguage.json");
+      return Promise.resolve(parseRawGrammar(readFileSync(file, "utf8"), file));
+    },
+  });
+
+  const loaded = await registry.loadGrammar("source.vela");
+  if (!loaded) {
+    throw new Error("source.vela grammar failed to load");
+  }
+  grammar = loaded;
+  const loadedAsm = await registry.loadGrammar("source.vela.asm");
+  if (!loadedAsm) {
+    throw new Error("source.vela.asm grammar failed to load");
+  }
+  asmGrammar = loadedAsm;
+});
+
+describe("Vela TextMate grammar", () => {
+  it("tokenizes representative Vela constructs", () => {
+    const tokens = tokenize([
+      "module sample {",
+      "    import stdlib::types::{int, bool};",
+      "    class Box {",
+      "        [[get, set]] I16 value;",
+      "        OnAlloc(I16 initial) { value = initial; }",
+      "        I16 Read() { ret self.value; }",
+      "    }",
+      "    I16 main() {",
+      "        I16 hex = 0xFF;",
+      "        I16 hexPrefix = 0x_CA;",
+      "        I16 binPrefix = 0b_1010;",
+      "        I16 badDecimal = 1__2;",
+      "        I16 badHex = 0x__CA;",
+      "        I16 badBinary = 0b__1010;",
+      "        I16 this;",
+      "        F16 flt = 3.14e-2;",
+      "        F16 whole = 1.;",
+      "        F16 scaled = 1.e2;",
+      "        F16 big = 1_000.;",
+      "        F16 expUnderscore = 1e2_3;",
+      "        F16 fullUnderscore = 1_2e3_4;",
+      "        F16 invalid = 1._2;",
+      "        U8 ch = '\\n';",
+      "        Ptr<U8> text = \"hello\\n\";",
+      "        Ptr<U8> broken = \"unterminated",
+      "        I16 afterBroken = 1;",
+      "        ASM(",
+      "            [[in]] R0 = hex;",
+      "            [[in]] SP = hex;",
+      "            [[out]] R10 = hex;",
+      "            [[out]] R0 = hex;",
+      "        ) {",
+      "            LOAD R0, 1.",
+      "            MOV R10, V2",
+      "            MOV PC, R14",
+      "            MOV R0, \"unterminated",
+      "            ADD R0, R1",
+      "            ABS R0, R0",
+      "        }",
+      "        Print(hex);",
+      "        ret this.value;",
+      "        ret hex;",
+      "    }",
+      "}",
+      "# invalid hash comment",
+      "// slash comment",
+    ]);
+
+    expectToken(tokens, "module", "keyword.control.module.vela");
+    expectToken(tokens, "sample", "entity.name.namespace.vela");
+    expectToken(tokens, "class", "storage.type.class.vela");
+    expectToken(tokens, "Box", "entity.name.type.class.vela");
+    expectToken(tokens, "get", "entity.other.attribute-name.vela");
+    expectToken(tokens, "set", "entity.other.attribute-name.vela");
+    expectToken(tokens, "self", "variable.language.self.vela");
+    expectToken(tokens, "I16", "storage.type");
+    expectToken(tokens, "0xFF", "constant.numeric.integer.hexadecimal.vela");
+    expectToken(tokens, "0x_CA", "constant.numeric.integer.hexadecimal.vela");
+    expectToken(tokens, "0b_1010", "constant.numeric.integer.binary.vela");
+    expectNoToken(tokens, "1__2", "constant.numeric.integer.decimal.vela", "badDecimal");
+    expectNoToken(tokens, "0x__CA", "constant.numeric.integer.hexadecimal.vela", "badHex");
+    expectNoToken(tokens, "0b__1010", "constant.numeric.integer.binary.vela", "badBinary");
+    expectToken(tokens, "this", "invalid.illegal.reserved-name.vela");
+    expectNoToken(tokens, "this", "variable.other.member.vela", "I16 this;");
+    expectToken(tokens, "3.14e-2", "constant.numeric.float.vela");
+    expectToken(tokens, "1.", "constant.numeric.float.vela");
+    expectToken(tokens, "1.e2", "constant.numeric.float.vela");
+    expectToken(tokens, "1_000.", "constant.numeric.float.vela");
+    expectToken(tokens, "1e2_3", "constant.numeric.float.vela");
+    expectToken(tokens, "1_2e3_4", "constant.numeric.float.vela");
+    expectNoToken(tokens, "1.", "constant.numeric.float.vela", "1._2");
+    expectToken(tokens, "'\\n'", "string.quoted.single.vela");
+    expectScopeForTextContaining(tokens, "hello", "string.quoted.double.vela");
+    expectToken(tokens, "afterBroken", "variable.other.readwrite.vela");
+    expectToken(tokens, "R0", "variable.language.register.vela.asm");
+    expectToken(tokens, "SP", "invalid.illegal.asm-binding-register.vela");
+    expectToken(tokens, "R10", "invalid.illegal.asm-binding-register.vela");
+    expectToken(tokens, "R10", "variable.language.register.vela.asm");
+    expectToken(tokens, "PC", "variable.language.register.vela.asm");
+    expectToken(tokens, "R14", "variable.language.register.vela.asm");
+    expectToken(tokens, "V2", "constant.numeric.immediate.vela.asm");
+    expectNoToken(tokens, "1.", "constant.numeric.float.vela.asm", "LOAD R0, 1.");
+    expectNoToken(tokens, "LOAD", "keyword.mnemonic.vela.asm", "LOAD R0, 1.");
+    expectToken(tokens, "ADD", "keyword.mnemonic.vela.asm");
+    expectToken(tokens, "R1", "variable.language.register.vela.asm");
+    expectToken(tokens, "ABS", "keyword.mnemonic.vela.asm");
+    expectToken(tokens, "Print", "support.function.builtin.vela");
+    expectScopeForTextContaining(tokens, "invalid hash comment", "invalid.illegal.hash-comment.vela");
+    expectNoCommentScopeForLine(tokens, "invalid hash comment");
+    expectScopeForTextContaining(tokens, "slash comment", "comment.line.double-slash.vela");
+  });
+
+  it("scopes line, block, and documentation comments without leaking into literals", () => {
+    const tokens = tokenize([
+      "// Vela line comment",
+      "/* inline block */ I16 x = 1;",
+      "/* multiline block",
+      "   continues here */ I16 y = 2;",
+      "/* outer /* nested marker */ I16 afterFirstClose = 3;",
+      "import stdlib/* import gap */::types::{int};",
+      "[[get, /* tag gap */ set]] I16 tagged;",
+      "/*@docs",
+      "# Markdown heading",
+      "Uses **bold**, *italic*, and inline $x^2$.",
+      "*/",
+      "I16 documented() { ret 1; }",
+      "/* @docs is ordinary */ I16 ordinary() { ret 1; }",
+      "/*@docsfoo is ordinary */ I16 prefixedOrdinary() { ret 1; }",
+      'Ptr<U8> markers = "// /*@docs */ #";',
+      "U8 hash = '#';",
+      "I16 invalidHashImmediate = #5;",
+      "# legacy Vela hash comment",
+    ]);
+
+    expectScopeForTextContaining(tokens, "Vela line comment", "comment.line.double-slash.vela");
+    expectScopeForTextContaining(tokens, "inline block", "comment.block.vela");
+    expectScopeForTextContaining(tokens, "multiline block", "comment.block.vela");
+    expectScopeForTextContaining(tokens, "continues here", "comment.block.vela");
+    expectScopeForTextContaining(tokens, "nested marker", "comment.block.vela");
+    expectToken(tokens, "afterFirstClose", "variable.other.readwrite.vela");
+    expectScopeForTextContaining(tokens, "import gap", "comment.block.vela");
+    expectScopeForTextContaining(tokens, "tag gap", "comment.block.vela");
+    expectScopeForTextContaining(tokens, "Markdown heading", "comment.block.documentation.vela");
+    expectScopeForTextContaining(tokens, "inline $x^2$", "comment.block.documentation.vela");
+    expectNoScopeForLine(tokens, "Markdown heading", "invalid.illegal.hash-comment.vela");
+    expectScopeForTextContaining(tokens, "@docs is ordinary", "comment.block.vela");
+    expectNoScopeForLine(tokens, "@docs is ordinary", "comment.block.documentation.vela");
+    expectScopeForTextContaining(tokens, "@docsfoo is ordinary", "comment.block.vela");
+    expectNoScopeForLine(tokens, "@docsfoo is ordinary", "comment.block.documentation.vela");
+    expectScopeForTextContaining(tokens, "// /*@docs */ #", "string.quoted.double.vela");
+    expectScopeForTextContaining(tokens, "'#'", "string.quoted.single.vela");
+    expectNoScopeForLine(tokens, "markers =", "comment");
+    expectNoScopeForLine(tokens, "markers =", "invalid.illegal.hash-comment.vela");
+    expectNoScopeForLine(tokens, "hash =", "invalid.illegal.hash-comment.vela");
+    expectScopeForTextContaining(tokens, "#5", "invalid.illegal.hash-comment.vela");
+    expectNoScopeForLine(tokens, "invalidHashImmediate", "constant.numeric.immediate.vela.asm");
+    expectScopeForTextContaining(tokens, "legacy Vela hash comment", "invalid.illegal.hash-comment.vela");
+    expectNoCommentScopeForLine(tokens, "legacy Vela hash comment");
+  });
+
+  it("accepts hash-prefixed shift amounts but rejects other hashes inside inline ASM", () => {
+    const tokens = tokenize([
+      "module inlineAsm {",
+      "    U0 main() {",
+      "        ASM() {",
+      "            MOV R0, R1 # invalid inline hash comment",
+      "            MOV R0, #5",
+      "            LSL R0, R1, #5",
+      "            ADD R2, R3, R4, LSR # V1_0",
+      "            ADD R0, R1, R2, LSL /* gap */ #5",
+      "            SUB R3, R4, R5, ASR /* first */ /* second */ #VB +101",
+      "            /* prefix */ ROR R5, R6, #7",
+      "            /* multiline prefix",
+      "               closes here */ SUB R7, R8, R9, ASR # V2",
+      "            LSR R0, R1, #V +5",
+      "            LSL R0, R1, #V B101",
+      "            /* prefix */ MOV R0, #5",
+      "            /* prefix */ MOV R0, R1 # trailing hash text",
+      "            MOV R0, #5 // LSL #2",
+      "            /* LSL #2 */ MOV R0, #5",
+      '            MOV R0, "LSL #2" #5',
+      "            MOV R0, R1 // valid inline Vela comment",
+      "            // line comment containing #5",
+      "            /* inline ASM block",
+      "               contains #5 and continues */ ADD R0, R1",
+      '            TEXT "#5 string data"',
+      '            TEXT "unterminated #5',
+      "            # invalid after unterminated string",
+      "        }",
+      "        ret;",
+      "    }",
+      "}",
+    ]);
+
+    expectScopeForTextContaining(tokens, "invalid inline hash comment", "invalid.illegal.hash-comment.vela");
+    expectTokenOnLine(tokens, "#5", "invalid.illegal.hash-comment.vela.asm", "MOV R0, #5");
+    expectTokenOnLine(tokens, "#5", "constant.numeric.immediate.vela.asm", "LSL R0, R1, #5");
+    expectTokenOnLine(tokens, "# V1_0", "constant.numeric.immediate.vela.asm", "LSR # V1_0");
+    expectTokenOnLine(tokens, "#5", "constant.numeric.immediate.vela.asm", "LSL /* gap */ #5");
+    expectTokenOnLine(tokens, "#VB +101", "constant.numeric.immediate.vela.asm", "ASR /* first */ /* second */ #VB +101");
+    expectTokenOnLine(tokens, "#7", "constant.numeric.immediate.vela.asm", "prefix */ ROR R5, R6, #7");
+    expectTokenOnLine(tokens, "# V2", "constant.numeric.immediate.vela.asm", "closes here */ SUB R7, R8, R9, ASR # V2");
+    expectTokenOnLine(tokens, "#V +5", "constant.numeric.immediate.vela.asm", "LSR R0, R1, #V +5");
+    expectScopeForTextOnLine(tokens, "#V B101", "invalid.illegal.hash-comment.vela.asm", "LSL R0, R1, #V B101");
+    expectTokenOnLine(tokens, "#5", "invalid.illegal.hash-comment.vela.asm", "prefix */ MOV R0, #5");
+    expectScopeForTextOnLine(tokens, "trailing hash text", "invalid.illegal.hash-comment.vela.asm", "prefix */ MOV R0, R1 # trailing hash text");
+    expectTokenOnLine(tokens, "#5 // LSL #2", "invalid.illegal.hash-comment.vela.asm", "MOV R0, #5 // LSL #2");
+    expectTokenOnLine(tokens, "#5", "invalid.illegal.hash-comment.vela.asm", "LSL #2 */ MOV R0, #5");
+    expectTokenOnLine(tokens, "#5", "invalid.illegal.hash-comment.vela.asm", 'MOV R0, "LSL #2" #5');
+    expectScopeForTextContaining(tokens, "invalid after unterminated string", "invalid.illegal.hash-comment.vela.asm");
+    expectNoScopeForLine(tokens, "invalid inline hash comment", "comment.line.number-sign.vela.asm");
+    expectScopeForTextContaining(tokens, "valid inline Vela comment", "comment.line.double-slash.vela");
+    expectScopeForTextContaining(tokens, "line comment containing #5", "comment.line.double-slash.vela");
+    expectScopeForTextContaining(tokens, "inline ASM block", "comment.block.vela");
+    expectScopeForTextContaining(tokens, "contains #5 and continues", "comment.block.vela");
+    expectScopeForTextContaining(tokens, "#5 string data", "string.quoted.double.vela.asm");
+    expectNoScopeForLine(tokens, "line comment containing #5", "constant.numeric.immediate.vela.asm");
+    expectNoScopeForLine(tokens, "contains #5 and continues", "constant.numeric.immediate.vela.asm");
+    expectNoScopeForLine(tokens, "#5 string data", "constant.numeric.immediate.vela.asm");
+    expectNoScopeForLine(tokens, "#5 string data", "invalid.illegal.hash-comment.vela");
+  });
+
+  it("tokenizes language reference constructs used by real Vela projects", () => {
+    const tokens = tokenize([
+      "module advanced {",
+      "    import stdlib::{math};",
+      "    import stdlib::types::{*};",
+      "    alias Word <- Ptr<I16>;",
+      "    I16 global = 7;",
+      "    type Shape {",
+      "        skeleton I16 Area();",
+      "    }",
+      "    class Square : Shape {",
+      "        [[visible]] I16 side;",
+      "        OnFree() { }",
+      "        I16 Area() {",
+      "            ret side * side;",
+      "        }",
+      "    }",
+      "    I16 main() {",
+      "        Ptr<I16> p = &global;",
+      "        I16 y = *p;",
+      "        p[0] += 1;",
+      "        {p, p}.Touch();",
+      "        I16 bits = Cast<I16>(SizeOf(Ptr<I16>));",
+      "        ret y;",
+      "    }",
+      "}",
+    ]);
+
+    expectToken(tokens, "*", "keyword.operator.wildcard.vela");
+    expectToken(tokens, "<-", "keyword.operator.vela");
+    expectToken(tokens, "visible", "entity.other.attribute-name.vela");
+    expectToken(tokens, "skeleton", "keyword.declaration.vela");
+    expectToken(tokens, "Area", "entity.name.function.vela");
+    expectToken(tokens, "OnFree", "keyword.declaration.vela");
+    expectToken(tokens, "&", "keyword.operator.vela");
+    expectToken(tokens, "+=", "keyword.operator.vela");
+    expectToken(tokens, "Cast", "support.function.builtin.vela");
+    expectToken(tokens, "SizeOf", "support.function.builtin.vela");
+    expectToken(tokens, "global", "variable.other.readwrite.vela");
+    expectToken(tokens, "y", "variable.other.readwrite.vela");
+    expectNoToken(tokens, "global", "variable.other.member.vela", "I16 global = 7;");
+    expectNoToken(tokens, "y", "variable.other.member.vela", "I16 y = *p;");
+  });
+
+  it("marks the unsupported receiver name this as illegal", () => {
+    const tokens = tokenize([
+      "module this {",
+      "    import this::{foo};",
+      "    import pkg::{this};",
+      "    alias this <- I16;",
+      "    type this { skeleton U0 this(); }",
+      "    class this {",
+      "        I16 this;",
+      "        U0 this() { ret; }",
+      "        U0 Read(I16 value) { ret this.value; }",
+      "    }",
+      "}",
+    ]);
+
+    const illegalThisTokens = tokens.filter((token) =>
+      token.text === "this" && token.scopes.some((scope) => scope.includes("invalid.illegal.reserved-name.vela"))
+    );
+    expect(illegalThisTokens.length).toBeGreaterThanOrEqual(9);
+    expectNoToken(tokens, "this", "entity.name.namespace.vela", "module this");
+    expectNoToken(tokens, "this", "entity.name.namespace.import.vela", "import this");
+    expectNoToken(tokens, "this", "entity.name.namespace.import.vela", "import pkg::{this}");
+    expectNoToken(tokens, "this", "entity.name.type.class.vela", "class this");
+    expectNoToken(tokens, "this", "entity.name.type.alias.vela", "alias this");
+    expectNoToken(tokens, "this", "entity.name.function.vela", "U0 this()");
+    expectNoToken(tokens, "this", "variable.other.member.vela", "I16 this;");
+  });
+
+  it("tokenizes assembly comments and contextual hash-prefixed shift amounts", () => {
+    const tokens = tokenizeWithGrammar(asmGrammar, [
+      "SpAcE:",
+      "message = 'hello'",
+      "buffer: 16",
+      "MaIn:",
+      "start:",
+      "    mov le, V+12 // supported line comment",
+      "    /* supported block comment",
+      "       across lines */",
+      "    aDdNe HEX, lr, VB-101",
+      "    fadd r0, r1, F-.5e+1",
+      "    MOV R15, R14",
+      "    LOAD R0, 0x10 # invalid hash comment",
+      "    MOV R0, #5",
+      "    LSL R0, R1, #5",
+      "    ROR R2, # V1_0",
+      "    ADD R3, R4, R5, ASR #VB0_101",
+      "    ADD R0, R1, R2, LSL /* gap */ #5",
+      "    SUB R3, R4, R5, ASR /* first */ /* second */ #VB +101",
+      "    LSR R6, R7, #+5",
+      "    /* prefix */ LSL R8, R9, #10",
+      "    /* multiline prefix",
+      "       closes here */ MOV R10, R11, ROR # V1_1",
+      "    ROR R12, R13, #VB +101",
+      "    ASR R12, R13, #V B101",
+      "    /* prefix */ MOV R0, #5",
+      "    /* prefix */ MOV R0, R1 # trailing hash text",
+      "    MOV R0, #5 // LSL #2",
+      "    /* LSL #2 */ MOV R0, #5",
+      '    MOV R0, "LSL #2" #5',
+      "    # comment-like hash remains invalid",
+      "    THING R16, V2 ; not a CPU comment",
+      "    // #5 is line-comment data",
+      "    /* #V5 is block-comment data */",
+      "    TEXT \"// /* #5 string data\"",
+      "    TEXT '# char data'",
+      "    TEXT \"unterminated #5",
+      "    # invalid after unterminated string",
+    ]);
+
+    expectToken(tokens, "SpAcE", "entity.name.section.vela.asm");
+    expectToken(tokens, "MaIn", "entity.name.section.vela.asm");
+    expectToken(tokens, "start", "entity.name.label.vela.asm");
+    expectToken(tokens, "message", "variable.other.definition.vela.asm");
+    expectToken(tokens, "mov", "keyword.mnemonic.vela.asm");
+    expectToken(tokens, "aDdNe", "keyword.mnemonic.vela.asm");
+    expectToken(tokens, "fadd", "keyword.mnemonic.vela.asm");
+    for (const register of ["le", "HEX", "lr", "r0", "r1", "R15", "R14"]) {
+      expectToken(tokens, register, "variable.language.register.vela.asm");
+    }
+    expectToken(tokens, "V+12", "constant.numeric.immediate.vela.asm");
+    expectToken(tokens, "VB-101", "constant.numeric.immediate.vela.asm");
+    expectToken(tokens, "F-.5e+1", "constant.numeric.float.vela.asm");
+    expectToken(tokens, "16", "constant.numeric.integer.decimal.vela.asm");
+    expectScopeForTextContaining(tokens, "supported line comment", "comment.line.double-slash.vela.asm");
+    expectScopeForTextContaining(tokens, "supported block comment", "comment.block.vela.asm");
+    expectScopeForTextContaining(tokens, "across lines", "comment.block.vela.asm");
+    expectScopeForTextContaining(tokens, "invalid hash comment", "invalid.illegal.hash-comment.vela.asm");
+    expectTokenOnLine(tokens, "#5", "invalid.illegal.hash-comment.vela.asm", "MOV R0, #5");
+    expectTokenOnLine(tokens, "#5", "constant.numeric.immediate.vela.asm", "LSL R0, R1, #5");
+    expectTokenOnLine(tokens, "# V1_0", "constant.numeric.immediate.vela.asm", "ROR R2, # V1_0");
+    expectTokenOnLine(tokens, "#VB0_101", "constant.numeric.immediate.vela.asm", "ASR #VB0_101");
+    expectTokenOnLine(tokens, "#5", "constant.numeric.immediate.vela.asm", "LSL /* gap */ #5");
+    expectTokenOnLine(tokens, "#VB +101", "constant.numeric.immediate.vela.asm", "ASR /* first */ /* second */ #VB +101");
+    expectTokenOnLine(tokens, "#+5", "constant.numeric.immediate.vela.asm", "LSR R6, R7, #+5");
+    expectTokenOnLine(tokens, "#10", "constant.numeric.immediate.vela.asm", "prefix */ LSL R8, R9, #10");
+    expectTokenOnLine(tokens, "# V1_1", "constant.numeric.immediate.vela.asm", "closes here */ MOV R10, R11, ROR # V1_1");
+    expectTokenOnLine(tokens, "#VB +101", "constant.numeric.immediate.vela.asm", "ROR R12, R13, #VB +101");
+    expectScopeForTextOnLine(tokens, "#V B101", "invalid.illegal.hash-comment.vela.asm", "ASR R12, R13, #V B101");
+    expectTokenOnLine(tokens, "#5", "invalid.illegal.hash-comment.vela.asm", "prefix */ MOV R0, #5");
+    expectScopeForTextOnLine(tokens, "trailing hash text", "invalid.illegal.hash-comment.vela.asm", "prefix */ MOV R0, R1 # trailing hash text");
+    expectTokenOnLine(tokens, "#5 // LSL #2", "invalid.illegal.hash-comment.vela.asm", "MOV R0, #5 // LSL #2");
+    expectTokenOnLine(tokens, "#5", "invalid.illegal.hash-comment.vela.asm", "LSL #2 */ MOV R0, #5");
+    expectTokenOnLine(tokens, "#5", "invalid.illegal.hash-comment.vela.asm", 'MOV R0, "LSL #2" #5');
+    expectScopeForTextContaining(tokens, "comment-like hash remains invalid", "invalid.illegal.hash-comment.vela.asm");
+    expectScopeForTextContaining(tokens, "invalid after unterminated string", "invalid.illegal.hash-comment.vela.asm");
+    expectNoCommentScopeForLine(tokens, "invalid hash comment");
+    expectScopeForTextContaining(tokens, "#5 is line-comment data", "comment.line.double-slash.vela.asm");
+    expectScopeForTextContaining(tokens, "#V5 is block-comment data", "comment.block.vela.asm");
+    expectScopeForTextContaining(tokens, "// /* #5 string data", "string.quoted.double.vela.asm");
+    expectScopeForTextContaining(tokens, "# char data", "string.quoted.single.vela.asm");
+    expectNoScopeForLine(tokens, "#5 is line-comment data", "constant.numeric.immediate.vela.asm");
+    expectNoScopeForLine(tokens, "#V5 is block-comment data", "constant.numeric.immediate.vela.asm");
+    expectNoScopeForLine(tokens, "string data", "invalid.illegal.hash-comment.vela.asm");
+    expectNoScopeForLine(tokens, "char data", "invalid.illegal.hash-comment.vela.asm");
+    expectNoToken(tokens, "LOAD", "keyword.mnemonic.vela.asm", "LOAD R0");
+    expectNoToken(tokens, "THING", "keyword.mnemonic.vela.asm", "THING R16");
+    expectNoToken(tokens, "R16", "variable.language.register.vela.asm", "THING R16");
+    expectNoScopeForLine(tokens, "LOAD R0", "comment.line");
+    expectNoScopeForLine(tokens, "THING R16", "comment.line");
+  });
+});
+
+interface TokenSummary {
+  text: string;
+  lineText: string;
+  scopes: string[];
+}
+
+function tokenize(lines: string[]): TokenSummary[] {
+  return tokenizeWithGrammar(grammar, lines);
+}
+
+function tokenizeWithGrammar(selectedGrammar: IGrammar, lines: string[]): TokenSummary[] {
+  let ruleStack = INITIAL;
+  const result: TokenSummary[] = [];
+  for (const line of lines) {
+    const tokenized = selectedGrammar.tokenizeLine(line, ruleStack);
+    for (const token of tokenized.tokens) {
+      const text = line.slice(token.startIndex, token.endIndex);
+      if (text.trim().length > 0) {
+        result.push({ text, lineText: line, scopes: token.scopes });
+      }
+    }
+    ruleStack = tokenized.ruleStack;
+  }
+  return result;
+}
+
+function expectNoScopeForLine(tokens: TokenSummary[], lineText: string, scope: string): void {
+  const token = tokens.find((candidate) =>
+    candidate.lineText.includes(lineText) && candidate.scopes.some((item) => item.includes(scope))
+  );
+  expect(token, `Expected no ${scope} scope on ${lineText}`).toBeFalsy();
+}
+
+function expectNoCommentScopeForLine(tokens: TokenSummary[], lineText: string): void {
+  const token = tokens.find((candidate) =>
+    candidate.lineText.includes(lineText)
+    && candidate.scopes.some((scope) => scope.split(".").includes("comment"))
+  );
+  expect(token, `Expected no comment scope on ${lineText}`).toBeFalsy();
+}
+
+function expectToken(tokens: TokenSummary[], text: string, scope: string): void {
+  const token = tokens.find((candidate) => candidate.text === text && candidate.scopes.some((item) => item.includes(scope)));
+  expect(token, `Expected token ${JSON.stringify(text)} with scope ${scope}`).toBeTruthy();
+}
+
+function expectTokenOnLine(tokens: TokenSummary[], text: string, scope: string, lineText: string): void {
+  const token = tokens.find((candidate) =>
+    candidate.text === text
+    && candidate.lineText.includes(lineText)
+    && candidate.scopes.some((item) => item.includes(scope))
+  );
+  expect(token, `Expected token ${JSON.stringify(text)} with scope ${scope} from ${lineText}`).toBeTruthy();
+}
+
+function expectNoToken(tokens: TokenSummary[], text: string, scope: string, lineText: string): void {
+  const token = tokens.find((candidate) =>
+    candidate.text === text
+    && candidate.lineText.includes(lineText)
+    && candidate.scopes.some((item) => item.includes(scope))
+  );
+  expect(token, `Expected no token ${JSON.stringify(text)} with scope ${scope} from ${lineText}`).toBeFalsy();
+}
+
+function expectScopeForTextContaining(tokens: TokenSummary[], text: string, scope: string): void {
+  const token = tokens.find((candidate) => candidate.text.includes(text) && candidate.scopes.some((item) => item.includes(scope)));
+  expect(token, `Expected text containing ${JSON.stringify(text)} with scope ${scope}`).toBeTruthy();
+}
+
+function expectScopeForTextOnLine(tokens: TokenSummary[], text: string, scope: string, lineText: string): void {
+  const token = tokens.find((candidate) =>
+    candidate.text.includes(text)
+    && candidate.lineText.includes(lineText)
+    && candidate.scopes.some((item) => item.includes(scope))
+  );
+  expect(token, `Expected text containing ${JSON.stringify(text)} with scope ${scope} from ${lineText}`).toBeTruthy();
+}

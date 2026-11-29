@@ -1,0 +1,339 @@
+{
+  "name": "vela-vsc-extension",
+  "displayName": "Vela",
+  "description": "Official Visual Studio Code extension for the Vela language.",
+  "version": "0.1.3",
+  "publisher": "vela-lang",
+  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Adversing/Vela.git",
+    "directory": "external/extensions/vela-vsc-extension"
+  },
+  "engines": {
+    "vscode": "^1.91.0",
+    "node": ">=20"
+  },
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Syntax highlighting and the Vela language server remain available. Compile, assembly generation, run commands, and Vela tasks are disabled until the workspace is trusted.",
+      "restrictedConfigurations": [
+        "vela.pythonPath",
+        "vela.cpuSimulatorPath"
+      ]
+    }
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "icon": "images/icon.png",
+  "main": "./dist/src/extension.js",
+  "activationEvents": [
+    "onLanguage:vela",
+    "workspaceContains:**/*.vl",
+    "onCommand:vela.compileCurrentFile",
+    "onCommand:vela.compileWorkspaceEntry",
+    "onCommand:vela.showAssembly",
+    "onCommand:vela.runCurrentProgram",
+    "onCommand:vela.restartServer",
+    "onCommand:vela.dumpSymbolIndex",
+    "onCommand:vela.showStatus",
+    "onTaskType:vela"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "vela",
+        "aliases": [
+          "Vela",
+          "vela"
+        ],
+        "extensions": [
+          ".vl"
+        ],
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./images/vela-file-light.png",
+          "dark": "./images/vela-file-dark.png"
+        }
+      },
+      {
+        "id": "vela-asm",
+        "aliases": [
+          "Vela Assembly",
+          "vela-asm"
+        ],
+        "extensions": [
+          ".de1"
+        ],
+        "configuration": "./vela-asm-language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "vela",
+        "scopeName": "source.vela",
+        "path": "./syntaxes/vela.tmLanguage.json",
+        "embeddedLanguages": {
+          "meta.embedded.block.assembly.vela": "vela-asm"
+        }
+      },
+      {
+        "language": "vela-asm",
+        "scopeName": "source.vela.asm",
+        "path": "./syntaxes/vela-asm.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "vela",
+        "path": "./snippets/vela.code-snippets"
+      }
+    ],
+    "commands": [
+      {
+        "command": "vela.compileCurrentFile",
+        "title": "Compile Current File",
+        "category": "Vela",
+        "icon": "$(tools)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "vela.compileWorkspaceEntry",
+        "title": "Compile Workspace Entry",
+        "category": "Vela",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "vela.showAssembly",
+        "title": "Show Assembly",
+        "category": "Vela",
+        "icon": "$(code)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "vela.runCurrentProgram",
+        "title": "Run Current Program",
+        "category": "Vela",
+        "icon": "$(play)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "vela.restartServer",
+        "title": "Restart Language Server",
+        "category": "Vela"
+      },
+      {
+        "command": "vela.dumpSymbolIndex",
+        "title": "Dump Symbol Index",
+        "category": "Vela"
+      },
+      {
+        "command": "vela.showStatus",
+        "title": "Show Language and Runtime Status",
+        "category": "Vela",
+        "icon": "$(pulse)"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "vela.dumpSymbolIndex",
+          "when": "config.vela.devCommands.dumpSymbolIndex"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "vela.compileCurrentFile",
+          "when": "resourceLangId == vela && resourceScheme == file",
+          "group": "navigation@10"
+        },
+        {
+          "command": "vela.showAssembly",
+          "when": "resourceLangId == vela && resourceScheme == file",
+          "group": "navigation@11"
+        },
+        {
+          "command": "vela.runCurrentProgram",
+          "when": "resourceLangId == vela && resourceScheme == file",
+          "group": "navigation@12"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "vela.compileCurrentFile",
+          "when": "editorLangId == vela && resourceScheme == file",
+          "group": "vela@1"
+        },
+        {
+          "command": "vela.compileWorkspaceEntry",
+          "when": "editorLangId == vela && resourceScheme == file",
+          "group": "vela@2"
+        },
+        {
+          "command": "vela.showAssembly",
+          "when": "editorLangId == vela && resourceScheme == file",
+          "group": "vela@3"
+        },
+        {
+          "command": "vela.runCurrentProgram",
+          "when": "editorLangId == vela && resourceScheme == file",
+          "group": "vela@4"
+        }
+      ]
+    },
+    "taskDefinitions": [
+      {
+        "type": "vela",
+        "required": [
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "Vela action executed by the task.",
+            "enum": [
+              "compileCurrent",
+              "compileWorkspace",
+              "runCurrent"
+            ],
+            "enumDescriptions": [
+              "Compile the active file, or the optional file property.",
+              "Compile vela.workspaceEntry for the task's workspace folder.",
+              "Compile and run the active file, or the optional file property."
+            ]
+          },
+          "file": {
+            "type": "string",
+            "description": "Optional .vl file path or file URI for compileCurrent and runCurrent. Relative paths use the task's workspace folder."
+          }
+        }
+      }
+    ],
+    "configuration": {
+      "title": "Vela",
+      "properties": {
+        "vela.projectRoot": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "description": "Optional Vela project root used for workspace import resolution. Relative paths are resolved from the workspace folder."
+        },
+        "vela.stdlibPath": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "description": "Optional path to Vela's stdlib directory, or to the parent directory containing stdlib. Relative paths are resolved from the project root."
+        },
+        "vela.pythonPath": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "description": "Optional Python executable path or command name. Compile and assembly require Python 3.12+; running the CPU simulator requires Python 3.13+. Do not include arguments. When empty, Vela checks the Python extension setting, active environments, project virtual environments, and PATH."
+        },
+        "vela.requireMainDiagnostic": {
+          "type": "string",
+          "enum": [
+            "off",
+            "currentFile",
+            "workspaceEntry"
+          ],
+          "default": "off",
+          "description": "Controls whether the server reports a missing main function diagnostic."
+        },
+        "vela.workspaceEntry": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "description": "Entry .vl file, relative to the project root, used by workspace compile diagnostics and the Compile Workspace Entry command."
+        },
+        "vela.diagnostics.mode": {
+          "type": "string",
+          "enum": [
+            "openFiles",
+            "workspace"
+          ],
+          "default": "openFiles",
+          "description": "Controls whether diagnostics are computed only for open Vela files or for the full workspace."
+        },
+        "vela.inlayHints.parameterNames": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show Vela call parameter name inlay hints."
+        },
+        "vela.inlayHints.inferredTypes": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show inferred expression type inlay hints."
+        },
+        "vela.inlayHints.layout": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show class size, field offset, and method vtable slot layout hints."
+        },
+        "vela.formatting.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable document, range, and on-type formatting from the Vela language server."
+        },
+        "vela.trace.server": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable structured trace logging from the Vela language server."
+        },
+        "vela.devCommands.dumpSymbolIndex": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable the development-only Vela: Dump Symbol Index command."
+        },
+        "vela.statusBar.enabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "window",
+          "description": "Show Vela language-server and Python runtime status in the status bar."
+        },
+        "vela.cpuSimulatorPath": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "description": "Optional path to the CPU repository directory containing run.py, or directly to run.py, used by Vela: Run Current Program."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "clean": "node scripts/clean.mjs",
+    "prepare:lsp": "node scripts/prepare-lsp.mjs",
+    "build": "npm run prepare:lsp && npm run compile",
+    "compile": "npm run clean && tsc -p tsconfig.build.json",
+    "lint": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && vitest run",
+    "package:check": "npm run build && vsce ls --tree",
+    "package:vsix": "vsce package",
+    "vscode:prepublish": "npm run build"
+  },
+  "dependencies": {
+    "mathjax": "4.1.3",
+    "vscode-languageclient": "^10.1.0",
+    "vscode-languageserver": "^10.1.0",
+    "vscode-languageserver-textdocument": "^1.0.13"
+  },
+  "overrides": {
+    "minimatch": "10.2.6",
+    "brace-expansion": "5.0.9"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.29",
+    "@types/vscode": "1.91.0",
+    "@vscode/vsce": "3.9.2",
+    "typescript": "^5.8.3",
+    "vitest": "^4.1.10",
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.2.0"
+  }
+}

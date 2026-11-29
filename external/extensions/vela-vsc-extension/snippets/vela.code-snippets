@@ -1,0 +1,185 @@
+{
+  "module": {
+    "prefix": "module",
+    "body": [
+      "module ${1:name} {",
+      "    $0",
+      "}"
+    ],
+    "description": "Create a Vela module"
+  },
+  "main": {
+    "prefix": "main",
+    "body": [
+      "U0 main() {",
+      "    $0",
+      "    ret;",
+      "}"
+    ],
+    "description": "Create a U0 main function"
+  },
+  "import": {
+    "prefix": "import",
+    "body": "import ${1:pkg}::{${2:mod}};",
+    "description": "Import a Vela module"
+  },
+  "import stdlib": {
+    "prefix": "importstd",
+    "body": "import stdlib::types::{${1:int}};",
+    "description": "Import a standard library module"
+  },
+  "alias": {
+    "prefix": "alias",
+    "body": "alias ${1:Name} <- ${2:I16};",
+    "description": "Create a type alias"
+  },
+  "function": {
+    "prefix": "fn",
+    "body": [
+      "${1:I16} ${2:name}(${3:I16 value}) {",
+      "    ${0:ret value;}",
+      "}"
+    ],
+    "description": "Create a Vela function or method"
+  },
+  "ret": {
+    "prefix": "ret",
+    "body": "ret${1: value};",
+    "description": "Return from a function"
+  },
+  "if": {
+    "prefix": "if",
+    "body": [
+      "if (${1:condition}) {",
+      "    $0",
+      "}"
+    ],
+    "description": "Create an if statement"
+  },
+  "ifelse": {
+    "prefix": "ifelse",
+    "body": [
+      "if (${1:condition}) {",
+      "    $2",
+      "} else {",
+      "    $0",
+      "}"
+    ],
+    "description": "Create an if/else statement"
+  },
+  "while": {
+    "prefix": "while",
+    "body": [
+      "while (${1:condition}) {",
+      "    $0",
+      "}"
+    ],
+    "description": "Create a while loop"
+  },
+  "for": {
+    "prefix": "for",
+    "body": [
+      "for (I16 ${1:i} = 0; ${1:i} < ${2:limit}; ${1:i}++) {",
+      "    $0",
+      "}"
+    ],
+    "description": "Create a counted for loop"
+  },
+  "class": {
+    "prefix": "class",
+    "body": [
+      "class ${1:Name} {",
+      "    $0",
+      "}"
+    ],
+    "description": "Create a Vela class"
+  },
+  "class extends": {
+    "prefix": "classext",
+    "body": [
+      "class ${1:Name} : ${2:Parent} {",
+      "    $0",
+      "}"
+    ],
+    "description": "Create a class with a parent class or type"
+  },
+  "OnAlloc": {
+    "prefix": "onalloc",
+    "body": [
+      "OnAlloc(${1:I16 value}) {",
+      "    $0",
+      "}"
+    ],
+    "description": "Create an OnAlloc lifecycle method"
+  },
+  "OnFree": {
+    "prefix": "onfree",
+    "body": [
+      "OnFree() {",
+      "    $0",
+      "}"
+    ],
+    "description": "Create an OnFree lifecycle method"
+  },
+  "field get set": {
+    "prefix": "field",
+    "body": "[[get, set]] ${1:I16} ${2:value};",
+    "description": "Create a field with generated get/set accessors"
+  },
+  "type with skeleton": {
+    "prefix": "type",
+    "body": [
+      "type ${1:Name} {",
+      "    skeleton ${2:U0} ${3:method}(${4});",
+      "}"
+    ],
+    "description": "Create a Vela type with a skeleton method"
+  },
+  "skeleton": {
+    "prefix": "skeleton",
+    "body": "skeleton ${1:U0} ${2:method}(${3});",
+    "description": "Create a skeleton method declaration"
+  },
+  "Init": {
+    "prefix": "init",
+    "body": "Init<${1:Class}>(${2:name: value})",
+    "description": "Initialize a Vela class instance"
+  },
+  "Malloc": {
+    "prefix": "malloc",
+    "body": "Cast<Ptr<${1:U8}>>(Malloc(${2:size}))",
+    "description": "Allocate memory and cast the pointer"
+  },
+  "Free": {
+    "prefix": "free",
+    "body": "Free(${1:value});",
+    "description": "Free a pointer or class value"
+  },
+  "SizeOf": {
+    "prefix": "sizeof",
+    "body": "SizeOf(${1:I16})",
+    "description": "Get the size of a Vela type"
+  },
+  "Cast": {
+    "prefix": "cast",
+    "body": "Cast<${1:I16}>(${2:value})",
+    "description": "Cast a Vela expression"
+  },
+  "Print": {
+    "prefix": "print",
+    "body": "Print(${1:value});",
+    "description": "Print a value"
+  },
+  "ASM": {
+    "prefix": "asm",
+    "body": [
+      "ASM(",
+      "    [[in]] R0 = ${1:input};",
+      "    [[out]] R0 = ${2:output};",
+      ") {",
+      "    ${0:MOV R0, R0}",
+      "}"
+    ],
+    "description": "Create an inline ASM block with input and output bindings"
+  }
+}

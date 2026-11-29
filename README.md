@@ -1,4 +1,8 @@
-# Vela ⛵️
+<p align="center">
+  <img src="assets/vela-logo.png" width="180" alt="Vela language logo">
+</p>
+
+<h1 align="center">Vela</h1>
 
 **Vela** is a statically-typed, compiled programming language targeting a custom 16-bit ARM-like CPU architecture. It is a companion project to the [DE1 CPU ISA](https://github.com/tonnoBelloSnello/CPU) - Vela compiles `.vl` source files into `.de1` assembly that the CPU's encoder assembles into machine code for simulation on the Verilog hardware model.
 

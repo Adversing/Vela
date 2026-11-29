@@ -7,12 +7,14 @@ import {
   CompletionItem,
   CompletionItemKind,
   Diagnostic,
+  DiagnosticSeverity,
   DocumentHighlight,
   DocumentHighlightKind,
   DocumentLink,
   DocumentSymbol,
   FoldingRange,
   FoldingRangeKind,
+  FormattingOptions,
   Hover,
   InlayHint,
   InlayHintKind,
@@ -30,7 +32,6 @@ import {
   SemanticTokens,
   SemanticTokensBuilder,
   SignatureHelp,
-  SignatureInformation,
   SymbolInformation,
   SymbolKind,
   TextDocumentEdit,
@@ -43,30 +44,42 @@ import {
   ASM_REGISTER_NAMES,
   ASM_TAG_NAMES,
   AddressOfExprNode,
+  AliasDeclNode,
+  AssignmentStmtNode,
   AsmBlockNode,
   AsmBindingNode,
   BUILTIN_NAMES,
   KEYWORD_NAMES,
+  MODULE_TAG_NAMES,
   PRIMITIVE_NAMES,
   TAG_NAMES,
   BaseNode,
   BlockStmtNode,
+  BinaryExprNode,
   CallExprNode,
   ClassDeclNode,
   CastExprNode,
   DeclNode,
   DerefExprNode,
   ExprNode,
+  ExprStmtNode,
   FieldAccessExprNode,
+  ForStmtNode,
   FreeStmtNode,
   FunctionDeclNode,
+  IfStmtNode,
   ImportDeclNode,
   InitExprNode,
+  IndexExprNode,
   MallocExprNode,
   MethodCallExprNode,
   ModuleDeclNode,
+  MultiDispatchExprNode,
+  ParamDeclNode,
   ParseResult,
   PrintStmtNode,
+  PtrTypeNode,
+  ReturnStmtNode,
   SizeOfExprNode,
   StmtNode,
   Token,
@@ -78,15 +91,20 @@ import {
   VelaRange,
   VelaSymbol,
   VelaType,
+  WhileStmtNode,
   containsOffset,
+  containsOffsetAtCaret,
   lspPosition,
   lspPositionToOffset,
   lspRange,
-  markdown,
   offsetToVelaPosition,
+  rangeLength,
+  sourceTypeToString,
   typeToString,
 } from "../vela/model.js";
 import { FileState, WorkspaceIndex } from "../workspace/workspaceIndex.js";
+import { documentationMarkdown } from "./documentation.js";
+import { moduleNeedsCanonicalBool } from "../vela/booleanSemantics.js";
 
 export const semanticTokenTypes = [
   SemanticTokenTypes.namespace,
@@ -115,11 +133,15 @@ export const semanticTokenModifiers = [
   SemanticTokenModifiers.defaultLibrary,
 ];
 
-const RESERVED_LITERAL_NAMES = ["true", "false", "null"] as const;
+const RESERVED_LITERAL_NAMES = ["null"] as const;
 export const BUILTIN_VIRTUAL_URI = "vela-builtin:/builtins.vl";
 
+function isLifecycleName(name: string): name is "OnAlloc" | "OnFree" {
+  return name === "OnAlloc" || name === "OnFree";
+}
+
 const BUILTIN_DEFINITION_SIGNATURES: Record<string, string> = {
-  Malloc: "Malloc(I16 size) -> Ptr<U0>",
+  Malloc: "Malloc(integer-size) -> Ptr<U0>",
   Free: "Free(Ptr<T> value) -> U0",
   Init: "Init<Class>(name: value, ...) -> Ptr<Class>",
   SizeOf: "SizeOf(Type) -> U16",
@@ -141,40 +163,49 @@ export function completions(index: WorkspaceIndex, uri: string, position: { line
     return [];
   }
   const offset = lspPositionToOffset(state.text, position);
-  const token = tokenBefore(state.parse.allTokens, offset);
   const importDecl = findImportAt(state.parse, offset);
   if (importDecl) {
-    return importCompletions(index, state.parse.allTokens, importDecl, offset);
+    return finalizeCompletions(importCompletions(index, state.parse.allTokens, importDecl, offset));
   }
   const initExpr = innermostNodeAt<InitExprNode>(state.parse.program, offset, "InitExpr");
   if (initExpr && offset > initExpr.classNameRange.end.offset) {
     const context = initNamedArgContext(state.parse.allTokens, initExpr, offset);
     if (context) {
-      return initNamedArgCompletions(index, state, initExpr, context.activeName);
+      return finalizeCompletions(initNamedArgCompletions(index, state, initExpr, context.activeName));
     }
   }
   if (insideTag(state.parse.allTokens, offset)) {
     const inAsm = nodesAtOffset(state.parse.program, offset).some((node) => node.kind === "AsmBlock");
-    return (inAsm ? ASM_TAG_NAMES : TAG_NAMES).map((label) => tagCompletion(label, inAsm));
+    const inClass = nodesAtOffset(state.parse.program, offset).some((node) => node.kind === "ClassDecl");
+    return finalizeCompletions((inAsm ? ASM_TAG_NAMES : inClass ? TAG_NAMES : MODULE_TAG_NAMES).map((label) => tagCompletion(label, inAsm)));
   }
   const memberDotOffset = memberCompletionDotOffset(state.parse.allTokens, offset);
   if (memberDotOffset !== undefined) {
-    return memberCompletions(index, state, memberDotOffset);
+    return finalizeCompletions(memberCompletions(index, state, memberDotOffset));
   }
   if (nodesAtOffset(state.parse.program, offset).some((node) => node.kind === "AsmBlock")) {
-    return [
+    return finalizeCompletions([
       ...ASM_REGISTER_NAMES.map(asmRegisterCompletion),
       ...visibleValueCompletions(index, state, offset),
-    ];
+    ]);
   }
+  if (isParentTypeCompletionContext(state, offset)) {
+    return finalizeCompletions(typeContextCompletions(index, state, offset));
+  }
+  const scope = completionScopeAtOffset(state, offset);
+  const declarationScope = scope === "module" || scope === "class" || scope === "type" || scope === "signature";
   const items: CompletionItem[] = [
     ...classBodyCompletions(index, state, offset),
-    ...KEYWORD_NAMES.map(keywordCompletion),
-    ...PRIMITIVE_NAMES.map(primitiveCompletion),
-    ...BUILTIN_NAMES.map(builtinCompletion),
-    ...visibleSymbolCompletions(index, state, offset),
+    ...keywordsForCompletionScope(scope).map(keywordCompletion),
+    ...(scope === "document" ? [] : PRIMITIVE_NAMES.map(primitiveCompletion)),
+    ...(scope === "statement" ? BUILTIN_NAMES.map(builtinCompletion) : []),
+    ...(scope === "statement"
+      ? visibleSymbolCompletions(index, state, offset)
+      : declarationScope
+        ? visibleTypeSymbolCompletions(index, state, offset)
+        : []),
   ];
-  return dedupeCompletions(items);
+  return finalizeCompletions(items);
 }
 
 export function hover(index: WorkspaceIndex, uri: string, position: { line: number; character: number }): Hover | null {
@@ -184,34 +215,34 @@ export function hover(index: WorkspaceIndex, uri: string, position: { line: numb
     const importTarget = importTargetsAtOffset(index, state, offset!);
     if (importTarget && importTarget.targets.length > 0) {
       return {
-        contents: markdown(importTargetMarkdown(importTarget.targets)),
+        contents: documentationMarkdown(importTargetMarkdown(importTarget.targets)),
         range: lspRange(importTarget.range),
       };
     }
   }
-  const token = state && offset !== undefined ? tokenAtOffset(state.parse.allTokens, offset) : index.tokenAt(uri, position);
+  const token = state && offset !== undefined ? navigationTokenAtOffset(state.parse.allTokens, offset) : index.tokenAt(uri, position);
   if (!token) {
     return null;
   }
   if (BUILTIN_NAMES.includes(token.value as (typeof BUILTIN_NAMES)[number])) {
-    return { contents: markdown(builtinMarkdown(token.value)), range: lspRange(token.range) };
+    return { contents: documentationMarkdown(builtinMarkdown(token.value)), range: lspRange(token.range) };
   }
   const asmHover = state ? asmHoverForToken(state, token) : undefined;
   if (asmHover) {
-    return { contents: markdown(asmHover), range: lspRange(token.range) };
+    return { contents: documentationMarkdown(asmHover), range: lspRange(token.range) };
   }
   if (isSymbolHoverToken(token)) {
     const symbols = symbolsAtPosition(index, uri, position);
     if (symbols.length > 0) {
-      return { contents: markdown(symbolHoverMarkdown(index, symbols)), range: lspRange(token.range) };
+      return { contents: documentationMarkdown(symbolHoverMarkdown(index, symbols)), range: lspRange(token.range) };
     }
   }
   const expressionType = state ? expressionTypeAtOffset(state, offset ?? token.range.start.offset) : undefined;
   if (expressionType) {
-    return { contents: markdown(`\`${typeToString(expressionType.type)}\``), range: lspRange(expressionType.range) };
+    return { contents: documentationMarkdown(`\`${typeToString(expressionType.type)}\``), range: lspRange(expressionType.range) };
   }
   if (token.kind === TokenKind.IntLiteral || token.kind === TokenKind.FloatLiteral || token.kind === TokenKind.CharLiteral || token.kind === TokenKind.StringLiteral) {
-    return { contents: markdown(`\`${literalType(token)}\``), range: lspRange(token.range) };
+    return { contents: documentationMarkdown(`\`${literalType(token)}\``), range: lspRange(token.range) };
   }
   return null;
 }
@@ -229,7 +260,7 @@ export function signatureHelp(index: WorkspaceIndex, uri: string, position: { li
       return {
         signatures: [signature.info],
         activeSignature: 0,
-        activeParameter: boundedActiveParameter(signature.params, state.parse.allTokens, call.openParenOffset, offset),
+        activeParameter: activeParameterForCall(call.node, signature.params, state.parse.allTokens, call.openParenOffset, offset),
       };
     }
   }
@@ -250,16 +281,24 @@ export function definition(index: WorkspaceIndex, uri: string, position: { line:
   if (state) {
     const importTarget = importTargetsAtOffset(index, state, offset!);
     if (importTarget && importTarget.targets.length > 0) {
-      return importTarget.targets.map((target) => Location.create(target.uri, lspRange(target.parse.program.modules[0]?.nameRange ?? target.parse.program.range)));
+      return importTarget.targets.map((target) => Location.create(navigationUri(index, target.uri), lspRange(target.parse.program.modules[0]?.nameRange ?? target.parse.program.range)));
     }
-    const token = tokenAtOffset(state.parse.allTokens, offset!);
+    const token = navigationTokenAtOffset(state.parse.allTokens, offset!);
     if (token && BUILTIN_NAMES.includes(token.value as (typeof BUILTIN_NAMES)[number])) {
       const location = builtinDefinitionLocation(token.value);
       return location ? [location] : [];
     }
   }
   const symbols = symbolsAtPosition(index, uri, position);
-  return symbols.map((symbol) => Location.create(symbol.uri, lspRange(symbol.selectionRange)));
+  return symbols.map((symbol) => symbolLocation(index, symbol));
+}
+
+function navigationUri(index: WorkspaceIndex, uri: string): string {
+  return index.stdlibVirtualUriForUri(uri) ?? uri;
+}
+
+function symbolLocation(index: WorkspaceIndex, symbol: VelaSymbol): Location {
+  return Location.create(navigationUri(index, symbol.uri), lspRange(symbol.selectionRange));
 }
 
 export function declaration(index: WorkspaceIndex, uri: string, position: { line: number; character: number }): Location[] {
@@ -268,11 +307,11 @@ export function declaration(index: WorkspaceIndex, uri: string, position: { line
 }
 
 export function typeDefinition(index: WorkspaceIndex, uri: string, position: { line: number; character: number }): Location[] {
-  const symbol = index.findSymbolAt(uri, position);
+  const symbol = symbolsAtPosition(index, uri, position)[0];
   if (symbol) {
     const declaredType = declaredTypeSymbol(index, uri, symbol, position);
     if (declaredType) {
-      return [Location.create(declaredType.uri, lspRange(declaredType.selectionRange))];
+      return [symbolLocation(index, declaredType)];
     }
     const typeName = symbol.type.kind === "ptr" && symbol.type.inner.kind === "class"
       ? symbol.type.inner.name
@@ -283,13 +322,15 @@ export function typeDefinition(index: WorkspaceIndex, uri: string, position: { l
       return [];
     }
     const typeSymbol = typeSymbolByName(index, uri, typeName, position);
-    return typeSymbol ? [Location.create(typeSymbol.uri, lspRange(typeSymbol.selectionRange))] : [];
+    return typeSymbol ? [symbolLocation(index, typeSymbol)] : [];
   }
-  const token = index.tokenAt(uri, position);
+  const state = index.get(uri);
+  const offset = state ? lspPositionToOffset(state.text, position) : undefined;
+  const token = state && offset !== undefined ? navigationTokenAtOffset(state.parse.allTokens, offset) : index.tokenAt(uri, position);
   if (token?.kind === TokenKind.Identifier) {
     const tokenTypeSymbol = typeSymbolByName(index, uri, token.value, position);
     if (tokenTypeSymbol) {
-      return [Location.create(tokenTypeSymbol.uri, lspRange(tokenTypeSymbol.selectionRange))];
+      return [symbolLocation(index, tokenTypeSymbol)];
     }
   }
   return [];
@@ -302,16 +343,16 @@ export function implementation(index: WorkspaceIndex, uri: string, position: { l
       .allSymbols()
       .filter((candidate) => candidate.kind === "class" && parentIsSymbol(index, candidate, typeMethod.typeSymbol))
       .flatMap((cls) => methodSymbolsForClassSymbol(index, cls).filter((candidate) => candidate.name === typeMethod.method.name))
-      .map((candidate) => Location.create(candidate.uri, lspRange(candidate.selectionRange)));
+      .map((candidate) => symbolLocation(index, candidate));
   }
-  const symbol = index.findSymbolAt(uri, position);
+  const symbol = symbolsAtPosition(index, uri, position)[0];
   if (!symbol || !["class", "type"].includes(symbol.kind)) {
     return [];
   }
   return index
     .allSymbols()
     .filter((candidate) => candidate.kind === "class" && parentIsSymbol(index, candidate, symbol))
-    .map((candidate) => Location.create(candidate.uri, lspRange(candidate.selectionRange)));
+    .map((candidate) => symbolLocation(index, candidate));
 }
 
 function declaredTypeSymbol(index: WorkspaceIndex, uri: string, symbol: VelaSymbol, position?: { line: number; character: number }): VelaSymbol | undefined {
@@ -365,8 +406,9 @@ function typeMethodAtPosition(index: WorkspaceIndex, uri: string, position: { li
     return undefined;
   }
   const offset = lspPositionToOffset(state.text, position);
+  const probeOffset = navigationProbeOffset(state, offset);
   for (const node of allNodes(state.parse.program).filter((candidate): candidate is TypeDeclNode => candidate.kind === "TypeDecl")) {
-    const method = node.methods.find((candidate) => containsOffset(candidate.nameRange, offset));
+    const method = node.methods.find((candidate) => containsOffset(candidate.nameRange, probeOffset));
     const typeSymbol = method
       ? state.analysis.symbols.find((symbol) =>
         symbol.kind === "type"
@@ -392,11 +434,11 @@ function declarationTargets(index: WorkspaceIndex, symbol: VelaSymbol): Location
   }
   if (parent.kind === "type" && parent.decl?.kind === "TypeDecl") {
     const method = parent.decl.methods.find((candidate) => candidate.name === symbol.name);
-    return method ? [Location.create(parent.uri, lspRange(method.nameRange))] : [];
+    return method ? [Location.create(navigationUri(index, parent.uri), lspRange(method.nameRange))] : [];
   }
   if (parent.kind === "class") {
     const method = methodSymbolInHierarchy(index, parent, symbol.name);
-    return method ? [Location.create(method.uri, lspRange(method.selectionRange))] : [];
+    return method ? [symbolLocation(index, method)] : [];
   }
   return [];
 }
@@ -427,7 +469,7 @@ export function references(index: WorkspaceIndex, uri: string, position: { line:
   const locations = symbolsAtPosition(index, uri, position)
     .flatMap((symbol) => referenceSymbolsForSymbol(index, symbol))
     .flatMap((symbol) => index.referencesFor(symbol.id, includeDeclaration))
-    .map((ref) => Location.create(ref.uri, lspRange(ref.range)));
+    .map((ref) => Location.create(navigationUri(index, ref.uri), lspRange(ref.range)));
   const seen = new Set<string>();
   return locations.filter((location) => {
     const key = `${location.uri}:${location.range.start.line}:${location.range.start.character}:${location.range.end.line}:${location.range.end.character}`;
@@ -446,8 +488,9 @@ function symbolsAtPosition(index: WorkspaceIndex, uri: string, position: { line:
     return symbol ? [symbol] : [];
   }
   const offset = lspPositionToOffset(state.text, position);
+  const probeOffset = navigationProbeOffset(state, offset);
   const symbols = new Map<string, VelaSymbol>();
-  for (const ref of state.analysis.references.filter((item) => containsOffset(item.range, offset))) {
+  for (const ref of state.analysis.references.filter((item) => item.uri === state.uri && containsOffset(item.range, probeOffset))) {
     const symbol = index.symbolById(ref.symbolId);
     if (symbol) {
       symbols.set(symbol.id, symbol);
@@ -456,39 +499,66 @@ function symbolsAtPosition(index: WorkspaceIndex, uri: string, position: { line:
   if (symbols.size > 0) {
     return [...symbols.values()];
   }
-  const symbol = index.findSymbolAt(uri, position);
+  const probePosition = lspPosition(offsetToVelaPosition(state.text, probeOffset));
+  const symbol = index.findSymbolAt(uri, probePosition);
   return symbol ? [symbol] : [];
 }
 
 export function highlights(index: WorkspaceIndex, uri: string, position: { line: number; character: number }): DocumentHighlight[] {
-  const highlights = symbolsAtPosition(index, uri, position)
+  const state = index.get(uri);
+  const currentUri = state?.uri ?? uri;
+  const candidates = symbolsAtPosition(index, uri, position)
     .flatMap((symbol) => referenceSymbolsForSymbol(index, symbol))
     .flatMap((symbol) => index.referencesFor(symbol.id, true))
-    .filter((ref) => ref.uri === uri)
+    .filter((ref) => ref.uri === currentUri)
     .map((ref) => DocumentHighlight.create(lspRange(ref.range), ref.write ? DocumentHighlightKind.Write : DocumentHighlightKind.Read));
-  const seen = new Set<string>();
-  return highlights.filter((highlight) => {
-    const key = `${highlight.range.start.line}:${highlight.range.start.character}:${highlight.range.end.line}:${highlight.range.end.character}:${highlight.kind ?? ""}`;
-    if (seen.has(key)) {
-      return false;
+  const byRange = new Map<string, DocumentHighlight>();
+  for (const highlight of candidates) {
+    const key = `${highlight.range.start.line}:${highlight.range.start.character}:${highlight.range.end.line}:${highlight.range.end.character}`;
+    const existing = byRange.get(key);
+    if (!existing || highlight.kind === DocumentHighlightKind.Write) {
+      byRange.set(key, highlight);
     }
-    seen.add(key);
-    return true;
-  });
+  }
+  return [...byRange.values()];
 }
 
 export function documentSymbols(state: FileState): DocumentSymbol[] {
   return state.parse.program.modules.map(moduleSymbol);
 }
 
-export function workspaceSymbols(index: WorkspaceIndex, query: string): SymbolInformation[] {
-  return matchingWorkspaceSymbols(index, query)
-    .map((symbol) => SymbolInformation.create(symbol.name, lspSymbolKind(symbol.kind), lspRange(symbol.selectionRange), symbol.uri, workspaceSymbolContainer(symbol)));
+export function workspaceSymbols(index: WorkspaceIndex, query: string, cancelled: () => boolean = () => false): SymbolInformation[] {
+  return matchingWorkspaceSymbols(index, query, cancelled)
+    .map((symbol) => SymbolInformation.create(symbol.name, lspSymbolKind(symbol.kind), lspRange(symbol.selectionRange), navigationUri(index, symbol.uri), workspaceSymbolContainer(symbol)));
 }
 
-export function resolvableWorkspaceSymbols(index: WorkspaceIndex, query: string): WorkspaceSymbol[] {
-  return matchingWorkspaceSymbols(index, query)
-    .map((symbol) => workspaceSymbolFor(symbol, false));
+export function resolvableWorkspaceSymbols(index: WorkspaceIndex, query: string, cancelled: () => boolean = () => false): WorkspaceSymbol[] {
+  return matchingWorkspaceSymbols(index, query, cancelled)
+    .map((symbol) => workspaceSymbolFor(index, symbol, false));
+}
+
+export async function workspaceSymbolsCooperative(
+  index: WorkspaceIndex,
+  query: string,
+  resolvable: boolean,
+  cancelled: () => boolean,
+): Promise<SymbolInformation[] | WorkspaceSymbol[]> {
+  const symbols = await matchingWorkspaceSymbolsCooperative(index, query, cancelled);
+  if (cancelled()) {
+    return [];
+  }
+  const result: (SymbolInformation | WorkspaceSymbol)[] = [];
+  for (let offset = 0; offset < symbols.length; offset += 256) {
+    if (!await continueWorkspaceSymbolTurn(cancelled)) {
+      return [];
+    }
+    for (const symbol of symbols.slice(offset, offset + 256)) {
+      result.push(resolvable
+        ? workspaceSymbolFor(index, symbol, false)
+        : SymbolInformation.create(symbol.name, lspSymbolKind(symbol.kind), lspRange(symbol.selectionRange), navigationUri(index, symbol.uri), workspaceSymbolContainer(symbol)));
+    }
+  }
+  return result as SymbolInformation[] | WorkspaceSymbol[];
 }
 
 export function resolveWorkspaceSymbol(index: WorkspaceIndex, item: WorkspaceSymbol): WorkspaceSymbol {
@@ -499,22 +569,59 @@ export function resolveWorkspaceSymbol(index: WorkspaceIndex, item: WorkspaceSym
   if (!symbol) {
     return item;
   }
-  const resolved = workspaceSymbolFor(symbol, true);
+  const resolved = workspaceSymbolFor(index, symbol, true);
   return { ...resolved, data: item.data ?? resolved.data };
 }
 
-function matchingWorkspaceSymbols(index: WorkspaceIndex, query: string): VelaSymbol[] {
+function matchingWorkspaceSymbols(index: WorkspaceIndex, query: string, cancelled: () => boolean): VelaSymbol[] {
   const lowered = query.trim().toLowerCase();
-  return index
-    .allSymbols()
-    .filter((symbol) => !lowered || symbol.name.toLowerCase().includes(lowered))
-    .filter((symbol) => !["local", "param"].includes(symbol.kind))
-    .sort((left, right) =>
+  const matches: VelaSymbol[] = [];
+  for (const symbol of index.allSymbols()) {
+    if (cancelled()) {
+      return [];
+    }
+    if ((!lowered || symbol.name.toLowerCase().includes(lowered)) && !["local", "param"].includes(symbol.kind)) {
+      matches.push(symbol);
+    }
+  }
+  return matches.sort((left, right) =>
       workspaceSymbolRank(left, lowered) - workspaceSymbolRank(right, lowered)
       || Number(Boolean(left.defaultLibrary)) - Number(Boolean(right.defaultLibrary))
       || left.name.localeCompare(right.name)
       || (left.className ?? left.moduleName ?? "").localeCompare(right.className ?? right.moduleName ?? "")
       || left.uri.localeCompare(right.uri));
+}
+
+async function matchingWorkspaceSymbolsCooperative(index: WorkspaceIndex, query: string, cancelled: () => boolean): Promise<VelaSymbol[]> {
+  const lowered = query.trim().toLowerCase();
+  const symbols = index.allSymbols();
+  const matches: VelaSymbol[] = [];
+  for (let offset = 0; offset < symbols.length; offset += 256) {
+    if (!await continueWorkspaceSymbolTurn(cancelled)) {
+      return [];
+    }
+    for (const symbol of symbols.slice(offset, offset + 256)) {
+      if ((!lowered || symbol.name.toLowerCase().includes(lowered)) && !["local", "param"].includes(symbol.kind)) {
+        matches.push(symbol);
+      }
+    }
+  }
+  if (cancelled()) {
+    return [];
+  }
+  return matches.sort((left, right) =>
+    workspaceSymbolRank(left, lowered) - workspaceSymbolRank(right, lowered)
+    || Number(Boolean(left.defaultLibrary)) - Number(Boolean(right.defaultLibrary))
+    || left.name.localeCompare(right.name)
+    || (left.className ?? left.moduleName ?? "").localeCompare(right.className ?? right.moduleName ?? "")
+    || left.uri.localeCompare(right.uri));
+}
+
+function continueWorkspaceSymbolTurn(cancelled: () => boolean): Promise<boolean> {
+  if (cancelled()) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolvePromise) => setImmediate(() => resolvePromise(!cancelled())));
 }
 
 function workspaceSymbolRank(symbol: VelaSymbol, loweredQuery: string): number {
@@ -528,12 +635,13 @@ function workspaceSymbolRank(symbol: VelaSymbol, loweredQuery: string): number {
   return loweredName.startsWith(loweredQuery) ? 1 : 2;
 }
 
-function workspaceSymbolFor(symbol: VelaSymbol, resolved: boolean): WorkspaceSymbol {
+function workspaceSymbolFor(index: WorkspaceIndex, symbol: VelaSymbol, resolved: boolean): WorkspaceSymbol {
+  const uri = navigationUri(index, symbol.uri);
   return {
     name: symbol.name,
     kind: lspSymbolKind(symbol.kind),
     containerName: workspaceSymbolContainer(symbol),
-    location: resolved ? Location.create(symbol.uri, lspRange(symbol.selectionRange)) : { uri: symbol.uri },
+    location: resolved ? Location.create(uri, lspRange(symbol.selectionRange)) : { uri },
     data: { symbolId: symbol.id },
   };
 }
@@ -548,7 +656,7 @@ function workspaceSymbolData(item: WorkspaceSymbol): { symbolId?: string } | und
 }
 
 function workspaceSymbolFallback(index: WorkspaceIndex, item: WorkspaceSymbol): VelaSymbol | undefined {
-  const uri = typeof item.location?.uri === "string" ? item.location.uri : undefined;
+  const uri = typeof item.location?.uri === "string" ? index.canonicalUri(item.location.uri) : undefined;
   return index.allSymbols().find((symbol) =>
     symbol.name === item.name
     && lspSymbolKind(symbol.kind) === item.kind
@@ -608,12 +716,14 @@ export interface FileDeleteEditInput {
 
 export function fileRenameImportEdit(index: WorkspaceIndex, files: FileRenameEditInput[]): WorkspaceEdit | null {
   const changes: Record<string, TextEdit[]> = {};
+  const importRenames: { oldImport: { package: string[]; moduleName: string }; newImport: { package: string[]; moduleName: string } }[] = [];
   for (const file of files) {
     const oldImport = index.importPathForUri(file.oldUri);
     const newImport = index.importPathForUri(file.newUri);
     if (!oldImport || !newImport || (sameStringArray(oldImport.package, newImport.package) && oldImport.moduleName === newImport.moduleName)) {
       continue;
     }
+    importRenames.push({ oldImport, newImport });
     const renamedState = index.get(file.oldUri);
     if (renamedState && !renamedState.defaultLibrary) {
       const edits = moduleDeclarationRenameEditsForState(renamedState, oldImport.moduleName, newImport.moduleName);
@@ -621,14 +731,14 @@ export function fileRenameImportEdit(index: WorkspaceIndex, files: FileRenameEdi
         changes[renamedState.uri] = [...(changes[renamedState.uri] ?? []), ...edits];
       }
     }
-    for (const state of index.allFiles()) {
-      if (state.defaultLibrary) {
-        continue;
-      }
-      const edits = importRenameEditsForState(state, oldImport, newImport);
-      if (edits.length > 0) {
-        changes[state.uri] = [...(changes[state.uri] ?? []), ...edits];
-      }
+  }
+  for (const state of index.allFiles()) {
+    if (state.defaultLibrary) {
+      continue;
+    }
+    const edits = importRenameEditsForState(state, importRenames);
+    if (edits.length > 0) {
+      changes[state.uri] = [...(changes[state.uri] ?? []), ...edits];
     }
   }
   return Object.keys(changes).length > 0 ? { changes } : null;
@@ -674,37 +784,105 @@ export function semanticTokens(state: FileState, range?: Range): SemanticTokens 
   const builder = new SemanticTokensBuilder();
   const startOffset = range ? lspPositionToOffset(state.text, range.start) : 0;
   const endOffset = range ? lspPositionToOffset(state.text, range.end) : Number.MAX_SAFE_INTEGER;
+  const segments: SemanticTokenSegment[] = [];
   for (const token of state.parse.allTokens) {
     if (token.kind === TokenKind.Eof) {
       continue;
     }
-    if (token.range.start.offset < startOffset || token.range.start.offset >= endOffset) {
-      continue;
-    }
-    const line = token.range.start.line - 1;
     const tokenType = semanticTypeForToken(state, token);
     if (!tokenType) {
       continue;
     }
+    const tokenTypeIndex = semanticTokenTypes.indexOf(tokenType);
+    if (tokenTypeIndex < 0) {
+      continue;
+    }
     const modifiers = semanticModifiersForToken(state, token);
-    builder.push(line, token.range.start.column - 1, Math.max(1, token.lexeme.length), semanticTokenTypes.indexOf(tokenType), modifiers);
+    for (const segment of semanticSegmentsForToken(state.text, token)) {
+      const clipped = clipSemanticTokenSegment(state.text, segment, startOffset, endOffset);
+      if (clipped) {
+        segments.push({ ...clipped, tokenType: tokenTypeIndex, modifiers });
+      }
+    }
+  }
+  segments.sort((left, right) => left.line - right.line || left.character - right.character || left.length - right.length);
+  for (const segment of segments) {
+    builder.push(segment.line, segment.character, segment.length, segment.tokenType, segment.modifiers);
   }
   return builder.build();
 }
 
-export function formatting(state: FileState, range?: Range): TextEdit[] {
+interface SemanticTokenSegment {
+  line: number;
+  character: number;
+  length: number;
+  startOffset: number;
+  tokenType: number;
+  modifiers: number;
+}
+
+function semanticSegmentsForToken(text: string, token: Token): Omit<SemanticTokenSegment, "tokenType" | "modifiers">[] {
+  const startOffset = Math.max(0, Math.min(text.length, token.range.start.offset));
+  const endOffset = Math.max(startOffset, Math.min(text.length, token.range.end.offset));
+  const segments: Omit<SemanticTokenSegment, "tokenType" | "modifiers">[] = [];
+  let cursor = startOffset;
+  while (cursor < endOffset) {
+    let lineEnd = cursor;
+    while (lineEnd < endOffset && text[lineEnd] !== "\r" && text[lineEnd] !== "\n") {
+      lineEnd += 1;
+    }
+    if (lineEnd > cursor) {
+      const position = offsetToVelaPosition(text, cursor);
+      segments.push({
+        line: position.line - 1,
+        character: position.column - 1,
+        length: lineEnd - cursor,
+        startOffset: cursor,
+      });
+    }
+    if (lineEnd >= endOffset) {
+      break;
+    }
+    cursor = text[lineEnd] === "\r" && text[lineEnd + 1] === "\n" ? lineEnd + 2 : lineEnd + 1;
+  }
+  return segments;
+}
+
+function clipSemanticTokenSegment(
+  text: string,
+  segment: Omit<SemanticTokenSegment, "tokenType" | "modifiers">,
+  rangeStartOffset: number,
+  rangeEndOffset: number,
+): Omit<SemanticTokenSegment, "tokenType" | "modifiers"> | undefined {
+  const clippedStart = Math.max(segment.startOffset, rangeStartOffset);
+  const clippedEnd = Math.min(segment.startOffset + segment.length, rangeEndOffset);
+  if (clippedStart >= clippedEnd) {
+    return undefined;
+  }
+  const position = offsetToVelaPosition(text, clippedStart);
+  return {
+    line: position.line - 1,
+    character: position.column - 1,
+    length: clippedEnd - clippedStart,
+    startOffset: clippedStart,
+  };
+}
+
+export function formatting(state: FileState, range?: Range, options?: FormattingOptions): TextEdit[] {
+  if (state.parse.diagnostics.some((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error)) {
+    return [];
+  }
   const nodes = allNodes(state.parse.program);
-  const formatted = formatTokens(
-    state.text,
-    state.parse.allTokens,
-    nodes.filter((node): node is AsmBlockNode => node.kind === "AsmBlock").map((node) => node.range),
-    prefixOperatorOffsets(nodes),
-  );
+  const preservedRanges = nodes.filter((node): node is AsmBlockNode => node.kind === "AsmBlock").map((node) => node.range);
+  const prefixOffsets = prefixOperatorOffsets(nodes);
+  const indentUnit = formattingIndentUnit(options);
   if (!range) {
+    const eol = sourceEol(state.text);
+    const formatted = normalizeEol(formatTokens(state.text, state.parse.allTokens, preservedRanges, prefixOffsets, 0, indentUnit), eol);
     const fullRange = fullDocumentRange(state.text);
     return formatted === state.text ? [] : [TextEdit.replace(fullRange, formatted)];
   }
-  const edit = rangeFormattingEdit(state.text, formatted, range);
+  const edit = rangeFormattingEdit(state.text, state.parse.allTokens, range, preservedRanges, prefixOffsets, indentUnit);
   return edit ? [edit] : [];
 }
 
@@ -840,8 +1018,9 @@ function singleSymbolAtPosition(index: WorkspaceIndex, uri: string, position: { 
 function renameRangeAtPosition(index: WorkspaceIndex, uri: string, position: { line: number; character: number }, symbol: VelaSymbol): Range {
   const state = index.get(uri);
   const offset = state ? lspPositionToOffset(state.text, position) : undefined;
+  const probeOffset = state && offset !== undefined ? navigationProbeOffset(state, offset) : undefined;
   const ref = state && offset !== undefined
-    ? state.analysis.references.find((item) => item.symbolId === symbol.id && containsOffset(item.range, offset))
+    ? state.analysis.references.find((item) => item.uri === state.uri && item.symbolId === symbol.id && containsOffset(item.range, probeOffset!))
     : undefined;
   return lspRange(ref?.range ?? symbol.selectionRange);
 }
@@ -871,9 +1050,18 @@ export function inlayHints(index: WorkspaceIndex, state: FileState): InlayHint[]
       if (!signature) {
         continue;
       }
+      const namedParameters = new Set(signature.params.map((param) => param.name));
+      const claimedParameters = new Set(item.kwargs.filter((arg) => namedParameters.has(arg.name)).map((arg) => arg.name));
       item.kwargs.forEach((arg, index) => {
-        const param = signature.params[index];
-        if (param && arg.name !== param.name) {
+        if (namedParameters.has(arg.name)) {
+          return;
+        }
+        const positional = signature.params[index];
+        const param = positional && !claimedParameters.has(positional.name)
+          ? positional
+          : signature.params.find((candidate) => !claimedParameters.has(candidate.name));
+        if (param) {
+          claimedParameters.add(param.name);
           hints.push(InlayHint.create(lspRange(arg.value.range).start, `${param.name}:`, InlayHintKind.Parameter));
         }
       });
@@ -893,7 +1081,9 @@ export function inlayHints(index: WorkspaceIndex, state: FileState): InlayHint[]
     }
   }
   if (settings.inferredTypes) {
-    for (const item of state.analysis.expressionTypes) {
+    const usefulRanges = usefulInferredTypeRanges(state);
+    for (const item of state.analysis.expressionTypes.filter((candidate) =>
+      candidate.range.uri === state.uri && usefulRanges.has(velaRangeKey(candidate.range)))) {
       if (!isUsefulInlayType(item.type)) {
         continue;
       }
@@ -937,6 +1127,20 @@ function isUsefulInlayType(type: VelaType | undefined): boolean {
     return false;
   }
   return type.kind !== "ptr" || type.inner.kind !== "unknown";
+}
+
+function usefulInferredTypeRanges(state: FileState): Set<string> {
+  const ranges = new Set<string>();
+  for (const node of allNodes(state.parse.program)) {
+    if (node.kind === "VarDecl" && (node as VarDeclNode).initializer) {
+      ranges.add(velaRangeKey((node as VarDeclNode).initializer!.range));
+    }
+  }
+  return ranges;
+}
+
+function velaRangeKey(range: VelaRange): string {
+  return `${range.uri}:${range.start.offset}:${range.end.offset}`;
 }
 
 export function foldingRanges(state: FileState): FoldingRange[] {
@@ -1021,7 +1225,7 @@ function emptySelectionRange(text: string, position: { line: number; character: 
 export function prepareCallHierarchy(index: WorkspaceIndex, uri: string, position: { line: number; character: number }): CallHierarchyItem[] {
   return symbolsAtPosition(index, uri, position)
     .filter((symbol) => ["function", "method"].includes(symbol.kind))
-    .map(callHierarchyItem);
+    .map((symbol) => callHierarchyItem(index, symbol));
 }
 
 export function incomingCalls(index: WorkspaceIndex, item: CallHierarchyItem): CallHierarchyIncomingCall[] {
@@ -1031,7 +1235,7 @@ export function incomingCalls(index: WorkspaceIndex, item: CallHierarchyItem): C
   }
   const incoming = new Map<string, { from: VelaSymbol; ranges: Range[] }>();
   for (const state of index.allFiles()) {
-    for (const edge of state.analysis.callEdges.filter((edge) => edge.to.id === symbol.id)) {
+    for (const edge of state.analysis.callEdges.filter((edge) => edge.range.uri === state.uri && edge.to.id === symbol.id)) {
       const key = edge.from.id;
       const existing = incoming.get(key) ?? { from: edge.from, ranges: [] };
       existing.ranges.push(lspRange(edge.range));
@@ -1039,7 +1243,7 @@ export function incomingCalls(index: WorkspaceIndex, item: CallHierarchyItem): C
     }
   }
   return [...incoming.values()].map((entry) => ({
-    from: callHierarchyItem(entry.from),
+    from: callHierarchyItem(index, entry.from),
     fromRanges: entry.ranges,
   }));
 }
@@ -1051,29 +1255,30 @@ export function outgoingCalls(index: WorkspaceIndex, item: CallHierarchyItem): C
   }
   const outgoing = new Map<string, { to: VelaSymbol; ranges: Range[] }>();
   for (const state of index.allFiles()) {
-    for (const edge of state.analysis.callEdges.filter((edge) => edge.from.id === symbol.id)) {
+    for (const edge of state.analysis.callEdges.filter((edge) => edge.range.uri === state.uri && edge.from.id === symbol.id)) {
       const existing = outgoing.get(edge.to.id) ?? { to: edge.to, ranges: [] };
       existing.ranges.push(lspRange(edge.range));
       outgoing.set(edge.to.id, existing);
     }
   }
   return [...outgoing.values()].map((entry) => ({
-    to: callHierarchyItem(entry.to),
+    to: callHierarchyItem(index, entry.to),
     fromRanges: entry.ranges,
   }));
 }
 
 function symbolForCallHierarchyItem(index: WorkspaceIndex, item: CallHierarchyItem): VelaSymbol | undefined {
   const byId = item.data !== undefined ? index.symbolById(String(item.data)) : undefined;
-  return byId ?? index.allSymbols().find((candidate) => candidate.uri === item.uri && candidate.name === item.name);
+  const canonicalUri = index.canonicalUri(item.uri);
+  return byId ?? index.allSymbols().find((candidate) => candidate.uri === canonicalUri && candidate.name === item.name);
 }
 
 export function prepareTypeHierarchy(index: WorkspaceIndex, uri: string, position: { line: number; character: number }): TypeHierarchyItem[] {
-  const symbol = index.findSymbolAt(uri, position);
+  const symbol = symbolsAtPosition(index, uri, position)[0];
   if (!symbol || !["class", "type"].includes(symbol.kind)) {
     return [];
   }
-  return [typeHierarchyItem(symbol)];
+  return [typeHierarchyItem(index, symbol)];
 }
 
 export function supertypes(index: WorkspaceIndex, item: TypeHierarchyItem): TypeHierarchyItem[] {
@@ -1082,7 +1287,7 @@ export function supertypes(index: WorkspaceIndex, item: TypeHierarchyItem): Type
     return [];
   }
   const parent = parentSymbolFor(index, symbol);
-  return parent ? [typeHierarchyItem(parent)] : [];
+  return parent ? [typeHierarchyItem(index, parent)] : [];
 }
 
 export function subtypes(index: WorkspaceIndex, item: TypeHierarchyItem): TypeHierarchyItem[] {
@@ -1092,7 +1297,67 @@ export function subtypes(index: WorkspaceIndex, item: TypeHierarchyItem): TypeHi
   }
   return index.allSymbols()
     .filter((candidate) => candidate.kind === "class" && parentIsSymbol(index, candidate, symbol))
-    .map(typeHierarchyItem);
+    .map((candidate) => typeHierarchyItem(index, candidate));
+}
+
+type CompletionScope = "document" | "module" | "class" | "type" | "signature" | "statement";
+
+function completionScopeAtOffset(state: FileState, offset: number): CompletionScope {
+  const fn = functionAtOffset(state, offset);
+  if (fn) {
+    return fn.bodyBlock && containsOffset(fn.bodyBlock.range, offset)
+      ? "statement"
+      : "signature";
+  }
+  if (classAtOffset(state, offset)) {
+    return "class";
+  }
+  if (allNodes(state.parse.program).some((node) => node.kind === "TypeDecl" && containsOffset(node.range, offset))) {
+    return "type";
+  }
+  if (state.parse.program.modules.some((module) => containsOffset(module.range, offset))) {
+    return "module";
+  }
+  return "document";
+}
+
+function keywordsForCompletionScope(scope: CompletionScope): (typeof KEYWORD_NAMES)[number][] {
+  switch (scope) {
+    case "document":
+      return ["module"];
+    case "module":
+      return ["import", "alias", "class", "type"];
+    case "class":
+      return ["OnAlloc", "OnFree"];
+    case "type":
+      return ["skeleton"];
+    case "signature":
+      return [];
+    case "statement":
+      return ["if", "else", "for", "while", "ret", "ASM"];
+  }
+}
+
+function isParentTypeCompletionContext(state: FileState, offset: number): boolean {
+  let active = tokenBefore(state.parse.allTokens, offset);
+  if (active?.kind === TokenKind.Identifier) {
+    active = tokenBefore(state.parse.allTokens, active.range.start.offset);
+  }
+  if (active?.kind !== TokenKind.Colon) {
+    return false;
+  }
+  const declarationName = tokenBefore(state.parse.allTokens, active.range.start.offset);
+  const declarationKeyword = declarationName
+    ? tokenBefore(state.parse.allTokens, declarationName.range.start.offset)
+    : undefined;
+  return declarationName?.kind === TokenKind.Identifier
+    && (declarationKeyword?.kind === TokenKind.KwClass || declarationKeyword?.kind === TokenKind.KwType);
+}
+
+function typeContextCompletions(index: WorkspaceIndex, state: FileState, offset: number): CompletionItem[] {
+  return completionVisibleSymbols(index, state, offset, false)
+    .filter((symbol) => symbol.kind === "class" || symbol.kind === "type")
+    .map((symbol) => visibleSymbolCompletion(index, state, offset, symbol));
 }
 
 function keywordCompletion(label: string): CompletionItem {
@@ -1126,7 +1391,6 @@ function primitiveCompletion(label: string): CompletionItem {
       insertText: "Ptr<${1:I16}>",
       insertTextFormat: InsertTextFormat.Snippet,
       sortText: "1_Ptr",
-      commitCharacters: ["<"],
     };
   }
   return {
@@ -1159,16 +1423,16 @@ function builtinCompletion(label: string): CompletionItem {
     label,
     kind: CompletionItemKind.Function,
     detail: detail[label],
-    documentation: builtinMarkdown(label),
+    documentation: documentationMarkdown(builtinMarkdown(label)),
     sortText: `1_${label}`,
     insertText: snippets[label],
     insertTextFormat: InsertTextFormat.Snippet,
-    commitCharacters: ["("],
   };
 }
 
 function tagCompletion(label: string, asm: boolean): CompletionItem {
   const docs: Record<string, string> = {
+    static: "Declares an immutable module-level object with static lifetime.",
     get: "Generates a getter method for the field.",
     set: "Generates a setter method for the field.",
     visible: "Marks the field as visible metadata without generating methods.",
@@ -1179,7 +1443,7 @@ function tagCompletion(label: string, asm: boolean): CompletionItem {
     label,
     kind: CompletionItemKind.EnumMember,
     detail: asm ? "ASM binding tag" : "Vela field tag",
-    documentation: docs[label],
+    documentation: docs[label] === undefined ? undefined : documentationMarkdown(docs[label]),
     sortText: `0_${label}`,
     commitCharacters: ["]", ","],
   };
@@ -1190,31 +1454,40 @@ function asmRegisterCompletion(label: string): CompletionItem {
     label,
     kind: CompletionItemKind.EnumMember,
     detail: "ASM register",
-    documentation: "General-purpose CPU register usable in ASM bindings.",
+    documentation: documentationMarkdown("General-purpose CPU register usable in ASM bindings."),
     sortText: `0_${label.padStart(2, "0")}`,
     commitCharacters: [" ", "=", ";"],
   };
 }
 
 function visibleSymbolCompletions(index: WorkspaceIndex, state: FileState, offset: number): CompletionItem[] {
-  return completionVisibleSymbols(index, state, offset, false).map((symbol) => {
-    const item: CompletionItem = {
-      label: symbol.name,
-      kind: completionKind(symbol.kind),
-      detail: symbolDetail(symbol),
-      documentation: symbol.documentation,
-      sortText: `${symbol.defaultLibrary ? "4" : "2"}_${symbol.name}`,
-      commitCharacters: symbolCompletionCommitCharacters(symbol.kind),
-    };
-    if (symbol.defaultLibrary) {
-      const importDecl = index.stdlibImportForSymbol(symbol.name);
-      const importEdit = importDecl ? importEditIfMissing(state, importDecl, moduleAtOffset(state, offset)) : undefined;
-      if (importEdit) {
-        item.additionalTextEdits = [importEdit];
-      }
+  return completionVisibleSymbols(index, state, offset, false)
+    .map((symbol) => visibleSymbolCompletion(index, state, offset, symbol));
+}
+
+function visibleTypeSymbolCompletions(index: WorkspaceIndex, state: FileState, offset: number): CompletionItem[] {
+  return completionVisibleSymbols(index, state, offset, false)
+    .filter((symbol) => symbol.kind === "alias" || symbol.kind === "class" || symbol.kind === "type")
+    .map((symbol) => visibleSymbolCompletion(index, state, offset, symbol));
+}
+
+function visibleSymbolCompletion(index: WorkspaceIndex, state: FileState, offset: number, symbol: VelaSymbol): CompletionItem {
+  const item: CompletionItem = {
+    label: symbol.name,
+    kind: completionKind(symbol.kind),
+    detail: symbolDetail(symbol),
+    documentation: symbol.documentation === undefined ? undefined : documentationMarkdown(symbol.documentation),
+    sortText: `${symbol.defaultLibrary ? "4" : "2"}_${symbol.name}`,
+    commitCharacters: symbolCompletionCommitCharacters(symbol.kind),
+  };
+  if (symbol.defaultLibrary) {
+    const importDecl = index.stdlibImportForSymbol(symbol.name);
+    const importEdit = importDecl ? importEditIfMissing(state, importDecl, moduleAtOffset(state, offset)) : undefined;
+    if (importEdit) {
+      item.additionalTextEdits = [importEdit];
     }
-    return item;
-  });
+  }
+  return item;
 }
 
 function visibleValueCompletions(index: WorkspaceIndex, state: FileState, offset: number): CompletionItem[] {
@@ -1222,7 +1495,7 @@ function visibleValueCompletions(index: WorkspaceIndex, state: FileState, offset
     label: symbol.name,
     kind: completionKind(symbol.kind),
     detail: symbolDetail(symbol),
-    documentation: symbol.documentation,
+    documentation: symbol.documentation === undefined ? undefined : documentationMarkdown(symbol.documentation),
     sortText: `${symbol.kind === "field" ? "2" : "1"}_${symbol.name}`,
     commitCharacters: symbolCompletionCommitCharacters(symbol.kind),
   }));
@@ -1237,13 +1510,27 @@ function completionVisibleSymbols(index: WorkspaceIndex, state: FileState, offse
   const currentClassHierarchy = currentClassSymbol
     ? new Set(classHierarchySymbolsForSymbol(index, currentClassSymbol).map(classSymbolKey))
     : new Set<string>();
-  const result: VelaSymbol[] = [];
+  const candidates: VelaSymbol[] = [];
   const seen = new Set<string>();
   for (const symbol of index.visibleSymbols(state.uri)) {
     if (seen.has(symbol.id) || !isCompletionVisibleSymbol(symbol, state, offset, currentFn, currentClass, currentClassHierarchy, visibleTopLevelIds, valuesOnly)) {
       continue;
     }
     seen.add(symbol.id);
+    candidates.push(symbol);
+  }
+  candidates.sort((left, right) => completionShadowRank(left) - completionShadowRank(right)
+    || localScopeSpan(state, left) - localScopeSpan(state, right)
+    || right.selectionRange.start.offset - left.selectionRange.start.offset);
+  const result: VelaSymbol[] = [];
+  const visibleValueNames = new Set<string>();
+  for (const symbol of candidates) {
+    if (["local", "param", "field", "global"].includes(symbol.kind)) {
+      if (visibleValueNames.has(symbol.name)) {
+        continue;
+      }
+      visibleValueNames.add(symbol.name);
+    }
     result.push(symbol);
   }
   return result;
@@ -1263,12 +1550,13 @@ function isCompletionVisibleSymbol(
     return visibleTopLevelIds.has(symbol.id) || Boolean(symbol.defaultLibrary);
   }
   if (symbol.kind === "local" || symbol.kind === "param") {
-    if (symbol.generated && symbol.name === "this") {
+    if (symbol.generated && symbol.name === "self") {
       return !!currentFn && !!currentClass && symbol.className === currentClass.name;
     }
-    return !!currentFn
-      && containsOffset(currentFn.range, symbol.selectionRange.start.offset)
-      && symbol.selectionRange.start.offset <= offset;
+    if (!currentFn || !containsOffset(currentFn.range, symbol.selectionRange.start.offset) || symbol.selectionRange.start.offset > offset) {
+      return false;
+    }
+    return symbol.kind === "param" || localScopeContainsOffset(state, symbol, offset);
   }
   if (symbol.kind === "field") {
     return !!currentClass && !!symbol.className && currentClassHierarchy.has(symbolOwnerClassKey(symbol));
@@ -1278,6 +1566,38 @@ function isCompletionVisibleSymbol(
   }
   return ["alias", "class", "type", "function"].includes(symbol.kind)
     && (visibleTopLevelIds.has(symbol.id) || Boolean(symbol.defaultLibrary));
+}
+
+function completionShadowRank(symbol: VelaSymbol): number {
+  return symbol.kind === "local" ? 0
+    : symbol.kind === "param" ? 1
+      : symbol.kind === "field" ? 2
+        : symbol.kind === "global" ? 3
+          : 4;
+}
+
+function localScopeContainsOffset(state: FileState, symbol: VelaSymbol, offset: number): boolean {
+  const range = localScopeRange(state, symbol);
+  return !!range && containsOffset(range, offset);
+}
+
+function localScopeSpan(state: FileState, symbol: VelaSymbol): number {
+  const range = symbol.kind === "local" ? localScopeRange(state, symbol) : undefined;
+  return range ? range.end.offset - range.start.offset : Number.MAX_SAFE_INTEGER;
+}
+
+function localScopeRange(state: FileState, symbol: VelaSymbol): VelaRange | undefined {
+  const declarationOffset = symbol.selectionRange.start.offset;
+  const blockRanges = allNodes(state.parse.program)
+    .filter((node): node is BlockStmtNode => node.kind === "BlockStmt" && containsOffset(node.range, declarationOffset))
+    .map((node) => node.range);
+  const forRanges = allNodes(state.parse.program)
+    .filter((node): node is ForStmtNode => node.kind === "ForStmt")
+    .filter((node) => !!node.init && containsOffset(node.init.range, declarationOffset))
+    .map((node) => node.range);
+  const functionRange = functionAtOffset(state, declarationOffset)?.range;
+  return [...blockRanges, ...forRanges, ...(functionRange ? [functionRange] : [])]
+    .sort((left, right) => rangeLength(left) - rangeLength(right))[0];
 }
 
 function topLevelSymbolIdsVisibleFromModule(index: WorkspaceIndex, state: FileState, module: ModuleDeclNode | undefined): Set<string> {
@@ -1306,6 +1626,14 @@ function topLevelSymbolIdsVisibleFromModule(index: WorkspaceIndex, state: FileSt
       }
     }
   }
+  if (moduleNeedsCanonicalBool(module)) {
+    const canonical = state.analysis.symbols.find((symbol) => symbol.kind === "class" && symbol.type.kind === "class" && symbol.type.canonicalBool);
+    if (canonical) {
+      for (const symbol of state.analysis.symbols) {
+        if (symbol.uri === canonical.uri && symbol.moduleName === canonical.moduleName && isTopLevelSymbol(symbol)) visible.add(symbol.id);
+      }
+    }
+  }
   return visible;
 }
 
@@ -1326,7 +1654,7 @@ function visibleClassSymbolForInit(index: WorkspaceIndex, state: FileState, init
 
 function visibleOnAllocSymbolForInit(index: WorkspaceIndex, state: FileState, initExpr: InitExprNode): VelaSymbol | undefined {
   const cls = visibleClassSymbolForInit(index, state, initExpr);
-  return cls ? methodSymbolsForClassSymbol(index, cls).find((symbol) => symbol.name === "OnAlloc") : undefined;
+  return cls ? directLifecycleSymbolForClassSymbol(index, cls, "OnAlloc") : undefined;
 }
 
 function classBodyCompletions(index: WorkspaceIndex, state: FileState, offset: number): CompletionItem[] {
@@ -1347,7 +1675,7 @@ function classBodyCompletions(index: WorkspaceIndex, state: FileState, offset: n
         label: method.name,
         kind: CompletionItemKind.Method,
         detail: `Implement skeleton ${methodSignatureFromDecl(method)}`,
-        insertText: methodSnippetFromDecl(method),
+        insertText: methodSnippetFromDecl(method, state.analysis.symbols.find((symbol) => symbol.decl === method)?.type),
         insertTextFormat: InsertTextFormat.Snippet,
         sortText: `0_skeleton_${method.name}`,
       }));
@@ -1388,20 +1716,20 @@ function memberCompletions(index: WorkspaceIndex, state: FileState, dotOffset: n
   if (!actual || actual.kind !== "class") {
     return [];
   }
-  const classSymbol = classSymbolVisibleAtOffset(index, state, actual.name, dotOffset);
+  const classSymbol = classSymbolForResolvedType(index, state, actual, dotOffset);
   const fields = actual.fields.map((field) => {
     const symbol = classSymbol ? fieldSymbolForClassSymbol(index, classSymbol, field.name) : undefined;
     return {
       label: field.name,
       kind: CompletionItemKind.Field,
-      detail: symbol ? symbolDetail(symbol) : typeToString(field.type),
-      documentation: symbol?.documentation,
+      detail: symbol ? symbolDetail(symbol) : sourceTypeToString(field.type, field.declaredType),
+      documentation: symbol?.documentation === undefined ? undefined : documentationMarkdown(symbol.documentation),
       sortText: `1_${field.name}`,
       commitCharacters: [".", ",", ";", ")", "]"],
     };
   });
   const methods = (classSymbol ? methodSymbolsForClassSymbol(index, classSymbol) : methodSymbolsForClass(index, actual.name))
-    .map((method) => ({ label: method.name, kind: CompletionItemKind.Method, detail: symbolDetail(method), documentation: method.documentation, sortText: `2_${method.name}`, commitCharacters: ["("] }));
+    .map((method) => ({ label: method.name, kind: CompletionItemKind.Method, detail: symbolDetail(method), documentation: method.documentation === undefined ? undefined : documentationMarkdown(method.documentation), sortText: `2_${method.name}`, commitCharacters: ["("] }));
   return [...fields, ...methods];
 }
 
@@ -1442,13 +1770,32 @@ function methodSymbolsForClassSymbol(index: WorkspaceIndex, classSymbol: VelaSym
   const symbols = index.allSymbols();
   const methods = new Map<string, VelaSymbol>();
   for (const cls of classHierarchySymbolsForSymbol(index, classSymbol)) {
-    for (const method of symbols.filter((symbol) => symbol.kind === "method" && symbol.className === cls.name && symbol.uri === cls.uri && symbol.moduleName === cls.moduleName)) {
-      if (!methods.has(method.name)) {
-        methods.set(method.name, method);
+    for (const method of symbols.filter((symbol) =>
+      symbol.kind === "method"
+      && !isLifecycleName(symbol.name)
+      && symbol.className === cls.name
+      && symbol.uri === cls.uri
+      && symbol.moduleName === cls.moduleName)) {
+      const overloadKey = symbolCallableKey(method);
+      if (!methods.has(overloadKey)) {
+        methods.set(overloadKey, method);
       }
     }
   }
   return [...methods.values()];
+}
+
+function directLifecycleSymbolForClassSymbol(
+  index: WorkspaceIndex,
+  classSymbol: VelaSymbol,
+  lifecycleName: "OnAlloc" | "OnFree",
+): VelaSymbol | undefined {
+  return index.allSymbols().find((symbol) =>
+    symbol.kind === "method"
+    && symbol.name === lifecycleName
+    && symbol.className === classSymbol.name
+    && symbol.uri === classSymbol.uri
+    && symbol.moduleName === classSymbol.moduleName);
 }
 
 function fieldSymbolForClassSymbol(index: WorkspaceIndex, classSymbol: VelaSymbol, fieldName: string): VelaSymbol | undefined {
@@ -1527,7 +1874,8 @@ function symbolOwnerClassKey(symbol: VelaSymbol): string {
 }
 
 function initNamedArgContext(tokens: Token[], initExpr: InitExprNode, offset: number): { activeName?: string } | undefined {
-  const activeArg = initExpr.kwargs.find((arg) => containsOffset(arg.nameRange, offset));
+  const activeArg = initExpr.kwargs.find((arg) =>
+    arg.nameRange.start.offset <= offset && offset <= arg.nameRange.end.offset);
   if (activeArg) {
     return { activeName: activeArg.name };
   }
@@ -1549,11 +1897,10 @@ function initNamedArgCompletions(index: WorkspaceIndex, state: FileState, initEx
     .map((param, order) => ({
       label: param.name,
       kind: CompletionItemKind.Property,
-      detail: `${typeToString(param.type)} ${param.name}`,
+      detail: `${sourceTypeToString(param.type, param.declaredType)} ${param.name}`,
       insertText: `${param.name}: $0`,
       insertTextFormat: InsertTextFormat.Snippet,
       sortText: `0_${order}_${param.name}`,
-      commitCharacters: [":"],
     }));
 }
 
@@ -1564,9 +1911,9 @@ function importCompletions(index: WorkspaceIndex, tokens: Token[], imp: ImportDe
     label,
     kind: CompletionItemKind.Module,
     detail: context === "module" ? "Vela import module" : "Vela import package segment",
-    documentation: context === "module"
+    documentation: documentationMarkdown(context === "module"
       ? "Module file available from the workspace or bundled stdlib."
-      : "Package segment available from the workspace or bundled stdlib.",
+      : "Package segment available from the workspace or bundled stdlib."),
     sortText: `1_${label}`,
     commitCharacters: context === "module" ? [",", "}"] : [":"],
   }));
@@ -1604,15 +1951,63 @@ function importPackagePrefixAtOffset(imp: ImportDeclNode, offset: number): strin
   return imp.package;
 }
 
+function finalizeCompletions(items: CompletionItem[]): CompletionItem[] {
+  const result = dedupeCompletions(items).map((item) => ({
+    ...item,
+    filterText: item.filterText ?? item.label,
+    sortText: item.sortText ?? `${completionSortRank(item.kind)}_${item.label}`,
+  }));
+  const overloadGroups = new Map<string, CompletionItem[]>();
+  for (const item of result) {
+    const key = `${item.label}\0${item.kind ?? ""}`;
+    const group = overloadGroups.get(key) ?? [];
+    group.push(item);
+    overloadGroups.set(key, group);
+  }
+  for (const group of overloadGroups.values()) {
+    if (group.length < 2 || !group.every((item) => item.kind === CompletionItemKind.Function || item.kind === CompletionItemKind.Method)) {
+      continue;
+    }
+    const ordered = [...group].sort((left, right) => completionIdentity(left).localeCompare(completionIdentity(right)));
+    ordered.forEach((item, index) => {
+      item.sortText = `${item.sortText}_${String(index).padStart(3, "0")}`;
+    });
+  }
+  return result;
+}
+
 function dedupeCompletions(items: CompletionItem[]): CompletionItem[] {
   const seen = new Set<string>();
   return items.filter((item) => {
-    if (seen.has(item.label)) {
+    const key = completionIdentity(item);
+    if (seen.has(key)) {
       return false;
     }
-    seen.add(item.label);
+    seen.add(key);
     return true;
   });
+}
+
+function completionIdentity(item: CompletionItem): string {
+  return [
+    item.label,
+    item.kind ?? "",
+    item.detail ?? "",
+    item.insertText ?? "",
+    item.insertTextFormat ?? "",
+  ].join("\0");
+}
+
+function completionSortRank(kind: CompletionItemKind | undefined): string {
+  if (kind === CompletionItemKind.Keyword || kind === CompletionItemKind.Snippet) return "0";
+  if (kind === CompletionItemKind.Class || kind === CompletionItemKind.Interface || kind === CompletionItemKind.TypeParameter) return "1";
+  if (kind === CompletionItemKind.Field || kind === CompletionItemKind.Property || kind === CompletionItemKind.Variable) return "2";
+  if (kind === CompletionItemKind.Function || kind === CompletionItemKind.Method) return "3";
+  return "4";
+}
+
+function symbolCallableKey(symbol: VelaSymbol): string {
+  return `${symbol.name}(${symbol.params?.map((param) => typeToString(param.type)).join(",") ?? ""})->${typeToString(symbol.returnType ?? symbol.type)}`;
 }
 
 function completionKind(kind: string): CompletionItemKind {
@@ -1649,10 +2044,11 @@ function symbolCompletionCommitCharacters(kind: string): string[] | undefined {
 }
 
 function symbolDetail(symbol: VelaSymbol): string {
+  if (symbol.staticObject) return `[[static]] ${sourceTypeToString(symbol.type, symbol.declaredType)} ${symbol.name}`;
   if (symbol.kind === "function" || symbol.kind === "method") {
-    return `${typeToString(symbol.returnType ?? symbol.type)} ${symbol.name}(${symbol.params?.map((param) => `${typeToString(param.type)} ${param.name}`).join(", ") ?? ""})`;
+    return `${sourceTypeToString(symbol.returnType ?? symbol.type, symbol.declaredType)} ${symbol.name}(${symbol.params?.map((param) => `${sourceTypeToString(param.type, param.declaredType)} ${param.name}`).join(", ") ?? ""})`;
   }
-  return `${symbol.kind} ${symbol.name}: ${typeToString(symbol.type)}`;
+  return `${symbol.kind} ${symbol.name}: ${sourceTypeToString(symbol.type, symbol.declaredType)}`;
 }
 
 function symbolMarkdown(index: WorkspaceIndex, symbol: VelaSymbol): string {
@@ -1662,7 +2058,7 @@ function symbolMarkdown(index: WorkspaceIndex, symbol: VelaSymbol): string {
     const lines = [`class ${symbol.name}${parent} // size ${symbol.type.size}`];
     for (const field of symbol.type.fields) {
       const offset = field.offset === undefined ? "" : ` // offset ${field.offset}`;
-      lines.push(`field ${typeToString(field.type)} ${field.name}${offset}`);
+      lines.push(`field ${sourceTypeToString(field.type, field.declaredType)} ${field.name}${offset}`);
     }
     for (const method of methodSymbolsForClassSymbol(index, symbol)) {
       const slot = symbol.type.vtable[method.name];
@@ -1690,7 +2086,7 @@ function isSymbolHoverToken(token: Token): boolean {
 
 function expressionTypeAtOffset(state: FileState, offset: number): { range: VelaRange; type: VelaType } | undefined {
   return state.analysis.expressionTypes
-    .filter((item) => containsOffset(item.range, offset))
+    .filter((item) => item.range.uri === state.uri && containsOffset(item.range, offset))
     .sort((left, right) => (left.range.end.offset - left.range.start.offset) - (right.range.end.offset - right.range.start.offset))[0];
 }
 
@@ -1848,13 +2244,16 @@ function semanticTypeForToken(state: FileState, token: Token): SemanticTokenType
   if ([TokenKind.IntLiteral, TokenKind.FloatLiteral].includes(token.kind)) {
     return SemanticTokenTypes.number;
   }
+  if (token.kind === TokenKind.AsmImmediate) {
+    return SemanticTokenTypes.number;
+  }
   if ([TokenKind.StringLiteral, TokenKind.CharLiteral].includes(token.kind)) {
     return SemanticTokenTypes.string;
   }
   if (token.kind.toString().startsWith("KW_")) {
     return SemanticTokenTypes.keyword;
   }
-  if ([TokenKind.BoolTrue, TokenKind.BoolFalse, TokenKind.NullLiteral].includes(token.kind)) {
+  if (token.kind === TokenKind.NullLiteral) {
     return SemanticTokenTypes.keyword;
   }
   if (token.kind.toString().startsWith("TY_")) {
@@ -1873,6 +2272,9 @@ function semanticTypeForToken(state: FileState, token: Token): SemanticTokenType
     if (isAsmRegisterToken(state, token)) {
       return SemanticTokenTypes.enumMember;
     }
+    if (isAsmImmediateToken(state, token)) {
+      return SemanticTokenTypes.number;
+    }
     if (isAsmLabelToken(state, token)) {
       return SemanticTokenTypes.function;
     }
@@ -1883,6 +2285,9 @@ function semanticTypeForToken(state: FileState, token: Token): SemanticTokenType
       return SemanticTokenTypes.namespace;
     }
     const symbol = semanticSymbolForToken(state, token);
+    if (symbol?.generated && symbol.kind === "param" && symbol.name === "self") {
+      return SemanticTokenTypes.keyword;
+    }
     if (symbol?.kind === "module") return SemanticTokenTypes.namespace;
     if (symbol?.kind === "alias") return SemanticTokenTypes.type;
     if (symbol?.kind === "class") return SemanticTokenTypes.class;
@@ -1908,6 +2313,7 @@ function semanticModifiersForToken(state: FileState, token: Token): number {
       mask |= 1 << semanticTokenModifiers.indexOf(SemanticTokenModifiers.defaultLibrary);
       mask |= 1 << semanticTokenModifiers.indexOf(SemanticTokenModifiers.readonly);
     }
+    if (symbol.staticObject) mask |= 1 << semanticTokenModifiers.indexOf(SemanticTokenModifiers.readonly);
     if (["function", "global"].includes(symbol.kind)) {
       mask |= 1 << semanticTokenModifiers.indexOf(SemanticTokenModifiers.static);
     }
@@ -1955,11 +2361,24 @@ function isDefaultLibraryImportToken(state: FileState, token: Token): boolean {
 }
 
 function isAsmRegisterToken(state: FileState, token: Token): boolean {
-  return ASM_REGISTER_NAMES.includes(token.value as (typeof ASM_REGISTER_NAMES)[number])
-    && (isAsmBodyToken(state, token)
-      || allNodes(state.parse.program)
+  if (token.kind !== TokenKind.Identifier) {
+    return false;
+  }
+  const bindingRegister = ASM_REGISTER_NAMES.includes(token.value as (typeof ASM_REGISTER_NAMES)[number])
+    && allNodes(state.parse.program)
       .filter((node): node is AsmBindingNode => node.kind === "AsmBinding")
-      .some((node) => containsOffset(node.registerRange, token.range.start.offset)));
+      .some((node) => containsOffset(node.registerRange, token.range.start.offset));
+  return bindingRegister || (isAsmBodyToken(state, token) && isAsmBodyRegister(token.value));
+}
+
+function isAsmImmediateToken(state: FileState, token: Token): boolean {
+  return token.kind === TokenKind.Identifier
+    && isAsmBodyToken(state, token)
+    && /^V(?:0|[1-9][0-9]*)$/u.test(token.value);
+}
+
+function isAsmBodyRegister(value: string): boolean {
+  return /^(?:R(?:[0-9]|1[0-4])|SP|PC)$/u.test(value);
 }
 
 function isAsmLabelToken(state: FileState, token: Token): boolean {
@@ -2058,24 +2477,24 @@ function isTagNameToken(state: FileState, token: Token): boolean {
   });
 }
 
-function callHierarchyItem(symbol: VelaSymbol): CallHierarchyItem {
+function callHierarchyItem(index: WorkspaceIndex, symbol: VelaSymbol): CallHierarchyItem {
   return {
     name: symbol.name,
     kind: lspSymbolKind(symbol.kind),
     detail: symbol.className ?? symbol.moduleName ?? "",
-    uri: symbol.uri,
+    uri: navigationUri(index, symbol.uri),
     range: lspRange(symbol.range),
     selectionRange: lspRange(symbol.selectionRange),
     data: symbol.id,
   };
 }
 
-function typeHierarchyItem(symbol: VelaSymbol): TypeHierarchyItem {
+function typeHierarchyItem(index: WorkspaceIndex, symbol: VelaSymbol): TypeHierarchyItem {
   return {
     name: symbol.name,
     kind: lspSymbolKind(symbol.kind),
     detail: symbol.moduleName ?? "",
-    uri: symbol.uri,
+    uri: navigationUri(index, symbol.uri),
     range: lspRange(symbol.range),
     selectionRange: lspRange(symbol.selectionRange),
     data: symbol.id,
@@ -2089,9 +2508,16 @@ function prefixOperatorOffsets(nodes: BaseNode[]): Set<number> {
     .map((node) => node.operatorRange.start.offset));
 }
 
-function formatTokens(text: string, tokens: Token[], preservedRanges: VelaRange[] = [], prefixOperators = new Set<number>()): string {
+function formatTokens(
+  text: string,
+  tokens: Token[],
+  preservedRanges: VelaRange[] = [],
+  prefixOperators = new Set<number>(),
+  initialIndent = 0,
+  indentUnit = "    ",
+): string {
   let result = "";
-  let indent = 0;
+  let indent = initialIndent;
   let parenDepth = 0;
   let angleDepth = 0;
   let forHeaderDepth: number | undefined;
@@ -2101,7 +2527,7 @@ function formatTokens(text: string, tokens: Token[], preservedRanges: VelaRange[
   const preservedByStart = new Map(preservedRanges.map((range) => [range.start.offset, range]));
   const write = (text: string) => {
     if (lineStart && text.trim()) {
-      result += " ".repeat(indent * 4);
+      result += indentUnit.repeat(indent);
       lineStart = false;
     }
     result += text;
@@ -2116,8 +2542,19 @@ function formatTokens(text: string, tokens: Token[], preservedRanges: VelaRange[
     }
     lineStart = true;
   };
+  const blankLine = () => {
+    trimRight();
+    if (!result) {
+      return;
+    }
+    result = result.replace(/\n+$/u, "") + "\n\n";
+    lineStart = true;
+  };
   for (let index = 0; index < filteredTokens.length; index++) {
     const token = filteredTokens[index]!;
+    if (previous && sourceGapHasBlankLine(text, previous.range.end.offset, token.range.start.offset)) {
+      blankLine();
+    }
     const preserved = preservedByStart.get(token.range.start.offset);
     if (preserved) {
       if (!lineStart) {
@@ -2271,6 +2708,11 @@ function formatTokens(text: string, tokens: Token[], preservedRanges: VelaRange[
   return result.trimEnd() + "\n";
 }
 
+function sourceGapHasBlankLine(text: string, startOffset: number, endOffset: number): boolean {
+  const gap = text.slice(Math.max(0, startOffset), Math.max(startOffset, endOffset));
+  return (gap.match(/\r\n|\r|\n/gu)?.length ?? 0) >= 2;
+}
+
 function isGenericAngleStart(token: Token): boolean {
   return token.kind === TokenKind.TyPtr || token.kind === TokenKind.BiInit || token.kind === TokenKind.BiCast;
 }
@@ -2345,40 +2787,74 @@ function moduleFileName(path: string): string | undefined {
 
 function importRenameEditsForState(
   state: FileState,
-  oldImport: { package: string[]; moduleName: string },
-  newImport: { package: string[]; moduleName: string },
+  renames: { oldImport: { package: string[]; moduleName: string }; newImport: { package: string[]; moduleName: string } }[],
 ): TextEdit[] {
   const edits: TextEdit[] = [];
-  for (const imp of state.parse.program.modules.flatMap((module) => module.imports)) {
-    if (imp.wildcard || imp.modules.includes("*") || !sameStringArray(imp.package, oldImport.package)) {
-      continue;
-    }
-    const moduleIndex = imp.modules.indexOf(oldImport.moduleName);
-    if (moduleIndex < 0) {
-      continue;
-    }
-    if (sameStringArray(oldImport.package, newImport.package)) {
-      const range = imp.moduleRanges[moduleIndex];
-      if (range) {
-        edits.push(TextEdit.replace(lspRange(range), newImport.moduleName));
+  for (const module of state.parse.program.modules) {
+    const explicitImports = module.imports.filter((imp) => !imp.wildcard && !imp.modules.includes("*"));
+    const plans = new Map<ImportDeclNode, Map<string, { package: string[]; modules: string[] }>>();
+    const additions = new Map<ImportDeclNode, string[]>();
+    for (const imp of explicitImports) {
+      const applicable = renames.filter(({ oldImport }) =>
+        sameStringArray(imp.package, oldImport.package) && imp.modules.includes(oldImport.moduleName));
+      if (applicable.length === 0) {
+        continue;
       }
-      continue;
+      const groups = new Map<string, { package: string[]; modules: string[] }>();
+      for (const moduleName of imp.modules) {
+        const rename = applicable.find(({ oldImport }) => oldImport.moduleName === moduleName);
+        const target = rename?.newImport ?? { package: imp.package, moduleName };
+        const key = target.package.join("\0");
+        const group = groups.get(key) ?? { package: target.package, modules: [] };
+        if (!group.modules.includes(target.moduleName)) {
+          group.modules.push(target.moduleName);
+        }
+        groups.set(key, group);
+      }
+      for (const [key, group] of [...groups]) {
+        if (sameStringArray(group.package, imp.package)) {
+          continue;
+        }
+        const existingTarget = explicitImports.find((candidate) => candidate !== imp && sameStringArray(candidate.package, group.package));
+        if (!existingTarget) {
+          continue;
+        }
+        const pending = additions.get(existingTarget) ?? [];
+        for (const name of group.modules) {
+          if (!pending.includes(name) && !existingTarget.modules.includes(name)) {
+            pending.push(name);
+          }
+        }
+        additions.set(existingTarget, pending);
+        groups.delete(key);
+      }
+      plans.set(imp, groups);
     }
-    const newImportDecl = importDeclForPath(newImport, imp.range);
-    if (imp.modules.length === 1) {
-      const addEdit = mergeImportEdit(state, newImportDecl, moduleAtOffset(state, imp.range.start.offset));
-      if (addEdit) {
+    for (const [target, names] of additions) {
+      const groups = plans.get(target);
+      if (groups) {
+        const key = target.package.join("\0");
+        const group = groups.get(key) ?? { package: target.package, modules: [...target.modules] };
+        for (const name of names) {
+          if (!group.modules.includes(name)) group.modules.push(name);
+        }
+        groups.set(key, group);
+      } else if (names.length > 0) {
+        plans.set(target, new Map([[target.package.join("\0"), { package: target.package, modules: [...target.modules, ...names] }]]));
+      }
+    }
+    for (const [imp, groups] of plans) {
+      const ordered = [...groups.values()].sort((left, right) =>
+        Number(!sameStringArray(left.package, imp.package)) - Number(!sameStringArray(right.package, imp.package)));
+      if (ordered.length === 0) {
         edits.push(TextEdit.replace(lspRange(importLineRange(state, imp)), ""));
-        edits.push(addEdit);
-      } else {
-        edits.push(TextEdit.replace(lspRange(imp.range), formatImportStatement(newImportDecl, "")));
+        continue;
       }
-      continue;
-    }
-    edits.push(removeImportModuleEdit(state, imp, moduleIndex));
-    const addEdit = importEditIfMissing(state, newImportDecl, moduleAtOffset(state, imp.range.start.offset));
-    if (addEdit) {
-      edits.push(addEdit);
+      const lineStart = lineStartOffset(state.text, imp.range.start.offset);
+      const indent = state.text.slice(lineStart, imp.range.start.offset);
+      const eol = sourceEol(state.text);
+      const replacement = ordered.map((group, index) => formatImportStatement({ ...imp, package: group.package, modules: group.modules, wildcard: false }, index === 0 ? "" : indent)).join(eol);
+      edits.push(TextEdit.replace(lspRange(imp.range), replacement));
     }
   }
   return edits;
@@ -2416,18 +2892,6 @@ function importDeleteEditsForState(state: FileState, deletedImports: { package: 
     }
   }
   return edits;
-}
-
-function importDeclForPath(importPath: { package: string[]; moduleName: string }, range: VelaRange): ImportDeclNode {
-  return {
-    kind: "ImportDecl",
-    package: importPath.package,
-    packageRanges: [],
-    modules: [importPath.moduleName],
-    moduleRanges: [],
-    wildcard: false,
-    range,
-  };
 }
 
 function sameStringSet(left: string[], right: string[]): boolean {
@@ -2828,7 +3292,8 @@ function castTargetIfSupported(target: string | undefined, source: string | unde
   if (!cleanTarget || !cleanSource || cleanTarget === cleanSource) {
     return undefined;
   }
-  if (cleanTarget === "Bool" || cleanSource === "Bool" || cleanTarget === "F16" || cleanSource === "F16") {
+  if (cleanTarget === "Bool" || cleanSource === "Bool"
+    || cleanSource.endsWith(" class value") || cleanTarget === "F16" || cleanSource === "F16") {
     return undefined;
   }
   return cleanTarget;
@@ -2864,7 +3329,7 @@ function boxedPrimitiveMethodAction(index: WorkspaceIndex, state: FileState, dia
   if (!methodCall || !methodSymbolsForClassSymbol(index, boxedClass).some((method) => method.name === methodCall.method)) {
     return undefined;
   }
-  const onAlloc = methodSymbolsForClassSymbol(index, boxedClass).find((symbol) => symbol.name === "OnAlloc");
+  const onAlloc = directLifecycleSymbolForClassSymbol(index, boxedClass, "OnAlloc");
   const firstParam = onAlloc?.params?.[0]?.name;
   if (!firstParam) {
     return undefined;
@@ -2903,7 +3368,8 @@ function missingReturnText(state: FileState, fn: FunctionDeclNode): string {
   const insert = functionBodyInsertPosition(state, fn);
   const lines = state.text.split(/\r?\n/);
   const closingIndent = (lines[insert.line] ?? "").match(/^\s*/)?.[0] ?? "    ";
-  return `${closingIndent}    ${defaultReturnStatement(fn.returnType)}\n`;
+  const effectiveType = state.analysis.symbols.find((symbol) => symbol.decl === fn)?.type;
+  return `${closingIndent}    ${defaultReturnStatement(fn.returnType, effectiveType)}\n`;
 }
 
 function implementSkeletonAction(index: WorkspaceIndex, state: FileState, diagnostic: Diagnostic): CodeAction | undefined {
@@ -2949,7 +3415,7 @@ function skeletonStubText(state: FileState, cls: ClassDeclNode, skeleton: Functi
   const params = skeleton.params.map((param) => `${typeExprText(param.typeExpr)} ${param.name}`).join(", ");
   return [
     `${memberIndent}${typeExprText(skeleton.returnType)} ${skeleton.name}(${params}) {`,
-    `${bodyIndent}${defaultReturnStatement(skeleton.returnType)}`,
+    `${bodyIndent}${defaultReturnStatement(skeleton.returnType, state.analysis.symbols.find((symbol) => symbol.decl === skeleton)?.type)}`,
     `${memberIndent}}`,
     "",
   ].join("\n");
@@ -2960,14 +3426,14 @@ function methodSignatureFromDecl(method: FunctionDeclNode): string {
   return `${typeExprText(method.returnType)} ${method.name}(${params})`;
 }
 
-function methodSnippetFromDecl(method: FunctionDeclNode): string {
-  return `${methodSignatureFromDecl(method)} {\n    ${defaultReturnStatement(method.returnType)}\n}`;
+function methodSnippetFromDecl(method: FunctionDeclNode, effectiveType?: VelaType): string {
+  return `${methodSignatureFromDecl(method)} {\n    ${defaultReturnStatement(method.returnType, effectiveType)}\n}`;
 }
 
 function methodSnippetFromSymbol(method: VelaSymbol): string {
-  const returnType = typeToString(method.returnType ?? method.type);
-  const params = method.params?.map((param) => `${typeToString(param.type)} ${param.name}`).join(", ") ?? "";
-  return `${returnType} ${method.name}(${params}) {\n    ${defaultReturnStatementForTypeText(returnType)}\n}`;
+  const returnType = sourceTypeToString(method.returnType ?? method.type, method.declaredType);
+  const params = method.params?.map((param) => `${sourceTypeToString(param.type, param.declaredType)} ${param.name}`).join(", ") ?? "";
+  return `${returnType} ${method.name}(${params}) {\n    ${defaultReturnStatementForTypeText(typeToString(method.returnType ?? method.type))}\n}`;
 }
 
 function methodStubTextFromSymbol(state: FileState, cls: ClassDeclNode, method: VelaSymbol): string {
@@ -2976,11 +3442,11 @@ function methodStubTextFromSymbol(state: FileState, cls: ClassDeclNode, method: 
   const closingIndent = (lines[insert.line] ?? "").match(/^\s*/)?.[0] ?? "    ";
   const memberIndent = `${closingIndent}    `;
   const bodyIndent = `${memberIndent}    `;
-  const returnType = typeToString(method.returnType ?? method.type);
-  const params = method.params?.map((param) => `${typeToString(param.type)} ${param.name}`).join(", ") ?? "";
+  const returnType = sourceTypeToString(method.returnType ?? method.type, method.declaredType);
+  const params = method.params?.map((param) => `${sourceTypeToString(param.type, param.declaredType)} ${param.name}`).join(", ") ?? "";
   return [
     `${memberIndent}${returnType} ${method.name}(${params}) {`,
-    `${bodyIndent}${defaultReturnStatementForTypeText(returnType)}`,
+    `${bodyIndent}${defaultReturnStatementForTypeText(typeToString(method.returnType ?? method.type))}`,
     `${memberIndent}}`,
     "",
   ].join("\n");
@@ -2996,18 +3462,8 @@ function typeExprText(typeExpr: TypeExprNode): string {
   return "I16";
 }
 
-function defaultReturnStatement(typeExpr: TypeExprNode): string {
-  const text = typeExprText(typeExpr);
-  if (text === "U0") {
-    return "ret;";
-  }
-  if (text.startsWith("Ptr<")) {
-    return "ret null;";
-  }
-  if (text === "F16") {
-    return "ret 0.0;";
-  }
-  return "ret 0;";
+function defaultReturnStatement(typeExpr: TypeExprNode, effectiveType?: VelaType): string {
+  return defaultReturnStatementForTypeText(effectiveType ? typeToString(effectiveType) : typeExprText(typeExpr));
 }
 
 function defaultReturnStatementForTypeText(typeName: string): string {
@@ -3044,7 +3500,7 @@ function parameterTypeText(type: VelaType | undefined): string {
   if (!type || type.kind === "unknown" || type.kind === "void") {
     return "I16";
   }
-  return type.kind === "bool" ? "I8" : typeToString(type);
+  return typeToString(type);
 }
 
 function createAliasAction(state: FileState, name: string, diagnostic: Diagnostic): CodeAction {
@@ -3520,16 +3976,57 @@ function canRenameLocalTo(index: WorkspaceIndex, symbol: VelaSymbol, newName: st
   if (!state) {
     return true;
   }
-  const fn = functionAtOffset(state, symbol.selectionRange.start.offset);
-  if (!fn) {
+  const symbolScope = bindingScopeRange(state, symbol);
+  if (!symbolScope) {
     return true;
   }
-  return !state.analysis.symbols.some((candidate) =>
-    candidate.id !== symbol.id
-    && (candidate.kind === "local" || candidate.kind === "param")
-    && candidate.name === newName
-    && containsOffset(fn.range, candidate.selectionRange.start.offset)
-  );
+  for (const candidate of state.analysis.symbols) {
+    if (candidate.id === symbol.id || (candidate.kind !== "local" && candidate.kind !== "param") || candidate.name !== newName) {
+      continue;
+    }
+    const candidateScope = bindingScopeRange(state, candidate);
+    if (!candidateScope || !rangesOverlap(symbolScope, candidateScope)) {
+      continue;
+    }
+    if (sameVelaRange(symbolScope, candidateScope)) {
+      return false;
+    }
+    const symbolContainsCandidate = containsVelaRange(symbolScope, candidateScope);
+    const candidateContainsSymbol = containsVelaRange(candidateScope, symbolScope);
+    if (!symbolContainsCandidate && !candidateContainsSymbol) {
+      return false;
+    }
+    const inner = symbolContainsCandidate ? candidate : symbol;
+    const innerScope = symbolContainsCandidate ? candidateScope : symbolScope;
+    const outer = symbolContainsCandidate ? symbol : candidate;
+    const innerDeclarationOffset = inner.selectionRange.start.offset;
+    if (index.referencesFor(outer.id, false).some((ref) =>
+      ref.uri === state.uri
+      && ref.range.start.offset >= innerDeclarationOffset
+      && containsOffset(innerScope, ref.range.start.offset))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function bindingScopeRange(state: FileState, symbol: VelaSymbol): VelaRange | undefined {
+  if (symbol.kind === "param") {
+    return functionAtOffset(state, symbol.selectionRange.start.offset)?.range;
+  }
+  return symbol.kind === "local" ? localScopeRange(state, symbol) : undefined;
+}
+
+function sameVelaRange(left: VelaRange, right: VelaRange): boolean {
+  return left.start.offset === right.start.offset && left.end.offset === right.end.offset;
+}
+
+function containsVelaRange(outer: VelaRange, inner: VelaRange): boolean {
+  return outer.start.offset <= inner.start.offset && inner.end.offset <= outer.end.offset;
+}
+
+function rangesOverlap(left: VelaRange, right: VelaRange): boolean {
+  return left.start.offset < right.end.offset && right.start.offset < left.end.offset;
 }
 
 function textForRange(text: string, range: Range): string {
@@ -3539,33 +4036,139 @@ function textForRange(text: string, range: Range): string {
 }
 
 function fullDocumentRange(text: string): Range {
-  const lines = text.split(/\r?\n/u);
+  const lines = text.split(/\r\n|\r|\n/u);
   const lastLine = Math.max(0, lines.length - 1);
   return Range.create(0, 0, lastLine, lines[lastLine]?.length ?? 0);
 }
 
-function rangeFormattingEdit(original: string, formatted: string, requested: Range): TextEdit | undefined {
-  const originalLines = original.split(/\r?\n/u);
-  const formattedLines = formatted.split(/\r?\n/u);
-  const startLine = Math.max(0, Math.min(requested.start.line, Math.max(0, originalLines.length - 1)));
-  const endLine = Math.max(startLine, Math.min(requested.end.line, Math.max(0, originalLines.length - 1)));
-  const endCharacter = endLine < originalLines.length - 1 ? 0 : originalLines[endLine]?.length ?? 0;
-  const editRange = Range.create(startLine, 0, endLine < originalLines.length - 1 ? endLine + 1 : endLine, endCharacter);
-  const replacementLines = formattedLines.slice(startLine, endLine + 1);
-  const newText = `${replacementLines.join("\n")}${endLine < originalLines.length - 1 ? "\n" : ""}`;
-  return textForRange(original, editRange) === newText ? undefined : TextEdit.replace(editRange, newText);
+function rangeFormattingEdit(
+  original: string,
+  tokens: Token[],
+  requested: Range,
+  preservedRanges: VelaRange[],
+  prefixOperators: Set<number>,
+  indentUnit: string,
+): TextEdit | undefined {
+  const offsets = lineStartOffsets(original);
+  const startLine = Math.max(0, Math.min(requested.start.line, offsets.length - 1));
+  const requestedEndExclusive = requested.end.line + (requested.end.character > 0 ? 1 : 0);
+  const endLineExclusive = Math.max(startLine + 1, Math.min(requestedEndExclusive, offsets.length));
+  const startOffset = offsets[startLine] ?? 0;
+  const endOffset = offsets[endLineExclusive] ?? original.length;
+  if (preservedRanges.some((range) => range.start.offset < endOffset && range.end.offset > startOffset)) {
+    return undefined;
+  }
+  const selectedTokens = tokens.filter((token) => token.kind !== TokenKind.Eof
+    && token.range.start.offset >= startOffset
+    && token.range.start.offset < endOffset);
+  if (selectedTokens.length === 0
+    || selectedTokens.some((token) => token.range.end.offset > endOffset)
+    || tokens.some((token) => token.kind !== TokenKind.Eof && token.range.start.offset < startOffset && token.range.end.offset > startOffset)) {
+    return undefined;
+  }
+  const context = formattingContextBefore(tokens, startOffset);
+  if (context.parenDepth !== 0 || context.bracketDepth !== 0) {
+    return undefined;
+  }
+  const originalText = original.slice(startOffset, endOffset);
+  const hasTrailingEol = /(?:\r\n|\r|\n)$/u.test(originalText);
+  const eol = sourceEol(originalText || original);
+  const firstTokenLine = selectedTokens[0]!.range.start.line - 1;
+  const hasLeadingBlankLine = firstTokenLine > startLine;
+  let newText = normalizeEol(formatTokens(original, selectedTokens, [], prefixOperators, context.braceDepth, indentUnit), eol);
+  if (hasLeadingBlankLine) {
+    newText = `${eol}${newText}`;
+  }
+  if (!hasTrailingEol) {
+    newText = newText.replace(/(?:\r\n|\r|\n)$/u, "");
+  }
+  if (newText === originalText) {
+    return undefined;
+  }
+  const end = endLineExclusive < offsets.length
+    ? { line: endLineExclusive, character: 0 }
+    : fullDocumentRange(original).end;
+  return TextEdit.replace(Range.create(startLine, 0, end.line, end.character), newText);
+}
+
+function formattingIndentUnit(options: FormattingOptions | undefined): string {
+  if (options?.insertSpaces === false) {
+    return "\t";
+  }
+  const tabSize = Number.isFinite(options?.tabSize) ? Math.max(1, Math.min(16, Math.trunc(options!.tabSize))) : 4;
+  return " ".repeat(tabSize);
+}
+
+function sourceEol(text: string): "\r\n" | "\r" | "\n" {
+  const match = /\r\n|\r|\n/u.exec(text);
+  return match?.[0] === "\r\n" ? "\r\n" : match?.[0] === "\r" ? "\r" : "\n";
+}
+
+function normalizeEol(text: string, eol: "\r\n" | "\r" | "\n"): string {
+  return text.replace(/\r\n|\r|\n/gu, eol);
+}
+
+function lineStartOffsets(text: string): number[] {
+  const offsets = [0];
+  for (let index = 0; index < text.length; index++) {
+    if (text[index] === "\r" && text[index + 1] === "\n") {
+      offsets.push(index + 2);
+      index += 1;
+    } else if (text[index] === "\r" || text[index] === "\n") {
+      offsets.push(index + 1);
+    }
+  }
+  return offsets;
+}
+
+function formattingContextBefore(tokens: Token[], offset: number): { braceDepth: number; parenDepth: number; bracketDepth: number } {
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  for (const token of tokens) {
+    if (token.kind === TokenKind.Eof || token.range.start.offset >= offset) {
+      break;
+    }
+    if (token.kind === TokenKind.LBrace) braceDepth += 1;
+    if (token.kind === TokenKind.RBrace) braceDepth = Math.max(0, braceDepth - 1);
+    if (token.kind === TokenKind.LParen) parenDepth += 1;
+    if (token.kind === TokenKind.RParen) parenDepth = Math.max(0, parenDepth - 1);
+    if (token.kind === TokenKind.LBracket) bracketDepth += 1;
+    if (token.kind === TokenKind.RBracket) bracketDepth = Math.max(0, bracketDepth - 1);
+  }
+  return { braceDepth, parenDepth, bracketDepth };
 }
 
 function tokenBefore(tokens: Token[], offset: number): Token | undefined {
   return [...tokens].reverse().find((token) => token.range.end.offset <= offset && token.kind !== TokenKind.Eof && token.kind !== TokenKind.Comment);
 }
 
-function tokenAtOffset(tokens: Token[], offset: number): Token | undefined {
+function navigationTokenAtOffset(tokens: Token[], offset: number): Token | undefined {
+  const rightEdge = tokens
+    .filter((token) => token.kind !== TokenKind.Eof
+      && token.range.end.offset === offset
+      && isNavigationBoundaryToken(token))
+    .sort((left, right) => right.range.start.offset - left.range.start.offset)[0];
+  if (rightEdge) {
+    return rightEdge;
+  }
   return tokens
-    .filter((token) => token.kind !== TokenKind.Eof && token.range.start.offset <= offset && offset <= token.range.end.offset)
+    .filter((token) => token.kind !== TokenKind.Eof && containsOffsetAtCaret(token.range, offset))
     .sort((left, right) =>
-      right.range.start.offset - left.range.start.offset
+      Number(left.range.start.offset !== offset) - Number(right.range.start.offset !== offset)
+      || right.range.start.offset - left.range.start.offset
       || (left.range.end.offset - left.range.start.offset) - (right.range.end.offset - right.range.start.offset))[0];
+}
+
+function navigationProbeOffset(state: FileState, offset: number): number {
+  const token = navigationTokenAtOffset(state.parse.allTokens, offset);
+  return token && token.range.end.offset === offset && isNavigationBoundaryToken(token)
+    ? Math.max(token.range.start.offset, offset - 1)
+    : offset;
+}
+
+function isNavigationBoundaryToken(token: Token): boolean {
+  return /^[_\p{L}][_\p{L}\p{N}]*$/u.test(token.lexeme);
 }
 
 function insideTag(tokens: Token[], offset: number): boolean {
@@ -3596,11 +4199,12 @@ function findImportAt(parse: ParseResult, offset: number): ImportDeclNode | unde
 }
 
 function importTargetsAtOffset(index: WorkspaceIndex, state: FileState, offset: number): { range: VelaRange; targets: FileState[] } | undefined {
+  const probeOffset = navigationProbeOffset(state, offset);
   for (const module of state.parse.program.modules) {
     for (const imp of module.imports) {
       for (let i = 0; i < imp.modules.length; i++) {
         const range = imp.moduleRanges[i];
-        if (!range || !containsOffset(range, offset)) {
+        if (!range || !containsOffset(range, probeOffset)) {
           continue;
         }
         const moduleName = imp.modules[i];
@@ -3718,14 +4322,17 @@ function signatureForCall(index: WorkspaceIndex, state: FileState, call: Callabl
       return undefined;
     }
     const onAlloc = visibleOnAllocSymbolForInit(index, state, call);
-    const params = onAlloc?.params ?? [];
+    const params = (onAlloc?.params ?? []).map((param) => ({
+      ...param,
+      detail: `${param.name}: ${sourceTypeToString(param.type, param.declaredType)}`,
+    }));
     return signatureFromParts(
-      `Ptr<${cls.name}> Init<${cls.name}>(${params.map((param) => `${param.name}: ${typeToString(param.type)}`).join(", ")})`,
+      `Ptr<${cls.name}> Init<${cls.name}>(${params.map((param) => param.detail).join(", ")})`,
       params,
       onAlloc?.documentation,
     );
   } else if (call.kind === "MallocExpr") {
-    return builtinSignature("Ptr<U0> Malloc(I16 size)", [{ name: "size", detail: "I16 size" }], builtinMarkdown("Malloc"));
+    return builtinSignature("Ptr<U0> Malloc(integer-size)", [{ name: "size", detail: "integer-size" }], builtinMarkdown("Malloc"));
   } else if (call.kind === "SizeOfExpr") {
     return builtinSignature("U16 SizeOf(Type)", [{ name: "type", detail: "Type" }], builtinMarkdown("SizeOf"));
   } else if (call.kind === "CastExpr") {
@@ -3738,10 +4345,13 @@ function signatureForCall(index: WorkspaceIndex, state: FileState, call: Callabl
   if (!symbol) {
     return undefined;
   }
-  const params = symbol.params ?? [];
+  const params = (symbol.params ?? []).map((param) => ({
+    ...param,
+    detail: `${sourceTypeToString(param.type, param.declaredType)} ${param.name}`,
+  }));
   const owner = symbol.kind === "method" && symbol.className ? `${symbol.className}.` : "";
   return signatureFromParts(
-    `${typeToString(symbol.returnType ?? symbol.type)} ${owner}${symbol.name}(${params.map((param) => `${typeToString(param.type)} ${param.name}`).join(", ")})`,
+    `${sourceTypeToString(symbol.returnType ?? symbol.type, symbol.declaredType)} ${owner}${symbol.name}(${params.map((param) => param.detail).join(", ")})`,
     params,
     symbol.documentation,
   );
@@ -3761,9 +4371,15 @@ function methodSymbolForCall(index: WorkspaceIndex, state: FileState, call: Meth
   if (!actual || actual.kind !== "class") {
     return undefined;
   }
-  const classSymbol = classSymbolVisibleAtOffset(index, state, actual.name, call.methodRange.start.offset);
+  const classSymbol = classSymbolForResolvedType(index, state, actual, call.methodRange.start.offset);
   return (classSymbol ? methodSymbolsForClassSymbol(index, classSymbol) : methodSymbolsForClass(index, actual.name))
     .find((method) => method.name === call.method);
+}
+
+function classSymbolForResolvedType(index: WorkspaceIndex, state: FileState, type: Extract<VelaType, { kind: "class" }>, offset: number): VelaSymbol | undefined {
+  const resolved = state.analysis.symbols.find((symbol) => symbol.kind === "class" && symbol.type === type);
+  return resolved ? index.symbolById(resolved.id) ?? resolved
+    : classSymbolVisibleAtOffset(index, state, type.name, offset);
 }
 
 type SignatureParam = { name: string; type?: VelaType; detail?: string };
@@ -3771,34 +4387,107 @@ type SignatureParam = { name: string; type?: VelaType; detail?: string };
 function signatureFromParts(label: string, params: SignatureParam[], documentation?: string) {
   return {
     params,
-    info: SignatureInformation.create(label, documentation, ...params.map((param) => ({ label: param.detail ?? `${typeToString(param.type)} ${param.name}` }))),
+    info: {
+      label,
+      documentation: documentation === undefined ? undefined : documentationMarkdown(documentation),
+      parameters: params.map((param) => ({ label: param.detail ?? `${typeToString(param.type)} ${param.name}` })),
+    },
   };
 }
 
 function builtinSignature(label: string, params: SignatureParam[], documentation?: string) {
   return {
     params,
-    info: SignatureInformation.create(label, documentation, ...params.map((param) => ({ label: param.detail ?? param.name }))),
+    info: {
+      label,
+      documentation: documentation === undefined ? undefined : documentationMarkdown(documentation),
+      parameters: params.map((param) => ({ label: param.detail ?? param.name })),
+    },
   };
 }
 
 function activeParameter(tokens: Token[], startOffset: number, offset: number): number {
-  let depth = 0;
-  let active = 0;
+  return callArgumentSlots(tokens, startOffset, offset).length - 1;
+}
+
+function callArgumentSlots(tokens: Token[], startOffset: number, offset: number): Token[][] {
+  const slots: Token[][] = [[]];
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
   for (const token of tokens) {
     if (token.range.start.offset < startOffset || token.range.start.offset >= offset) {
       continue;
     }
-    if (token.kind === TokenKind.LParen) depth += 1;
-    if (token.kind === TokenKind.RParen) depth = Math.max(0, depth - 1);
-    if (token.kind === TokenKind.Comma && depth <= 1) active += 1;
+    if (token.kind === TokenKind.Comment || token.kind === TokenKind.Eof) {
+      continue;
+    }
+    if (token.kind === TokenKind.LParen) {
+      parenDepth += 1;
+      if (token.range.start.offset === startOffset) {
+        continue;
+      }
+    } else if (token.kind === TokenKind.RParen) {
+      parenDepth = Math.max(0, parenDepth - 1);
+    } else if (token.kind === TokenKind.LBracket) {
+      bracketDepth += 1;
+    } else if (token.kind === TokenKind.RBracket) {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+    } else if (token.kind === TokenKind.LBrace) {
+      braceDepth += 1;
+    } else if (token.kind === TokenKind.RBrace) {
+      braceDepth = Math.max(0, braceDepth - 1);
+    }
+    if (token.kind === TokenKind.Comma && parenDepth === 1 && bracketDepth === 0 && braceDepth === 0) {
+      slots.push([]);
+      continue;
+    }
+    if (parenDepth >= 1) {
+      slots.at(-1)!.push(token);
+    }
   }
-  return active;
+  return slots;
+}
+
+function namedArgumentForSlot(slot: Token[]): string | undefined {
+  const first = slot[0];
+  const second = slot[1];
+  return first?.kind === TokenKind.Identifier && second?.kind === TokenKind.Colon
+    ? first.lexeme
+    : undefined;
 }
 
 function boundedActiveParameter(params: SignatureParam[], tokens: Token[], startOffset: number, offset: number): number {
   const active = activeParameter(tokens, startOffset, offset);
   return params.length > 0 ? Math.min(active, params.length - 1) : 0;
+}
+
+function activeParameterForCall(
+  call: CallableNode,
+  params: SignatureParam[],
+  tokens: Token[],
+  startOffset: number,
+  offset: number,
+): number {
+  if (call.kind === "InitExpr") {
+    const slots = callArgumentSlots(tokens, startOffset, offset);
+    const namedArguments = slots.map(namedArgumentForSlot);
+    const currentName = namedArguments.at(-1);
+    const currentNamedIndex = currentName === undefined
+      ? -1
+      : params.findIndex((param) => param.name === currentName);
+    if (currentNamedIndex >= 0) {
+      return currentNamedIndex;
+    }
+    if (namedArguments.some((name) => name !== undefined)) {
+      const usedNames = new Set(namedArguments.slice(0, -1).filter((name): name is string => name !== undefined));
+      const firstUnused = params.findIndex((param) => !usedNames.has(param.name));
+      if (firstUnused >= 0) {
+        return firstUnused;
+      }
+    }
+  }
+  return boundedActiveParameter(params, tokens, startOffset, offset);
 }
 
 function callNodes(node: BaseNode): (CallExprNode | MethodCallExprNode)[] {
@@ -3859,9 +4548,13 @@ function allNodes(node: BaseNode): BaseNode[] {
     case "TypeDecl":
       visitMany((node as TypeDeclNode).methods);
       break;
+    case "AliasDecl":
+      visit((node as AliasDeclNode).targetType);
+      break;
     case "FunctionDecl":
       {
         const fn = node as FunctionDeclNode;
+        visit(fn.returnType);
         visitMany(fn.params);
         if (fn.bodyBlock) {
           visit(fn.bodyBlock);
@@ -3874,86 +4567,142 @@ function allNodes(node: BaseNode): BaseNode[] {
       visit((node as VarDeclNode).typeExpr);
       visit((node as VarDeclNode).initializer);
       break;
+    case "ParamDecl":
+      visit((node as ParamDeclNode).typeExpr);
+      break;
+    case "PtrType":
+      visit((node as PtrTypeNode).inner);
+      break;
     case "BlockStmt":
       visitMany((node as BlockStmtNode).body);
       break;
     case "IfStmt":
-      visit((node as any).condition);
-      visit((node as any).thenBlock);
-      if ((node as any).elseBlock) {
-        visit((node as any).elseBlock);
-      } else {
-        visitMany((node as any).elseBody);
+      {
+        const stmt = node as IfStmtNode;
+        visit(stmt.condition);
+        visit(stmt.thenBlock);
+        if (stmt.elseBlock) {
+          visit(stmt.elseBlock);
+        } else {
+          visitMany(stmt.elseBody);
+        }
       }
       break;
     case "ForStmt":
-      visit((node as any).init);
-      visit((node as any).condition);
-      visit((node as any).update);
-      visit((node as any).bodyBlock);
+      {
+        const stmt = node as ForStmtNode;
+        visit(stmt.init);
+        visit(stmt.condition);
+        visit(stmt.update);
+        visit(stmt.bodyBlock);
+      }
       break;
     case "WhileStmt":
-      visit((node as any).condition);
-      visit((node as any).bodyBlock);
+      {
+        const stmt = node as WhileStmtNode;
+        visit(stmt.condition);
+        visit(stmt.bodyBlock);
+      }
       break;
     case "ReturnStmt":
-      visit((node as any).value);
+      visit((node as ReturnStmtNode).value);
       break;
     case "Assignment":
-      visit((node as any).target);
-      visit((node as any).value);
+      {
+        const stmt = node as AssignmentStmtNode;
+        visit(stmt.target);
+        visit(stmt.value);
+      }
       break;
     case "ExprStmt":
+      visit((node as ExprStmtNode).expr);
+      break;
     case "FreeStmt":
-      visit((node as any).expr);
+      visit((node as FreeStmtNode).expr);
       break;
     case "PrintStmt":
-      visit((node as any).value);
-      visit((node as any).fmt);
+      {
+        const stmt = node as PrintStmtNode;
+        visit(stmt.value);
+        visit(stmt.fmt);
+      }
       break;
     case "AsmBlock":
-      visitMany((node as any).bindings);
+      visitMany((node as AsmBlockNode).bindings);
       break;
     case "BinaryExpr":
-      visit((node as any).left);
-      visit((node as any).right);
+      {
+        const expr = node as BinaryExprNode;
+        visit(expr.left);
+        visit(expr.right);
+      }
       break;
     case "UnaryExpr":
+      visit((node as UnaryExprNode).operand);
+      break;
     case "DerefExpr":
+      visit((node as DerefExprNode).operand);
+      break;
     case "AddressOfExpr":
-      visit((node as any).operand);
+      visit((node as AddressOfExprNode).operand);
       break;
     case "CallExpr":
-      visit((node as any).callee);
-      visitMany((node as any).args);
+      {
+        const expr = node as CallExprNode;
+        visit(expr.callee);
+        visitMany(expr.args);
+      }
       break;
     case "MethodCallExpr":
-      visit((node as any).obj);
-      visitMany((node as any).args);
+      {
+        const expr = node as MethodCallExprNode;
+        visit(expr.obj);
+        visitMany(expr.args);
+      }
       break;
     case "FieldAccessExpr":
-      visit((node as any).obj);
+      visit((node as FieldAccessExprNode).obj);
       break;
     case "IndexExpr":
-      visit((node as any).obj);
-      visit((node as any).index);
+      {
+        const expr = node as IndexExprNode;
+        visit(expr.obj);
+        visit(expr.index);
+      }
       break;
     case "CastExpr":
-      visit((node as any).targetType);
-      visit((node as any).operand);
+      {
+        const expr = node as CastExprNode;
+        visit(expr.targetType);
+        visit(expr.operand);
+      }
       break;
     case "InitExpr":
-      visitMany((node as any).kwargs?.map((arg: any) => arg.value));
+      visitMany((node as InitExprNode).kwargs.map((arg) => arg.value));
       break;
     case "MallocExpr":
-      visit((node as any).size);
+      visit((node as MallocExprNode).size);
       break;
     case "SizeOfExpr":
-      visit((node as any).targetType);
+      visit((node as SizeOfExprNode).targetType);
       break;
     case "MultiDispatchExpr":
-      visitMany((node as any).targets);
-      visitMany((node as any).args);
+      {
+        const expr = node as MultiDispatchExprNode;
+        visitMany(expr.targets);
+        visitMany(expr.args);
+      }
+      break;
+    case "NamedType":
+    case "MissingType":
+    case "AsmBinding":
+    case "IntLiteral":
+    case "FloatLiteral":
+    case "StringLiteral":
+    case "CharLiteral":
+    case "NullLiteral":
+    case "IdentifierExpr":
+    case "MissingExpr":
       break;
   }
   return result;

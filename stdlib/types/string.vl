@@ -1,68 +1,189 @@
+/*@docs
+Provides the byte-oriented `String` view type.
+
+Import this module with `import stdlib::types::{string};`.
+*/
 module string {
+    import stdlib::types::{bool};
+
+    /*@docs
+    Represents a borrowed, fixed-length view of contiguous `U8` values.
+
+    `String` stores a pointer and a byte count. Construction does not copy the
+    buffer, and the object does not append a terminator, resize, or release the
+    referenced buffer. Indexes are zero-based, and all operations treat the
+    contents as raw bytes rather than decoding a text encoding. The buffer must
+    remain valid while the view is in use.
+
+    ```vela
+    module example {
+        import stdlib::types::{string};
+
+        I16 main() {
+            Ptr<U8> bytes = "Vela";
+            String text = Init<String>(p: bytes, length: 4);
+            U8 initial = text.First();
+            Free(text);
+            ret Cast<I16>(initial);
+        }
+    }
+    ```
+    */
     class String {
+        /*@docs
+        Points to the first byte of the borrowed buffer.
+
+        The generated `GetPtr()` accessor returns this address. Writes through
+        this pointer, or through another alias of the buffer, change the bytes
+        subsequently observed by the view.
+        */
         [[get, visible]] Ptr<U8> ptr;
+
+        /*@docs
+        Stores the number of bytes in the view.
+
+        The generated `GetLen()` accessor returns this value. A valid `String`
+        has a non-negative length.
+        */
         [[get, visible]] I16 len;
 
+        /*@docs
+        Initializes a borrowed view without copying the buffer.
+
+        **Parameters**
+
+        - `p`: Pointer to the first byte. It must remain readable for at least
+          `length` bytes while the view is used.
+        - `length`: Number of addressable bytes; must be non-negative.
+
+        Ownership of the buffer remains with the caller.
+        */
         OnAlloc(Ptr<U8> p, I16 length) {
             ptr = p;
             len = length;
         }
 
-        I8 IsEmpty() {
+        /*@docs
+        Returns a shared static `Bool` with payload `1` when the view contains
+        zero bytes, or payload `0` otherwise.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsEmpty() {
             if (len == 0) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
+        /*@docs
+        Returns the byte at a zero-based index.
+
+        **Parameters**
+
+        - `index`: Position to read. The caller must ensure
+          `0 <= index < len`; this method performs no bounds check.
+        */
         U8 CharAt(I16 index) {
             ret ptr[index];
         }
 
+        /*@docs
+        Returns the first byte in the view.
+
+        The view must be non-empty; this method performs no bounds check.
+        */
         U8 First() {
             ret ptr[0];
         }
 
+        /*@docs
+        Returns the last byte in the view.
+
+        The view must be non-empty; this method performs no bounds check.
+        */
         U8 Last() {
             I16 idx = len - 1;
             ret ptr[idx];
         }
 
-        I8 Equals(Ptr<U8> otherPtr, I16 otherLen) {
+        /*@docs
+        Compares this view with another byte sequence.
+
+        **Parameters**
+
+        - `otherPtr`: Pointer to the first byte of the other sequence.
+        - `otherLen`: Number of bytes in the other sequence; must be
+          non-negative. `otherPtr` must be readable for that many bytes.
+
+        Returns a shared static `Bool` with payload `1` when both sequences
+        have the same length and identical bytes, or payload `0` otherwise.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool Equals(Ptr<U8> otherPtr, I16 otherLen) {
             if (len != otherLen) {
-                ret 0;
+                ret false;
             }
             I16 i = 0;
             while (i < len) {
                 U8 a = ptr[i];
                 U8 b = otherPtr[i];
                 if (a != b) {
-                    ret 0;
+                    ret false;
                 }
                 i = i + 1;
             }
-            ret 1;
+            ret true;
         }
 
-        I8 StartsWith(Ptr<U8> otherPtr, I16 otherLen) {
+        /*@docs
+        Tests whether this view begins with another byte sequence.
+
+        **Parameters**
+
+        - `otherPtr`: Pointer to the first byte of the candidate prefix.
+        - `otherLen`: Prefix length; must be non-negative. `otherPtr` must be
+          readable for that many bytes.
+
+        Returns a shared static `Bool` with payload `1` for a matching prefix,
+        including an empty prefix, or payload `0` otherwise.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool StartsWith(Ptr<U8> otherPtr, I16 otherLen) {
             if (otherLen > len) {
-                ret 0;
+                ret false;
             }
             I16 i = 0;
             while (i < otherLen) {
                 U8 a = ptr[i];
                 U8 b = otherPtr[i];
                 if (a != b) {
-                    ret 0;
+                    ret false;
                 }
                 i = i + 1;
             }
-            ret 1;
+            ret true;
         }
 
-        I8 EndsWith(Ptr<U8> otherPtr, I16 otherLen) {
+        /*@docs
+        Tests whether this view ends with another byte sequence.
+
+        **Parameters**
+
+        - `otherPtr`: Pointer to the first byte of the candidate suffix.
+        - `otherLen`: Suffix length; must be non-negative. `otherPtr` must be
+          readable for that many bytes.
+
+        Returns a shared static `Bool` with payload `1` for a matching suffix,
+        including an empty suffix, or payload `0` otherwise.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool EndsWith(Ptr<U8> otherPtr, I16 otherLen) {
             if (otherLen > len) {
-                ret 0;
+                ret false;
             }
             I16 offset = len - otherLen;
             I16 i = 0;
@@ -71,25 +192,41 @@ module string {
                 U8 a = ptr[selfIndex];
                 U8 b = otherPtr[i];
                 if (a != b) {
-                    ret 0;
+                    ret false;
                 }
                 i = i + 1;
             }
-            ret 1;
+            ret true;
         }
 
-        I8 Contains(U8 ch) {
+        /*@docs
+        Returns a shared static `Bool` with payload `1` when the view contains
+        `ch`, or payload `0` otherwise.
+
+        The search compares raw `U8` values from the beginning of the view.
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool Contains(U8 ch) {
             I16 i = 0;
             while (i < len) {
                 U8 c = ptr[i];
                 if (c == ch) {
-                    ret 1;
+                    ret true;
                 }
                 i = i + 1;
             }
-            ret 0;
+            ret false;
         }
 
+        /*@docs
+        Counts occurrences of `ch` in the view.
+
+        **Parameters**
+
+        - `ch`: Raw byte value to count.
+
+        Returns the number of matching bytes as an `I16`.
+        */
         I16 Count(U8 ch) {
             I16 total = 0;
             I16 i = 0;
@@ -103,6 +240,11 @@ module string {
             ret total;
         }
 
+        /*@docs
+        Finds the first occurrence of `ch`.
+
+        Returns its zero-based index, or `-1` when the byte is absent.
+        */
         I16 IndexOf(U8 ch) {
             I16 i = 0;
             while (i < len) {
@@ -115,6 +257,13 @@ module string {
             ret 0 - 1;
         }
 
+        /*@docs
+        Finds the first occurrence of `ch` at or after `start`.
+
+        A negative `start` is treated as `0`. A start at or beyond `len`
+        produces no match. Returns the zero-based index, or `-1` when the byte
+        is absent from the selected range.
+        */
         I16 IndexOfFrom(U8 ch, I16 start) {
             if (start < 0) {
                 start = 0;
@@ -130,6 +279,12 @@ module string {
             ret 0 - 1;
         }
 
+        /*@docs
+        Finds the final occurrence of `ch`.
+
+        Returns its zero-based index, or `-1` when the byte is absent or the
+        view is empty.
+        */
         I16 LastIndexOf(U8 ch) {
             if (len == 0) {
                 ret 0 - 1;
@@ -145,6 +300,18 @@ module string {
             ret 0 - 1;
         }
 
+        /*@docs
+        Copies bytes from this view into `dest` in increasing index order.
+
+        **Parameters**
+
+        - `dest`: Destination buffer. When bytes are copied, it must be writable
+          for the returned number of bytes.
+        - `maxLen`: Maximum number of bytes to copy.
+
+        Returns `min(len, maxLen)` when `maxLen` is positive, otherwise `0`.
+        No terminator is appended, and the view itself is not modified.
+        */
         I16 CopyTo(Ptr<U8> dest, I16 maxLen) {
             if (maxLen <= 0) {
                 ret 0;

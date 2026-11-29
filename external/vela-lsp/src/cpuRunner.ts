@@ -20,6 +20,7 @@ export async function runCpuSimulator(
   cwd: string,
   timeoutMs = 60_000,
   token?: ProcessCancellationToken,
+  pythonCommand?: string,
 ): Promise<CpuRunResult> {
   if (!existsSync(scriptPath)) {
     return { ok: false, stdout: "", stderr: "", error: `CPU simulator entrypoint not found: ${scriptPath}` };
@@ -27,14 +28,29 @@ export async function runCpuSimulator(
   if (!existsSync(assemblyPath)) {
     return { ok: false, stdout: "", stderr: "", error: `compiled assembly file not found: ${assemblyPath}` };
   }
-  const result = await runProcess("python", [scriptPath, assemblyPath], cwd, timeoutMs, token);
+  const python = pythonInvocation(pythonCommand);
+  const result = await runProcess(python.command, [...python.args, scriptPath, assemblyPath], cwd, timeoutMs, token);
   return {
     ok: result.code === 0 && !result.cancelled,
     stdout: result.stdout,
     stderr: result.stderr,
-    error: result.cancelled ? "CPU simulator cancelled" : result.code === 0 ? undefined : result.timedOut ? `CPU simulator timed out after ${timeoutMs}ms` : `CPU simulator exited with code ${result.code}`,
+    error: result.cancelled
+      ? "CPU simulator cancelled"
+      : result.code === 0
+        ? undefined
+        : result.timedOut
+          ? `CPU simulator timed out after ${timeoutMs}ms`
+          : result.code === -1
+            ? `could not start Python command '${python.command}'; set vela.pythonPath to a compatible Python interpreter`
+            : `CPU simulator exited with code ${result.code}`,
     cancelled: result.cancelled,
   };
+}
+
+function pythonInvocation(configured?: string): { command: string; args: string[] } {
+  const command = configured?.trim() || process.env.VELA_PYTHON?.trim() || (process.platform === "win32" ? "py" : "python3");
+  const executable = command.replaceAll("\\", "/").split("/").at(-1)?.toLowerCase();
+  return { command, args: executable === "py" || executable === "py.exe" ? ["-3"] : [] };
 }
 
 function runProcess(

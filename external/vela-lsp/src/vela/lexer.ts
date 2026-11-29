@@ -58,12 +58,19 @@ export interface LexResult {
 }
 
 export class Lexer {
+  private static readonly shiftMnemonics = new Set(["LSL", "LSR", "ASR", "ROR"]);
+  private static readonly conditionCodes = new Set([
+    "EQ", "NE", "CS", "CC", "MI", "PL", "VS", "VC",
+    "HI", "LS", "GE", "LT", "GT", "LE", "AL", "NV",
+  ]);
   private pos = 0;
   private line = 1;
   private column = 1;
   private readonly tokens: Token[] = [];
   private readonly allTokens: Token[] = [];
   private readonly diagnostics: VelaDiagnostic[] = [];
+  private asmState: "source" | "header" | "bindings" | "bodyOpen" | "body" = "source";
+  private asmParenDepth = 0;
 
   constructor(
     private readonly text: string,
@@ -100,6 +107,11 @@ export class Lexer {
     return this.text[this.pos + offset] ?? "\0";
   }
 
+  private peekCodePoint(): string {
+    const codePoint = this.text.codePointAt(this.pos);
+    return codePoint === undefined ? "\0" : String.fromCodePoint(codePoint);
+  }
+
   private currentPosition(): VelaPosition {
     return makePosition(this.line, this.column, this.pos);
   }
@@ -110,10 +122,23 @@ export class Lexer {
     if (ch === "\n") {
       this.line += 1;
       this.column = 1;
+    } else if (ch === "\r") {
+      if (this.peek() !== "\n") {
+        this.line += 1;
+        this.column = 1;
+      }
     } else {
       this.column += 1;
     }
     return ch;
+  }
+
+  private advanceCodePoint(): string {
+    const codePoint = this.peekCodePoint();
+    for (let index = 0; index < codePoint.length; index++) {
+      this.advance();
+    }
+    return codePoint;
   }
 
   private makeToken(kind: TokenKind, value: string, lexeme: string, start: VelaPosition, end?: VelaPosition): Token {
@@ -129,10 +154,131 @@ export class Lexer {
     const token = this.makeToken(kind, value, lexeme, start);
     this.tokens.push(token);
     this.allTokens.push(token);
+    this.trackAsmContext(kind);
   }
 
-  private pushTrivia(kind: TokenKind, value: string, lexeme: string, start: VelaPosition): void {
-    this.allTokens.push(this.makeToken(kind, value, lexeme, start));
+  private trackAsmContext(kind: TokenKind): void {
+    if (this.asmState === "body") {
+      if (kind === TokenKind.RBrace) {
+        this.asmState = "source";
+      }
+      return;
+    }
+
+    if (this.asmState === "source") {
+      if (kind === TokenKind.KwAsm) {
+        this.asmState = "header";
+      }
+      return;
+    }
+
+    if (this.asmState === "header") {
+      if (kind === TokenKind.LParen) {
+        this.asmState = "bindings";
+        this.asmParenDepth = 1;
+      } else if (kind !== TokenKind.KwAsm) {
+        this.asmState = "source";
+      }
+      return;
+    }
+
+    if (this.asmState === "bindings") {
+      if (kind === TokenKind.LParen) {
+        this.asmParenDepth += 1;
+      } else if (kind === TokenKind.RParen) {
+        this.asmParenDepth -= 1;
+        if (this.asmParenDepth === 0) {
+          this.asmState = "bodyOpen";
+        }
+      }
+      return;
+    }
+
+    if (kind === TokenKind.LBrace) {
+      this.asmState = "body";
+    } else {
+      this.asmState = "source";
+    }
+  }
+
+  private static isShiftCore(value: string): boolean {
+    return Lexer.shiftMnemonics.has(value)
+      || (value.endsWith("S") && Lexer.shiftMnemonics.has(value.slice(0, -1)));
+  }
+
+  private static isShiftOpcode(value: string): boolean {
+    const upper = value.toUpperCase();
+    // Match CPU decode fallback ordering. In particular, LSLS is LSL with
+    // the flag bit, not the unrelated LS condition suffix.
+    if (Lexer.isShiftCore(upper)) {
+      return true;
+    }
+    return Lexer.conditionCodes.has(upper.slice(-2))
+      && Lexer.isShiftCore(upper.slice(0, -2));
+  }
+
+  private asmTokensOnCurrentLine(): Token[] {
+    const lineTokens: Token[] = [];
+    for (let index = this.tokens.length - 1; index >= 0; index--) {
+      const token = this.tokens[index]!;
+      if (token.range.start.line !== this.line || token.kind === TokenKind.LBrace) {
+        break;
+      }
+      lineTokens.push(token);
+    }
+    return lineTokens.reverse();
+  }
+
+  private hashIsShiftAmount(): boolean {
+    if (this.asmState !== "body") {
+      return false;
+    }
+    const lineTokens = this.asmTokensOnCurrentLine();
+    if (lineTokens.length === 0) {
+      return false;
+    }
+
+    const previous = lineTokens.at(-1)!;
+    if (previous.kind === TokenKind.Identifier && Lexer.shiftMnemonics.has(previous.value.toUpperCase())) {
+      return true;
+    }
+
+    const opcode = lineTokens[0];
+    return opcode?.kind === TokenKind.Identifier
+      && Lexer.isShiftOpcode(opcode.value)
+      && previous.kind === TokenKind.Comma;
+  }
+
+  private scanAsmImmediate(start: VelaPosition): boolean {
+    if (!this.hashIsShiftAmount()) {
+      return false;
+    }
+    const match = /^#[ \t]*(?:[vV][bB][ \t]*[+-]?[01](?:_?[01])*|[vV][ \t]*[+-]?[0-9](?:_?[0-9])*|[+-]?[0-9](?:_?[0-9])*)/u.exec(
+      this.text.slice(this.pos),
+    );
+    if (!match) {
+      return false;
+    }
+    const lexeme = match[0];
+    const following = this.text[this.pos + lexeme.length] ?? "";
+    if (following !== "" && /[\p{L}\p{N}_]/u.test(following)) {
+      return false;
+    }
+    for (let index = 0; index < lexeme.length; index++) {
+      this.advance();
+    }
+    this.pushToken(TokenKind.AsmImmediate, lexeme, lexeme, start);
+    return true;
+  }
+
+  private pushTrivia(
+    kind: TokenKind,
+    value: string,
+    lexeme: string,
+    start: VelaPosition,
+    commentKind: "ordinary" | "documentation" = "ordinary",
+  ): void {
+    this.allTokens.push({ ...this.makeToken(kind, value, lexeme, start), commentKind });
   }
 
   private addDiagnostic(code: string, message: string, start: VelaPosition, hint?: string): void {
@@ -157,22 +303,12 @@ export class Lexer {
       }
       if (ch === "/" && this.peek(1) === "/") {
         consumed = true;
-        const start = this.currentPosition();
-        let lexeme = "";
-        while (!this.atEnd() && this.peek() !== "\n") {
-          lexeme += this.advance();
-        }
-        this.pushTrivia(TokenKind.Comment, lexeme, lexeme, start);
+        this.scanLineComment();
         continue;
       }
-      if (ch === "#") {
+      if (ch === "/" && this.peek(1) === "*") {
         consumed = true;
-        const start = this.currentPosition();
-        let lexeme = "";
-        while (!this.atEnd() && this.peek() !== "\n") {
-          lexeme += this.advance();
-        }
-        this.pushTrivia(TokenKind.Comment, lexeme, lexeme, start);
+        this.scanBlockComment();
         continue;
       }
       break;
@@ -180,8 +316,63 @@ export class Lexer {
     return consumed;
   }
 
+  private scanLineComment(): void {
+    const start = this.currentPosition();
+    const begin = this.pos;
+    while (!this.atEnd() && this.peek() !== "\r" && this.peek() !== "\n") {
+      this.advance();
+    }
+    const lexeme = this.text.slice(begin, this.pos);
+    this.pushTrivia(TokenKind.Comment, lexeme, lexeme, start);
+  }
+
+  private scanBlockComment(): void {
+    const start = this.currentPosition();
+    const begin = this.pos;
+    const markerEnd = this.pos + "/*@docs".length;
+    const afterMarker = this.text[markerEnd] ?? "";
+    const documentation = this.text.startsWith("/*@docs", this.pos)
+      && (afterMarker === "" || /\s/u.test(afterMarker) || (afterMarker === "*" && this.text[markerEnd + 1] === "/"));
+    this.advance();
+    this.advance();
+    if (documentation) {
+      for (let index = 0; index < "@docs".length; index++) {
+        this.advance();
+      }
+    }
+    const payloadStart = this.pos;
+    while (!this.atEnd() && !(this.peek() === "*" && this.peek(1) === "/")) {
+      this.advance();
+    }
+    const payloadEnd = this.pos;
+    if (this.atEnd()) {
+      const lexeme = this.text.slice(begin, this.pos);
+      const value = documentation
+        ? normalizeDocumentationPayload(this.text.slice(payloadStart, payloadEnd))
+        : lexeme;
+      this.pushTrivia(TokenKind.Comment, value, lexeme, start, documentation ? "documentation" : "ordinary");
+      this.addDiagnostic(
+        "vela.lex.unterminatedBlockComment",
+        documentation ? "unterminated documentation block" : "unterminated block comment",
+        start,
+        "close the block with '*/'",
+      );
+      return;
+    }
+    this.advance();
+    this.advance();
+    const lexeme = this.text.slice(begin, this.pos);
+    const value = documentation
+      ? normalizeDocumentationPayload(this.text.slice(payloadStart, payloadEnd))
+      : lexeme;
+    this.pushTrivia(TokenKind.Comment, value, lexeme, start, documentation ? "documentation" : "ordinary");
+  }
+
   private scanToken(): void {
     const start = this.currentPosition();
+    if (this.peek() === "#" && this.scanAsmImmediate(start)) {
+      return;
+    }
     const two = `${this.peek()}${this.peek(1)}`;
     const twoKind = TWO_CHAR_TOKENS[two];
     if (twoKind) {
@@ -211,12 +402,12 @@ export class Lexer {
       this.scanNumber(start);
       return;
     }
-    if (isIdentifierStart(one)) {
+    if (isIdentifierStart(this.peekCodePoint())) {
       this.scanIdentifier(start);
       return;
     }
 
-    const unexpected = this.advance();
+    const unexpected = this.advanceCodePoint();
     this.addDiagnostic(
       "vela.lex.unexpectedCharacter",
       `unexpected character ${JSON.stringify(unexpected)}`,
@@ -229,7 +420,7 @@ export class Lexer {
     let lexeme = this.advance();
     let value = "";
     while (!this.atEnd() && this.peek() !== '"') {
-      if (this.peek() === "\n") {
+      if (this.peek() === "\r" || this.peek() === "\n") {
         this.addDiagnostic(
           "vela.lex.unterminatedString",
           "unterminated string literal",
@@ -302,11 +493,11 @@ export class Lexer {
         this.pushToken(TokenKind.CharLiteral, value, lexeme, start);
         return;
       }
-      const esc = this.advance();
+      const esc = this.advanceCodePoint();
       lexeme += esc;
       value = decodeEscape(esc, "'");
     } else {
-      if (this.peek() === "\n") {
+      if (this.peek() === "\r" || this.peek() === "\n") {
         this.addDiagnostic(
           "vela.lex.unterminatedChar",
           "unterminated char literal",
@@ -316,7 +507,7 @@ export class Lexer {
         this.pushToken(TokenKind.CharLiteral, value, lexeme, start);
         return;
       }
-      const ch = this.advance();
+      const ch = this.advanceCodePoint();
       lexeme += ch;
       value = ch;
     }
@@ -331,14 +522,6 @@ export class Lexer {
       return;
     }
     lexeme += this.advance();
-    if (value.codePointAt(0) !== undefined && value.codePointAt(0)! > 0xff) {
-      this.addDiagnostic(
-        "vela.lex.charOutOfRange",
-        `char literal U+${value.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")} is outside the U8 range`,
-        start,
-        "Char is U8; use a character with codepoint 0..255",
-      );
-    }
     this.pushToken(TokenKind.CharLiteral, value, lexeme, start);
   }
 
@@ -404,25 +587,13 @@ export class Lexer {
         "check the digits, prefix, exponent, and underscore separators",
       );
     }
-    const normalized = lexeme.replaceAll("_", "");
-    if (kind === TokenKind.IntLiteral && valid) {
-      const value = parseInteger(normalized);
-      if (value > 0xffff) {
-        this.addDiagnostic(
-          "vela.lex.integerOutOfRange",
-          `integer literal ${value} is outside the 16-bit range`,
-          start,
-          "use a value between 0 and 65535",
-        );
-      }
-    }
     this.pushToken(kind, lexeme, lexeme, start);
   }
 
   private scanIdentifier(start: VelaPosition): void {
     const begin = this.pos;
-    while (!this.atEnd() && isIdentifierContinue(this.peek())) {
-      this.advance();
+    while (!this.atEnd() && isIdentifierContinue(this.peekCodePoint())) {
+      this.advanceCodePoint();
     }
     const text = this.text.slice(begin, this.pos);
     this.pushToken(KEYWORDS[text] ?? TokenKind.Identifier, text, text, start);
@@ -434,11 +605,11 @@ function isDigit(ch: string): boolean {
 }
 
 function isIdentifierStart(ch: string): boolean {
-  return /[A-Za-z_]/.test(ch);
+  return ch === "_" || /^\p{L}$/u.test(ch);
 }
 
 function isIdentifierContinue(ch: string): boolean {
-  return /[A-Za-z0-9_]/.test(ch);
+  return ch === "_" || /^[\p{L}\p{N}]$/u.test(ch);
 }
 
 function decodeEscape(ch: string, quote: '"' | "'"): string {
@@ -461,26 +632,33 @@ function validDecimalInteger(text: string): boolean {
 }
 
 function validHexInteger(text: string): boolean {
-  return /^0[xX]/.test(text) && validUnderscoreDigits(text.slice(2), "0-9a-fA-F");
+  const digits = text.slice(2);
+  return /^0[xX]/.test(text) && validUnderscoreDigits(digits.startsWith("_") ? digits.slice(1) : digits, "0-9a-fA-F");
 }
 
 function validBinaryInteger(text: string): boolean {
-  return /^0[bB]/.test(text) && validUnderscoreDigits(text.slice(2), "01");
+  const digits = text.slice(2);
+  return /^0[bB]/.test(text) && validUnderscoreDigits(digits.startsWith("_") ? digits.slice(1) : digits, "01");
 }
 
 function validFloat(text: string): boolean {
   const dec = String.raw`\d+(?:_\d+)*`;
-  const body = new RegExp(String.raw`^(?:${dec}\.${dec}?|${dec}?\.${dec})(?:[eE][+-]?${dec})?$`);
+  const body = new RegExp(String.raw`^${dec}\.(?:${dec})?(?:[eE][+-]?${dec})?$`);
   const expOnly = new RegExp(String.raw`^${dec}[eE][+-]?${dec}$`);
   return (body.test(text) || expOnly.test(text)) && Number.isFinite(Number(text.replaceAll("_", "")));
 }
 
-function parseInteger(normalized: string): number {
-  if (normalized.startsWith("0x") || normalized.startsWith("0X")) {
-    return Number.parseInt(normalized.slice(2), 16);
+export function normalizeDocumentationPayload(payload: string): string {
+  const lines = payload.replace(/\r\n?|\n/gu, "\n").split("\n");
+  while (lines.length > 0 && /^\s*$/u.test(lines[0]!)) {
+    lines.shift();
   }
-  if (normalized.startsWith("0b") || normalized.startsWith("0B")) {
-    return Number.parseInt(normalized.slice(2), 2);
+  while (lines.length > 0 && /^\s*$/u.test(lines.at(-1)!)) {
+    lines.pop();
   }
-  return Number.parseInt(normalized, 10);
+  const nonBlank = lines.filter((line) => !/^\s*$/u.test(line));
+  const commonIndent = nonBlank.length === 0
+    ? 0
+    : Math.min(...nonBlank.map((line) => /^[\t ]*/u.exec(line)?.[0].length ?? 0));
+  return lines.map((line) => line.slice(Math.min(commonIndent, line.length))).join("\n").trim();
 }

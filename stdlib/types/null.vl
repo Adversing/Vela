@@ -1,3 +1,33 @@
+/*@docs
+Provides the named generic-pointer alias `NULL`.
+
+Import it with `import stdlib::types::{null};`. The built-in literal `null`
+does not require this module.
+*/
 module null {
+    /*@docs
+    Names `Ptr<U0>`, Vela's generic pointer type.
+
+    `NULL` changes only the source-level type spelling and has no runtime
+    representation beyond the underlying pointer. The built-in `null` literal
+    is assignable to it.
+
+    ```vela
+    module app {
+        import stdlib::types::{null};
+
+        I16 IsNull(NULL pointer) {
+            if (pointer == null) {
+                ret 1;
+            }
+            ret 0;
+        }
+
+        I16 main() {
+            ret IsNull(null);
+        }
+    }
+    ```
+    */
     alias NULL <- Ptr<U0>;
 }

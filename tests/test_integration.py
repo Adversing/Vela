@@ -5,16 +5,40 @@ import re
 import pytest
 
 from src.main import compile_source
-from src.errors import SemanticError
+from src.errors import CodeGenError, SemanticError
+from tests.codegen_helpers import Compilation, compile_with_symbols
+from tests.cpu_helpers import assemble_programs, run_program
 
 
-def compile(source: str) -> str:
+def compile(source: str) -> Compilation:
     """Compile Vela source and return the assembly text."""
-    return compile_source(source, "test.vl")
+    return compile_with_symbols(source, "test.vl")
 
 
-def compile_project(source: str) -> str:
-    return compile_source(source, "test.vl", project_root=Path(__file__).resolve().parents[1])
+def compile_project(source: str) -> Compilation:
+    return compile_with_symbols(source, "test.vl", project_root=Path(__file__).resolve().parents[1])
+
+
+def test_compile_resolves_imports_across_ordered_project_roots(tmp_path):
+    left = tmp_path / "left"
+    right = tmp_path / "right"
+    (left / "lib").mkdir(parents=True)
+    right.mkdir()
+    (left / "lib" / "math.vl").write_text(
+        "module math { I16 SharedProbe() { ret 7; } }",
+        encoding="utf-8",
+    )
+    source = "module app { import lib::{math}; I16 main() { ret SharedProbe(); } }"
+
+    asm = compile_with_symbols(
+        source,
+        str(right / "main.vl"),
+        project_root=right,
+        project_roots=[right, left],
+    )
+
+    assert f"{asm.symbols.function('main')}:" in asm
+    assert "V7" in asm
 
 
 def test_compile_requires_main_function():
@@ -50,7 +74,7 @@ def test_imports_with_same_declared_module_name_from_different_files_compile(tmp
         encoding="utf-8",
     )
 
-    asm = compile_source(
+    asm = compile_with_symbols(
         """
         module test {
             import pkg_a::{foo};
@@ -62,8 +86,8 @@ def test_imports_with_same_declared_module_name_from_different_files_compile(tmp
         project_root=tmp_path,
     )
 
-    assert "a:" in asm
-    assert "b:" in asm
+    assert f"{asm.symbols.function('a')}:" in asm
+    assert f"{asm.symbols.function('b')}:" in asm
 
 
 def test_imported_global_variable_can_be_referenced(tmp_path):
@@ -73,7 +97,7 @@ def test_imported_global_variable_can_be_referenced(tmp_path):
         encoding="utf-8",
     )
 
-    asm = compile_source(
+    asm = compile_with_symbols(
         """
         module test {
             import pkg::{config};
@@ -84,7 +108,7 @@ def test_imported_global_variable_can_be_referenced(tmp_path):
         project_root=tmp_path,
     )
 
-    assert "answer = 0010101000000000" in asm
+    assert f"{asm.symbols.data('answer')} = 0010101000000000" in asm
     assert "MOVM" in asm
 
 
@@ -95,7 +119,7 @@ def test_imported_alias_can_be_referenced(tmp_path):
         encoding="utf-8",
     )
 
-    asm = compile_source(
+    asm = compile_with_symbols(
         """
         module test {
             import pkg::{types};
@@ -107,7 +131,7 @@ def test_imported_alias_can_be_referenced(tmp_path):
         project_root=tmp_path,
     )
 
-    assert "answer = 0010101000000000" in asm
+    assert f"{asm.symbols.data('answer')} = 0010101000000000" in asm
 
 
 def test_imported_alias_does_not_leak_to_sibling_module(tmp_path):
@@ -250,7 +274,7 @@ class TestHelloWorld:
                 }
             }
         """)
-        assert "__syscall" in asm
+        assert f"{asm.symbols.runtime('__syscall')}:" in asm
 
 
 class TestArithmetic:
@@ -311,8 +335,8 @@ class TestArithmetic:
                 I16 main() { ret rem(x, y); }
             }
         """)
-        assert "# Signed modulo" in asm
-        assert "__smod_neg_" in asm
+        assert asm.local_labels("smod_")
+        assert asm.local_labels("smod_neg")
         assert "RSB" in asm
 
     def test_signed_modulo_by_zero_runtime_path_returns_zero(self):
@@ -329,7 +353,7 @@ class TestArithmetic:
                 I16 main() { ret rem(7, zero); }
             }
         """)
-        assert "__smod_zero_" in asm
+        assert asm.local_labels("smod_zero")
         assert "MOV" in asm and "V0" in asm
 
     def test_float_unary_minus_uses_fp_subtract(self):
@@ -362,7 +386,7 @@ class TestFunctionCalls:
                 }
             }
         """)
-        assert "BL keep" in asm
+        assert f"BL {asm.symbols.function('keep')}\n" in asm
 
     def test_function_label_present(self):
         asm = compile("""
@@ -379,7 +403,7 @@ class TestFunctionCalls:
                 }
             }
         """)
-        assert "keep:" in asm
+        assert f"{asm.symbols.function('keep')}:" in asm
 
     def test_callee_function_referenced(self):
         asm = compile("""
@@ -397,7 +421,8 @@ class TestFunctionCalls:
                 }
             }
         """)
-        assert "BL double" in asm or "double:" in asm
+        target = asm.symbols.function("double")
+        assert f"BL {target}\n" in asm or f"{target}:" in asm
 
     def test_recursive_function(self):
         asm = compile("""
@@ -412,8 +437,8 @@ class TestFunctionCalls:
                 }
             }
         """)
-        assert "factorial:" in asm
-        assert "BL factorial" in asm
+        assert f"{asm.symbols.function('factorial')}:" in asm
+        assert f"BL {asm.symbols.function('factorial')}\n" in asm
 
 
 class TestConditionals:
@@ -465,7 +490,7 @@ class TestConditionals:
             }
         """)
         assert "CMP" in asm
-        assert "__if" in asm.lower() or "else" in asm.lower() or "BEQ" in asm or "BNE" in asm
+        assert "BEQ" in asm or "BNE" in asm
 
 
 class TestClassAllocation:
@@ -491,29 +516,30 @@ class TestClassAllocation:
 
     def test_produces_malloc_runtime(self):
         asm = compile(self.BASIC_CLASS)
-        assert "__malloc" in asm
+        assert f"{asm.symbols.runtime('__malloc')}:" in asm
 
     def test_produces_free_runtime(self):
         asm = compile(self.BASIC_CLASS)
-        assert "__free" in asm
+        assert f"{asm.symbols.runtime('__free')}:" in asm
 
     def test_on_alloc_is_inlined_when_statically_reachable(self):
         asm = compile(self.BASIC_CLASS)
-        assert "Foo_OnAlloc:" not in asm
-        assert "__vtable_Foo" in asm
-        assert "BL __malloc" in asm
+        assert f"{asm.symbols.function('Foo_OnAlloc')}:" not in asm
+        assert asm.symbols.data("__vtable_Foo") in asm
+        assert f"BL {asm.symbols.runtime('__malloc')}\n" in asm
         assert "SAVEM" in asm
 
     def test_on_free_label(self):
         asm = compile(self.BASIC_CLASS)
         # Foo has empty OnFree so it falls back to Storeable_OnFree
-        assert "Storeable_OnFree:" in asm
-        storeable_body = asm.split("Storeable_OnFree:", 1)[1].split("\n\n", 1)[0]
-        assert "BL __free" in storeable_body
+        target = asm.symbols.function("Storeable_OnFree")
+        assert f"{target}:" in asm
+        storeable_body = asm.split(f"{target}:", 1)[1].split("\n\n", 1)[0]
+        assert f"BL {asm.symbols.runtime('__free')}\n" in storeable_body
 
     def test_bundled_storeable_resolves_outside_project_root(self, tmp_path):
-        asm = compile_source(self.BASIC_CLASS, str(tmp_path / "program.vl"))
-        assert "Storeable_OnFree:" in asm
+        asm = compile_with_symbols(self.BASIC_CLASS, str(tmp_path / "program.vl"))
+        assert f"{asm.symbols.function('Storeable_OnFree')}:" in asm
 
     def test_field_stored_by_offset(self):
         asm = compile(self.BASIC_CLASS)
@@ -521,7 +547,7 @@ class TestClassAllocation:
         lines = asm.splitlines()
         for line in lines:
             stripped = line.strip()
-            if stripped and not stripped.startswith("#") and not stripped.endswith(":"):
+            if stripped and not stripped.startswith("//") and not stripped.endswith(":"):
                 # Assembly instructions should not reference bare field name "val"
                 tokens = stripped.split()
                 for tok in tokens:
@@ -571,59 +597,63 @@ class TestAsmSections:
     def test_syscall_routine(self):
         # Only emitted when Print/syscall is used
         asm = compile(self.SYSCALL_PROGRAM)
-        assert "__syscall" in asm
+        assert f"{asm.symbols.runtime('__syscall')}:" in asm
 
     def test_malloc_routine(self):
         # Only emitted when class allocation is used
         asm = compile(self.ALLOC_PROGRAM)
-        assert "__malloc" in asm
+        assert f"{asm.symbols.runtime('__malloc')}:" in asm
 
     def test_free_routine(self):
         # Only emitted when Free is used
         asm = compile(self.ALLOC_PROGRAM)
-        assert "__free" in asm
+        assert f"{asm.symbols.runtime('__free')}:" in asm
 
     def test_heap_start_in_space(self):
         # Only emitted when malloc/free is used
         asm = compile(self.ALLOC_PROGRAM)
-        assert "__heap_start" in asm
+        assert f"{asm.symbols.data('__heap_start')} : 2" in asm
 
     def test_free_list_head_in_space(self):
         # Only emitted when malloc/free is used
         asm = compile(self.ALLOC_PROGRAM)
-        assert "__free_list_head" in asm
+        assert f"{asm.symbols.data('__free_list_head')} : 2" in asm
 
     def test_allocator_runtime_uses_unsigned_heap_comparisons(self):
         asm = compile(self.ALLOC_PROGRAM)
-        assert "BCS __malloc_found" in asm
-        assert "BCC __malloc_use_whole" in asm
-        assert "BCC __free_insert" in asm
-        assert "__free_coalesce_prev:" in asm
+        found = asm.symbols.local("__malloc", "found")
+        whole = asm.symbols.local("__malloc", "use_whole")
+        insert = asm.symbols.local("__free", "insert")
+        coalesce = asm.symbols.local("__free", "coalesce_prev")
+        assert f"BCS {found}\n" in asm
+        assert f"BCC {whole}\n" in asm
+        assert f"BCC {insert}\n" in asm
+        assert f"{coalesce}:" in asm
         assert "MOV R3, R6\n    ADD R3, R3, V2\n    SAVEM R4, [R3]" in asm
-        assert "BGE __malloc_found" not in asm
-        assert "BLT __malloc_use_whole" not in asm
-        assert "BLT __free_insert" not in asm
+        assert f"BGE {found}\n" not in asm
+        assert f"BLT {whole}\n" not in asm
+        assert f"BLT {insert}\n" not in asm
 
     def test_minimal_program_no_runtime(self):
         """Dead runtime elimination: minimal program shouldn't include unused runtime."""
         asm = compile(self.MINIMAL_PROGRAM)
         # Minimal program should NOT include these since they're not used
-        assert "__malloc" not in asm
-        assert "__free" not in asm
-        assert "__heap_start" not in asm
-        assert "__syscall" not in asm
-        assert "__vdispatch" not in asm
-        assert "__free_list_head" not in asm
-        assert "__syscall_param" not in asm
-        assert "__syscall_id" not in asm
+        assert asm.symbols.runtime("__malloc") not in asm
+        assert asm.symbols.runtime("__free") not in asm
+        assert asm.symbols.data("__heap_start") not in asm
+        assert asm.symbols.runtime("__syscall") not in asm
+        assert asm.symbols.runtime("__vdispatch") not in asm
+        assert asm.symbols.data("__free_list_head") not in asm
+        assert asm.symbols.data("__syscall_param") not in asm
+        assert asm.symbols.data("__syscall_id") not in asm
 
     def test_print_only_does_not_pull_allocator(self):
         asm = compile(self.SYSCALL_PROGRAM)
-        assert "__syscall" in asm
-        assert "__malloc" not in asm
-        assert "__free" not in asm
-        assert "__heap_start" not in asm
-        assert "__free_list_head" not in asm
+        assert f"{asm.symbols.runtime('__syscall')}:" in asm
+        assert asm.symbols.runtime("__malloc") not in asm
+        assert asm.symbols.runtime("__free") not in asm
+        assert asm.symbols.data("__heap_start") not in asm
+        assert asm.symbols.data("__free_list_head") not in asm
 
     def test_allocator_program_does_not_pull_syscall(self):
         asm = compile("""
@@ -640,15 +670,15 @@ class TestAsmSections:
                 }
             }
         """)
-        assert "__malloc" in asm
-        assert "__free" in asm
-        assert "__heap_start" in asm
-        assert "__syscall" not in asm
+        assert f"{asm.symbols.runtime('__malloc')}:" in asm
+        assert f"{asm.symbols.runtime('__free')}:" in asm
+        assert asm.symbols.data("__heap_start") in asm
+        assert asm.symbols.runtime("__syscall") not in asm
 
     def test_virtual_dispatch_runtime_not_forced(self):
         """If a program does not require virtual dispatch, __vdispatch should stay absent."""
         asm = compile(self.MINIMAL_PROGRAM)
-        assert "__vdispatch" not in asm
+        assert asm.symbols.runtime("__vdispatch") not in asm
 
 
 class TestLoops:
@@ -704,8 +734,8 @@ class TestPointers:
                 }
             }
         """)
-        assert "Node_OnAlloc:" not in asm
-        assert "__vtable_Node" in asm
+        assert f"{asm.symbols.function('Node_OnAlloc')}:" not in asm
+        assert asm.symbols.data("__vtable_Node") in asm
         # Verify field access uses offsets, even when OnAlloc is inlined.
         assert "SAVEM" in asm
 
@@ -731,8 +761,8 @@ class TestMultipleFunctions:
                 }
             }
         """)
-        assert "foo:" in asm
-        assert "bar:" in asm
+        assert f"{asm.symbols.function('foo')}:" in asm
+        assert f"{asm.symbols.function('bar')}:" in asm
         assert "main:" in asm
 
 
@@ -746,7 +776,7 @@ class TestGlobalVariables:
                 }
             }
         """)
-        assert "counter" in asm
+        assert f"{asm.symbols.data('counter')} =" in asm
 
     def test_negative_global_integer_initializer_is_encoded(self):
         asm = compile("""
@@ -755,7 +785,7 @@ class TestGlobalVariables:
                 I16 main() { ret counter; }
             }
         """)
-        assert "counter = 1111111111111111" in asm
+        assert f"{asm.symbols.data('counter')} = 1111111111111111" in asm
 
     def test_byte_global_initializer_and_load_use_byte_width(self):
         asm = compile("""
@@ -764,7 +794,7 @@ class TestGlobalVariables:
                 I16 main() { ret flag; }
             }
         """)
-        assert "flag = 11111111" in asm
+        assert f"{asm.symbols.data('flag')} = 11111111" in asm
         assert any(
             line.strip().startswith("MOV ") and "[R" in line
             for line in asm.splitlines()
@@ -778,7 +808,7 @@ class TestGlobalVariables:
                 I16 main() { ret letter; }
             }
         """)
-        assert "letter = 01000001" in asm
+        assert f"{asm.symbols.data('letter')} = 01000001" in asm
 
     def test_negative_global_float_initializer_is_encoded(self):
         asm = compile("""
@@ -787,7 +817,7 @@ class TestGlobalVariables:
                 F16 main() { ret temp; }
             }
         """)
-        assert "temp = F-1.5" in asm
+        assert f"{asm.symbols.data('temp')} = F-1.5" in asm
 
 
 class TestExamplePrograms:
@@ -802,7 +832,7 @@ class TestExamplePrograms:
             }
         """)
         assert "main:" in asm
-        assert "__syscall" in asm
+        assert f"{asm.symbols.runtime('__syscall')}:" in asm
 
     def test_factorial(self):
         asm = compile("""
@@ -820,8 +850,8 @@ class TestExamplePrograms:
                 }
             }
         """)
-        assert "factorial:" in asm
-        assert "BL factorial" in asm
+        assert f"{asm.symbols.function('factorial')}:" in asm
+        assert f"BL {asm.symbols.function('factorial')}\n" in asm
         assert "MUL" in asm
 
     def test_linked_list_structure(self):
@@ -850,12 +880,12 @@ class TestExamplePrograms:
                 }
             }
         """)
-        assert "Node_OnAlloc:" not in asm
+        assert f"{asm.symbols.function('Node_OnAlloc')}:" not in asm
         # Node has empty OnFree → falls back to Storeable_OnFree
-        assert "Storeable_OnFree:" in asm
-        assert "Node_getValue:" not in asm
-        assert "__malloc" in asm
-        assert "__free" in asm
+        assert f"{asm.symbols.function('Storeable_OnFree')}:" in asm
+        assert f"{asm.symbols.function('Node_getValue')}:" not in asm
+        assert f"{asm.symbols.runtime('__malloc')}:" in asm
+        assert f"{asm.symbols.runtime('__free')}:" in asm
 
 
 class TestNoBareFieldNames:
@@ -880,7 +910,7 @@ class TestNoBareFieldNames:
         # Check that instruction operands don't contain bare field references
         for line in asm.splitlines():
             stripped = line.strip()
-            if not stripped or stripped.startswith("#") or stripped.endswith(":"):
+            if not stripped or stripped.startswith("//") or stripped.endswith(":"):
                 continue
             # Labels section (space:) may have names, but instructions shouldn't
             # have raw field names as operands
@@ -931,8 +961,9 @@ class TestCompletedRuntimeFeatures:
                 }
             }
         """)
-        assert "Abs:" in asm
-        assert "BL Abs" in asm or "__inl" in asm
+        target = asm.symbols.function("Abs")
+        assert f"{target}:" in asm
+        assert f"BL {target}\n" in asm
 
     def test_cast_expression_compiles_as_noop(self):
         asm = compile("""
@@ -957,8 +988,9 @@ class TestCompletedRuntimeFeatures:
                 }
             }
         """)
-        assert '__str_1 = "Hi\\0"' in asm
-        assert "MOV R0, __str_1" in asm
+        string = asm.symbols.data("__str_1")
+        assert f'{string} = "Hi\\0"' in asm
+        assert f"MOV R0, ={string}" in asm
 
     def test_byte_index_uses_byte_load(self):
         asm = compile("""
@@ -998,8 +1030,11 @@ class TestCompletedRuntimeFeatures:
                 }
             }
         """)
-        assert "V256" not in asm
-        assert "CMP" in asm
+        entry = asm.symbols.function("main")
+        body = asm.split(f"\n{entry}:\n", 1)[1].split("\n\n", 1)[0]
+        assert "V256" not in body
+        assert "CMP" in body
+        assert run_program(asm)["registers"]["R0"]["dec"] == 1
 
     def test_word_index_scales_by_two(self):
         asm = compile("""
@@ -1031,10 +1066,12 @@ class TestCompletedRuntimeFeatures:
                 }
             }
         """)
-        assert "destroyed" in asm
+        assert asm.symbols.data("destroyed") in asm
         assert "V7" in asm
-        if "BL Foo_OnFree" in asm and "BL __free" in asm:
-            assert asm.index("BL Foo_OnFree") < asm.index("BL __free")
+        destructor = f"BL {asm.symbols.function('Foo_OnFree')}\n"
+        free = f"BL {asm.symbols.runtime('__free')}\n"
+        if destructor in asm and free in asm:
+            assert asm.index(destructor) < asm.index(free)
 
     def test_init_without_onalloc_does_not_call_missing_constructor(self):
         asm = compile("""
@@ -1053,9 +1090,11 @@ class TestCompletedRuntimeFeatures:
                 }
             }
         """)
-        assert "Plain_OnAlloc" not in asm
-        assert "BL __malloc" in asm
-        assert "BL __free" in asm
+        constructor = asm.symbols.function("Plain_OnAlloc")
+        assert f"{constructor}:" not in asm
+        assert f"BL {constructor}\n" not in asm
+        assert f"BL {asm.symbols.runtime('__malloc')}\n" in asm
+        assert f"BL {asm.symbols.runtime('__free')}\n" in asm
 
     def test_inherited_fields_are_addressed_from_parent_layout(self):
         asm = compile("""
@@ -1102,11 +1141,12 @@ class TestCompletedRuntimeFeatures:
                     I16 b = 2;
                     I16 c = 3;
                     I16 d = 4;
-                    ret combine(d, c, b, a);
+                    I16 reversed = combine(d, c, b, a);
+                    ret reversed + combine(a, b, c, d);
                 }
             }
         """)
-        assert "BL combine" in asm
+        assert f"BL {asm.symbols.function('combine')}\n" in asm
         assert "SAVEM" in asm and "MOVM R0" in asm
 
     def test_stack_arguments_are_loaded_from_frame(self):
@@ -1122,11 +1162,12 @@ class TestCompletedRuntimeFeatures:
                     ret e * 10 + f;
                 }
                 I16 main() {
-                    ret six(1, 2, 3, 4, 5, 6);
+                    I16 first = six(1, 2, 3, 4, 5, 6);
+                    ret first + six(6, 5, 4, 3, 2, 1);
                 }
             }
         """)
-        assert "BL six" in asm
+        assert f"BL {asm.symbols.function('six')}\n" in asm
         assert "MOV R12, R11" in asm
         assert "ADD R12, R12, V4" in asm
 
@@ -1173,7 +1214,7 @@ class TestCompletedRuntimeFeatures:
                 }
             }
         """)
-        assert "MOV" in asm and "g" in asm
+        assert "MOV" in asm and asm.symbols.data("g") in asm
         assert "MOVM" in asm
 
     def test_inline_asm_callee_saved_register_is_preserved(self):
@@ -1227,6 +1268,67 @@ class TestCompletedRuntimeFeatures:
         setup_window = lines[max(0, asm_idx - 4):asm_idx]
         assert any(re.match(r"MOV\s+R0\s*,\s*R\d+", line) for line in setup_window)
 
+    def test_inline_asm_literals_remain_quoted_in_de1_output(self):
+        asm = compile(r'''
+            module test {
+                I16 main() {
+                    ASM() {
+                        TEXT V0, V0, "# // /*", V255
+                        MOV R0, '#'
+                    }
+                    ret 0;
+                }
+            }
+        ''')
+
+        assert 'TEXT V0, V0, "# // /*", V255' in asm
+        assert "MOV R0, '#'" in asm
+        image, _symbols = assemble_programs(asm)[0]
+        assert b"# // /*\0" in image
+
+    def test_inline_asm_hash_shift_amounts_are_normalized_for_cpu_output(self):
+        asm = compile("""
+            module test {
+                I16 main() {
+                    ASM() {
+                        LSL R0, R1, #5
+                        LSR R2, # 1_0
+                        ADD R3, R3, R4 LSL #V5
+                        ADD R5, R5, R6, ASR # VB0_101
+                        ROR R7, R8, #+5
+                        LSL R9, R10, #V+5
+                        LSR R11, R12, #VB+00101
+                        LSL R2, R3, #V +5
+                        LSR R4, R5, #VB +00101
+                    }
+                    ret 0;
+                }
+            }
+        """)
+
+        assert "LSL R0, R1, V5" in asm
+        assert "LSR R2, R2, V10" in asm
+        assert "ADD R3, R3, R4 LSL V5" in asm
+        assert "ADD R5, R5, R6, ASR V5" in asm
+        assert "ROR R7, R8, V5" in asm
+        assert "LSL R9, R10, V5" in asm
+        assert "LSR R11, R12, V5" in asm
+        assert "LSL R2, R3, V5" in asm
+        assert "LSR R4, R5, V5" in asm
+        assert "#" not in asm
+        assert assemble_programs(asm)[0][0]
+
+    def test_inline_asm_negative_shift_is_rejected(self):
+        with pytest.raises(CodeGenError, match=r"ASM shift amount -1 is outside 0\.\.31"):
+            compile("""
+                module test {
+                    I16 main() {
+                        ASM() { ASR R0, R1, #-1 }
+                        ret 0;
+                    }
+                }
+            """)
+
     def test_inline_asm_pointer_input_prevents_scalar_replacement(self):
         asm = compile("""
             module test {
@@ -1245,8 +1347,12 @@ class TestCompletedRuntimeFeatures:
                 }
             }
         """)
-        assert "BL __malloc" in asm
-        assert re.search(r"SAVEM\s+R0\s*,\s*\[\s*sink\s*\]", asm)
+        assert f"BL {asm.symbols.runtime('__malloc')}\n" in asm
+        sink = asm.symbols.data("sink")
+        assert re.search(
+            rf"MOV\s+(R\d+),\s*={re.escape(sink)}\s*\n\s*SAVEM\s+R0,\s*\[\1\]",
+            asm,
+        )
 
     def test_spill_slots_are_materialized(self):
         asm = compile("""

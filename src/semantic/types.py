@@ -67,37 +67,37 @@ class FloatType(VelaType):
 @dataclass(frozen=True)
 class PtrType_(VelaType):
     inner: VelaType = field(default_factory=VoidType)
+    # Source spelling and the implicit reference introduced by a class name
+    # are not part of the runtime type or its identity.
+    source_name: str | None = field(default=None, compare=False)
+    implicit_class_ref: bool = field(default=False, compare=False)
 
     def size(self) -> int:
         return 2  # 16-bit address
 
     def __str__(self) -> str:
-        return f"Ptr<{self.inner}>"
+        return self.source_name or self._pointer_spelling()
 
-
-@dataclass(frozen=True)
-class BoolType(VelaType):
-    """Distinct boolean type.  Same runtime footprint as U8 but NOT
-    implicitly convertible to/from any integer type."""
-
-    def size(self) -> int:
-        return 1
-
-    def is_numeric(self) -> bool:
-        return False
-
-    def __str__(self) -> str:
-        return "Bool"
+    def _pointer_spelling(self) -> str:
+        # Inferred addresses have no declared spelling. Expanding inner
+        # pointers is essential: &object has type Ptr<Ptr<Box>>, not Ptr<Box>
+        # just because the object's annotation was the shorthand `Box`.
+        inner = self.inner._pointer_spelling() if isinstance(self.inner, PtrType_) else str(self.inner)
+        return f"Ptr<{inner}>"
 
 
 @dataclass(frozen=True)
 class ClassType(VelaType):
     name: str = ""
-    parent: str | None = None
-    fields: tuple[tuple[str, VelaType], ...] = ()
-    methods: tuple[str, ...] = ()
+    # Class names are unique in the compilation's flat namespace. Layout
+    # snapshots (including forward/self-reference placeholders) must not
+    # change nominal identity or recursively participate in equality/hash.
+    parent: str | None = field(default=None, compare=False)
+    fields: tuple[tuple[str, VelaType], ...] = field(default=(), compare=False)
+    methods: tuple[str, ...] = field(default=(), compare=False)
     vtable_index: dict[str, int] = field(default_factory=dict, hash=False, compare=False)
-    total_size: int = 0
+    total_size: int = field(default=0, compare=False)
+    is_boolean: bool = field(default=False, compare=False)
 
     def size(self) -> int:
         return self.total_size
@@ -123,7 +123,6 @@ I8 = IntType(bits=8, signed=True)
 U16 = IntType(bits=16, signed=False)
 I16 = IntType(bits=16, signed=True)
 F16 = FloatType(bits=16)
-BOOL = BoolType()
 NULL_PTR = PtrType_(inner=VoidType())
 
 PRIMITIVE_MAP: dict[str, VelaType] = {
@@ -133,13 +132,9 @@ PRIMITIVE_MAP: dict[str, VelaType] = {
 
 
 def is_bool_like(ty: VelaType) -> bool:
-    """True for internal BoolType *and* the stdlib Bool class (Ptr<Bool>)."""
-    if isinstance(ty, BoolType):
-        return True
+    """Only references to the resolver-proven standard-library Bool class."""
     if isinstance(ty, PtrType_) and isinstance(ty.inner, ClassType):
-        return ty.inner.name == "Bool"
-    if isinstance(ty, ClassType):
-        return ty.name == "Bool"
+        return ty.inner.is_boolean
     return False
 
 

@@ -43,8 +43,8 @@ class TestKeywords:
         assert tok.value == text
 
     @pytest.mark.parametrize("text, expected_kind", [
-        ("true",  TokenKind.BOOL_TRUE),
-        ("false", TokenKind.BOOL_FALSE),
+        ("true",  TokenKind.IDENTIFIER),
+        ("false", TokenKind.IDENTIFIER),
         ("null",  TokenKind.NULL_LITERAL),
     ])
     def test_literal_keywords(self, text, expected_kind):
@@ -197,7 +197,13 @@ class TestIntLiterals:
         assert tok.kind == TokenKind.INT_LITERAL
         assert tok.value == "1_000"
 
-    @pytest.mark.parametrize("source", ["0x", "0X", "0x_", "0xG", "0b", "0B", "0b_", "0b2", "123_"])
+    @pytest.mark.parametrize("source", ["0x_CA", "0x_C_A", "0b_1010", "0b_1_0"])
+    def test_prefixed_integer_allows_single_separator_after_prefix(self, source):
+        tok = first_token(source)
+        assert tok.kind == TokenKind.INT_LITERAL
+        assert tok.value == source
+
+    @pytest.mark.parametrize("source", ["0x", "0X", "0x_", "0x__CA", "0xCA_", "0xG", "0b", "0B", "0b_", "0b__1010", "0b1010_", "0b2", "123_"])
     def test_invalid_integer_literal_raises(self, source):
         with pytest.raises(LexerError, match="invalid numeric literal"):
             tokenize(source)
@@ -217,7 +223,13 @@ class TestFloatLiterals:
         tok = first_token("2.5e-3")
         assert tok.kind == TokenKind.FLOAT_LITERAL
 
-    @pytest.mark.parametrize("source", ["1e", "1e+", "1e-", "1_.0", "1.0_"])
+    @pytest.mark.parametrize("source", ["1.", "1.e2", "1_000.", "1e2_3", "1_2e3_4"])
+    def test_compiler_valid_float_forms(self, source):
+        tok = first_token(source)
+        assert tok.kind == TokenKind.FLOAT_LITERAL
+        assert tok.value == source
+
+    @pytest.mark.parametrize("source", ["1e", "1e+", "1e-", "1_.0", "1.0_", "1._2", "1e_2"])
     def test_invalid_float_literal_raises(self, source):
         with pytest.raises(LexerError, match="invalid numeric literal"):
             tokenize(source)
@@ -252,6 +264,13 @@ class TestStringLiterals:
         with pytest.raises(LexerError, match="unterminated string literal"):
             tokenize('"unterminated\\')
 
+    @pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"])
+    @pytest.mark.parametrize("escaped", [False, True])
+    def test_string_cannot_continue_across_newline(self, newline, escaped):
+        prefix = '"unterminated\\' if escaped else '"unterminated'
+        with pytest.raises(LexerError, match="unterminated string literal"):
+            tokenize(f'{prefix}{newline}next"')
+
 
 class TestCharLiterals:
     def test_simple_char(self):
@@ -280,16 +299,23 @@ class TestCharLiterals:
         with pytest.raises(LexerError, match="unterminated char literal"):
             tokenize("'\\")
 
+    @pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"])
+    @pytest.mark.parametrize("escaped", [False, True])
+    def test_char_cannot_continue_across_newline(self, newline, escaped):
+        prefix = "'\\" if escaped else "'"
+        with pytest.raises(LexerError, match="unterminated char literal"):
+            tokenize(f"{prefix}{newline}'")
+
 
 class TestBoolLiterals:
     def test_true(self):
         tok = first_token("true")
-        assert tok.kind == TokenKind.BOOL_TRUE
+        assert tok.kind == TokenKind.IDENTIFIER
         assert tok.value == "true"
 
     def test_false(self):
         tok = first_token("false")
-        assert tok.kind == TokenKind.BOOL_FALSE
+        assert tok.kind == TokenKind.IDENTIFIER
         assert tok.value == "false"
 
 
@@ -323,25 +349,151 @@ class TestIdentifiers:
 
 
 class TestComments:
-    def test_hash_comment_skipped(self):
-        tokens = tokenize("# this is a comment\n42")
-        assert tokens[0].kind == TokenKind.INT_LITERAL
-        assert tokens[0].value == "42"
-
-    def test_double_slash_comment_skipped(self):
-        tokens = tokenize("// this is a comment\n42")
-        assert tokens[0].kind == TokenKind.INT_LITERAL
-        assert tokens[0].value == "42"
+    @pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"])
+    def test_double_slash_comment_stops_at_newline(self, newline):
+        tokens = tokenize(f"// this is a comment{newline}I16 x;")
+        assert [token.kind for token in tokens] == [
+            TokenKind.TY_I16,
+            TokenKind.IDENTIFIER,
+            TokenKind.SEMICOLON,
+            TokenKind.EOF,
+        ]
+        assert (tokens[0].location.line, tokens[0].location.column) == (2, 1)
+        assert (tokens[1].location.line, tokens[1].location.column) == (2, 5)
 
     def test_comment_only_produces_eof(self):
-        tokens = tokenize("# just a comment")
+        tokens = tokenize("// just a comment")
         assert len(tokens) == 1
         assert tokens[0].kind == TokenKind.EOF
 
-    def test_inline_comment(self):
-        tokens = tokenize("42 # inline comment")
-        assert tokens[0].kind == TokenKind.INT_LITERAL
+    def test_inline_block_comment_is_trivia(self):
+        assert token_kinds("42/* inline */+1") == [
+            TokenKind.INT_LITERAL,
+            TokenKind.PLUS,
+            TokenKind.INT_LITERAL,
+            TokenKind.EOF,
+        ]
+
+    def test_multiline_block_comment_tracks_following_location(self):
+        tokens = tokenize("1/* first line\nsecond line */2")
+        assert [token.kind for token in tokens] == [
+            TokenKind.INT_LITERAL,
+            TokenKind.INT_LITERAL,
+            TokenKind.EOF,
+        ]
+        assert tokens[1].location.line == 2
+
+    def test_doc_block_is_compiler_trivia(self):
+        tokens = tokenize("""/*@docs
+# Heading
+Computes $x^2$.
+*/
+I16""")
+        assert tokens[0].kind == TokenKind.TY_I16
         assert tokens[1].kind == TokenKind.EOF
+
+    @pytest.mark.parametrize(
+        "source, line, column",
+        [
+            ("# old comment", 1, 1),
+            ("#5", 1, 1),
+            ("42 # old inline comment", 1, 4),
+            ("// valid comment\n# old comment", 2, 1),
+        ],
+    )
+    def test_hash_is_an_unexpected_character(self, source, line, column):
+        with pytest.raises(LexerError, match=r"unexpected character '#'") as exc_info:
+            tokenize(source)
+        assert exc_info.value.location.line == line
+        assert exc_info.value.location.column == column
+
+    def test_hash_shift_amount_is_tokenized_only_inside_raw_asm(self):
+        tokens = tokenize("""
+            ASM() {
+                LSL R0, R1, #5
+                LSR R2, # 1_0
+                ADD R3, R3, R4 LSL #V5
+                ADD R5, R5, R6, ASR # VB0_101
+                ROR R7, R8, #+5
+                LSL R9, R10, #V+5
+                LSR R11, R12, #VB+00101
+                ASR R0, R1, #-1
+                LSLS R2, R3, #5
+                LSLLS R4, R5, #5
+                LSLSEQ R6, R7, #5
+                LSL R8, R9, #V +5
+                LSR R10, R11, #VB +00101
+                LSL /* opcode gap */ R0, R1, #5
+                ADD R0, R1, R2 LSL /* amount gap */ #V +2
+            }
+        """)
+
+        assert [
+            token.value for token in tokens if token.kind == TokenKind.ASM_IMMEDIATE
+        ] == [
+            "#5", "# 1_0", "#V5", "# VB0_101", "#+5",
+            "#V+5", "#VB+00101", "#-1", "#5", "#5", "#5",
+            "#V +5", "#VB +00101", "#5", "#V +2",
+        ]
+
+    @pytest.mark.parametrize(
+        "body",
+        ["MOV R0, #5", "# old comment", "LSL R0, R1, #V B101"],
+    )
+    def test_non_shift_hash_is_invalid_inside_raw_asm(self, body):
+        with pytest.raises(LexerError, match=r"unexpected character '#'"):
+            tokenize(f"ASM() {{ {body} }}")
+
+    @pytest.mark.parametrize(
+        "source, line, column",
+        [
+            ("/*", 1, 1),
+            ("42;\n  /* still open", 2, 3),
+            ("/*@docs\n# Missing its closing delimiter", 1, 1),
+        ],
+    )
+    def test_unterminated_block_comment_has_deterministic_error(self, source, line, column):
+        with pytest.raises(LexerError, match="unterminated block comment") as exc_info:
+            tokenize(source)
+        assert exc_info.value.message == "unterminated block comment"
+        assert exc_info.value.location.line == line
+        assert exc_info.value.location.column == column
+
+    def test_comment_markers_inside_literals_are_data(self):
+        tokens = tokenize('"//" "/* not a comment */" "#" \'/\'')
+        assert [token.kind for token in tokens] == [
+            TokenKind.STRING_LITERAL,
+            TokenKind.STRING_LITERAL,
+            TokenKind.STRING_LITERAL,
+            TokenKind.CHAR_LITERAL,
+            TokenKind.EOF,
+        ]
+        assert [token.value for token in tokens[:-1]] == ["//", "/* not a comment */", "#", "/"]
+
+    def test_slash_and_slash_equals_remain_operators(self):
+        assert token_kinds("8 / 2; value /= 2;") == [
+            TokenKind.INT_LITERAL,
+            TokenKind.SLASH,
+            TokenKind.INT_LITERAL,
+            TokenKind.SEMICOLON,
+            TokenKind.IDENTIFIER,
+            TokenKind.SLASH_EQ,
+            TokenKind.INT_LITERAL,
+            TokenKind.SEMICOLON,
+            TokenKind.EOF,
+        ]
+
+    def test_adjacent_comments_are_all_skipped(self):
+        tokens = tokenize("1/* first *//* second */// third\n2")
+        assert [token.value for token in tokens[:-1]] == ["1", "2"]
+
+    def test_block_comments_do_not_nest(self):
+        assert token_kinds("1 /* outer /* marker */ + 2") == [
+            TokenKind.INT_LITERAL,
+            TokenKind.PLUS,
+            TokenKind.INT_LITERAL,
+            TokenKind.EOF,
+        ]
 
 
 class TestMultiLine:
@@ -364,11 +516,13 @@ class TestMultiLine:
             TokenKind.TY_I16, TokenKind.IDENTIFIER, TokenKind.RPAREN,
         ]
 
-    def test_source_locations_tracked(self):
-        source = "I16\nx"
+    @pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"])
+    def test_source_locations_tracked(self, newline):
+        source = f"I16{newline}x"
         tokens = tokenize(source)
         assert tokens[0].location.line == 1
         assert tokens[1].location.line == 2
+        assert tokens[1].location.column == 1
 
     def test_column_tracking(self):
         source = "I16 x"

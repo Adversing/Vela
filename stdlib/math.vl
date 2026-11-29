@@ -1,4 +1,33 @@
+/*@docs
+Provides unit-agnostic helpers for signed 16-bit integer arithmetic.
+
+All arguments are passed by value, and these functions do not mutate caller
+state. Arithmetic results use `I16` machine operations without overflow
+reporting. Predicate functions return shared static `Bool` objects. Results live
+for the program lifetime; no allocation or `Free` is required.
+
+```vela
+module example {
+    import stdlib::{math};
+    import stdlib::types::{bool};
+
+    I16 main() {
+        Bool within = InRange(Clamp(Abs(-20), 0, 10), 0, 10);
+        I8 result = within.GetValue();
+        ret Cast<I16>(result);
+    }
+}
+```
+*/
 module math {
+    import stdlib::types::{bool};
+
+    /*@docs
+    Returns the signed absolute value of `x` as an `I16`.
+
+    The minimum value, `-32768`, cannot be represented as a positive `I16` and
+    therefore remains `-32768`; no overflow error is reported.
+    */
     I16 Abs(I16 x) {
         I16 result = 0;
         ASM(
@@ -10,6 +39,9 @@ module math {
         ret result;
     }
 
+    /*@docs
+    Returns the smaller of `a` and `b` using signed `I16` ordering.
+    */
     I16 Min(I16 a, I16 b) {
         I16 result = 0;
         ASM(
@@ -22,6 +54,9 @@ module math {
         ret result;
     }
 
+    /*@docs
+    Returns the larger of `a` and `b` using signed `I16` ordering.
+    */
     I16 Max(I16 a, I16 b) {
         I16 result = 0;
         ASM(
@@ -34,28 +69,60 @@ module math {
         ret result;
     }
 
+    /*@docs
+    Returns the square of `x` as an `I16`.
+
+    Multiplication overflow is not checked; only the machine-width result is
+    retained.
+    */
     I16 Square(I16 x) {
         ret x * x;
     }
 
+    /*@docs
+    Returns the cube of `x` as an `I16`.
+
+    Multiplication overflow is not checked; only the machine-width result is
+    retained.
+    */
     I16 Cube(I16 x) {
         ret x * x * x;
     }
 
-    I8 IsEven(I16 x) {
+    /*@docs
+    Tests whether `x` is divisible by `2`.
+
+    Returns a shared static `Bool` whose value is true when `x` is even and false
+    otherwise. The test applies equally to positive and negative `I16` values.
+    The shared static result needs no allocation or `Free`.
+    */
+    Bool IsEven(I16 x) {
         if (x % 2 == 0) {
-            ret 1;
+            ret true;
         }
-        ret 0;
+        ret false;
     }
 
-    I8 IsOdd(I16 x) {
+    /*@docs
+    Tests whether `x` is not divisible by `2`.
+
+    Returns a shared static `Bool` whose value is true when `x` is odd and false
+    otherwise. The test applies equally to positive and negative `I16` values.
+    The shared static result needs no allocation or `Free`.
+    */
+    Bool IsOdd(I16 x) {
         if (x % 2 != 0) {
-            ret 1;
+            ret true;
         }
-        ret 0;
+        ret false;
     }
 
+    /*@docs
+    Returns the absolute difference between `a` and `b` as an `I16`.
+
+    The subtraction is exact when the mathematical difference fits in `I16`;
+    overflow is not checked.
+    */
     I16 AbsDiff(I16 a, I16 b) {
         if (a > b) {
             ret a - b;
@@ -63,16 +130,30 @@ module math {
         ret b - a;
     }
 
-    I8 InRange(I16 x, I16 lo, I16 hi) {
+    /*@docs
+    Tests whether `x` lies in the inclusive range from `lo` through `hi`.
+
+    Returns a shared static `Bool` whose value is true when both bounds contain `x`.
+    If `lo > hi`, the range is empty and the result is false.
+    The shared static result needs no allocation or `Free`.
+    */
+    Bool InRange(I16 x, I16 lo, I16 hi) {
         if (x < lo) {
-            ret 0;
+            ret false;
         }
         if (x > hi) {
-            ret 0;
+            ret false;
         }
-        ret 1;
+        ret true;
     }
 
+    /*@docs
+    Returns `x` constrained to the inclusive interval from `lo` through `hi`.
+
+    Values below `lo` return `lo`, and values above `hi` return `hi`. The caller
+    must provide ordered bounds with `lo <= hi`; the function does not validate
+    their order.
+    */
     I16 Clamp(I16 x, I16 lo, I16 hi) {
         if (x < lo) {
             ret lo;
@@ -83,6 +164,13 @@ module math {
         ret x;
     }
 
+    /*@docs
+    Raises `base` to the integer exponent `exp` by repeated multiplication.
+
+    Returns `1` when `exp <= 0`, including the `0` to the power `0` case;
+    negative exponents are not evaluated as reciprocals. Positive exponents
+    perform `exp` multiplications, with no overflow check.
+    */
     I16 Pow(I16 base, I16 exp) {
         I16 result = 1;
         I16 i = 0;
@@ -93,6 +181,15 @@ module math {
         ret result;
     }
 
+    /*@docs
+    Returns the greatest common divisor of `a` and `b` using Euclid's algorithm.
+
+    Negative inputs are converted to their `I16` magnitudes before iteration.
+    `Gcd(a, 0)` returns the magnitude of `a`, `Gcd(0, b)` returns the magnitude
+    of `b`, and `Gcd(0, 0)` returns `0`. Because `-32768` has no positive `I16`
+    magnitude, calls involving that value follow machine-width arithmetic and
+    may return `-32768`.
+    */
     I16 Gcd(I16 a, I16 b) {
         if (a < 0) {
             a = 0 - a;
@@ -108,6 +205,12 @@ module math {
         ret a;
     }
 
+    /*@docs
+    Returns the sign of `x` as an `I16`.
+
+    The result is `1` for positive values, `-1` for negative values, and `0`
+    when `x` is zero.
+    */
     I16 Sign(I16 x) {
         if (x > 0) {
             ret 1;

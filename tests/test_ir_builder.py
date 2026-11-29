@@ -4,7 +4,10 @@ from src.errors import CodeGenError
 from src.ir.builder import IRBuilder
 from src.ir.instructions import IROp
 from src.lexer.lexer import Lexer
-from src.parser.ast_nodes import BinaryExpr, CallExpr, Expr, IdentifierExpr, IntLiteral, Stmt
+from src.parser.ast_nodes import (
+    AddressOfExpr, BinaryExpr, CallExpr, ClassDecl, Expr, IdentifierExpr,
+    IntLiteral, Stmt,
+)
 from src.parser.parser import Parser
 from src.semantic.type_checker import TypeChecker
 from src.semantic.types import ClassType, I16
@@ -58,13 +61,22 @@ def test_ir_builder_rejects_missing_class_field_metadata():
         builder._class_field_info("Box", "other")
 
 
+def test_ir_builder_does_not_lower_shadowing_local_as_field_address():
+    checker = TypeChecker()
+    checker.class_types["Box"] = ClassType(name="Box", fields=(("value", I16),))
+    builder = IRBuilder(checker)
+    builder._current_class = ClassDecl(name="Box")
+    builder._locals = {"self": "%self", "value": "%local"}
+
+    with pytest.raises(CodeGenError, match="cannot take address of local"):
+        builder._build_address_of(
+            AddressOfExpr(operand=IdentifierExpr(name="value"))
+        )
+
+
 def test_bool_wrapper_equality_loads_payload_before_compare():
     func_ir = _build_ir("""
         module test {
-            class Bool {
-                I8 value;
-                OnAlloc(I8 v) { value = v; }
-            }
             I16 main() {
                 Bool flag = true;
                 if (flag == true) { ret 1; }
@@ -347,12 +359,8 @@ def test_i8_cast_sign_extends_in_register():
 def test_logical_expression_short_circuits_rhs_call():
     func_ir = _build_ir("""
         module test {
-            class Bool {
-                I8 value;
-                OnAlloc(I8 v) { value = v; }
-            }
             Bool rhs() {
-                ret Init<Bool>(v: 1);
+                ret true;
             }
             I16 main() {
                 Bool value = false && rhs();
@@ -401,3 +409,30 @@ def test_for_loop_local_shadowing_does_not_leak_after_loop():
     )
     assert main_ir[-1].op == IROp.RET
     assert main_ir[-1].src1 == outer_dest
+
+
+@pytest.mark.parametrize("keyword", ["if", "while"])
+def test_block_local_shadowing_does_not_replace_outer_register(keyword):
+    func_ir = _build_ir(f"""
+        module test {{
+            I16 main() {{
+                I16 value = 10;
+                {keyword} (true) {{ I16 value = 20; }}
+                ret value;
+            }}
+        }}
+    """)
+    main_ir = func_ir["main"]
+    outer_dest = next(
+        instr.dest for instr in main_ir
+        if instr.op == IROp.MOV and instr.src1
+        and any(c.op == IROp.CONST and c.dest == instr.src1 and c.imm == 10 for c in main_ir)
+    )
+    inner_dest = next(
+        instr.dest for instr in main_ir
+        if instr.op == IROp.MOV and instr.src1
+        and any(c.op == IROp.CONST and c.dest == instr.src1 and c.imm == 20 for c in main_ir)
+    )
+    assert main_ir[-1].op == IROp.RET
+    assert main_ir[-1].src1 == outer_dest
+    assert main_ir[-1].src1 != inner_dest

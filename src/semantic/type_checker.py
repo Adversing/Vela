@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from dataclasses import replace
+from pathlib import Path
+
 from src.errors import SemanticError, VelaError, SourceLocation, SourceSpan, did_you_mean
 from src.parser.ast_nodes import *
 from src.semantic.types import (
-    VelaType, VoidType, IntType, FloatType, PtrType_, BoolType,
-    ClassType, TypeDeclType, U0, U8, I8, U16, I16, F16, BOOL, NULL_PTR,
+    VelaType, VoidType, IntType, FloatType, PtrType_,
+    ClassType, TypeDeclType, U0, U8, I8, U16, I16, F16, NULL_PTR,
     PRIMITIVE_MAP, types_compatible, is_bool_like,
 )
 from src.semantic.scope import ScopeStack, Symbol
@@ -14,11 +17,13 @@ from src.semantic.tag_processor import process_tags
 _PRIMITIVE_TO_BOXED: dict[VelaType, str] = {
     I16:  "Int",
     U16:  "Int",
-    I8:   "Int",       # I8 is IntType(8, signed=True); Bool literal has BoolType
+    I8:   "Int",
     U8:   "Char",
     F16:  "Float",
-    BOOL: "Bool",
 }
+
+_IMPLICIT_RECEIVER_NAME = "self"
+_UNSUPPORTED_RECEIVER_NAME = "this"
 
 
 class TypeChecker:
@@ -28,9 +33,14 @@ class TypeChecker:
         self.scopes = ScopeStack()
         self.inheritance = InheritanceResolver()
         self.aliases: dict[str, VelaType] = {}
+        self._pending_aliases: dict[str, AliasDecl] = {}
+        self._active_aliases: set[str] = set()
         self.class_types: dict[str, ClassType] = {}
         self.vtables: dict[str, VtableInfo] = {}
         self.globals: list[tuple[str, VelaType, Any]] = []
+        self.static_objects: dict[str, VarDecl] = {}
+        self.boolean_declarations: dict[str, VarDecl] = {}
+        self._boolean_module: ModuleDecl | None = None
         self.functions: list[FunctionDecl] = []
         self.class_decls: dict[str, ClassDecl] = {}
         self.type_decls: dict[str, TypeDecl] = {}
@@ -40,13 +50,23 @@ class TypeChecker:
         self._current_class: str | None = None
         self._module_resolver = module_resolver
         self._checked_modules: set[tuple[str, str]] = set()
+        self._module_export_symbols: dict[tuple[str, str], dict[str, Symbol]] = {}
         self.imported_modules: list[ModuleDecl] = []
         self._included_top_level_names: dict[str, tuple[tuple[str, str], str]] = {}
         self._assembly_labels: dict[str, tuple[tuple[str, str], str]] = {}
+        # Keep each resolved annotation in its declaring scope. Imported
+        # members and IR lowering must not resolve private aliases again in
+        # the consumer's scope. Retaining the node also prevents id reuse.
+        self._resolved_types: dict[int, tuple[TypeExpr, VelaType]] = {}
 
     def check(self, program: Program) -> None:
         seen_modules: dict[tuple[str, str], ModuleDecl] = {}
         for mod in program.modules:
+            self._reject_unsupported_receiver_name(
+                mod.name,
+                "module",
+                mod.location,
+            )
             module_key = self._module_key(mod)
             if module_key in seen_modules:
                 raise SemanticError(
@@ -89,16 +109,32 @@ class TypeChecker:
         self._checked_modules.add(module_key)
 
         self.scopes.push(mod.name)
+        self._check_import_names(mod.imports)
 
         # resolve imports first - inject imported declarations into scope
         if self._module_resolver and mod.imports:
             self._process_imports(mod.imports)
+
+        if self._module_uses_booleans(mod) and mod is not self._boolean_module:
+            self._ensure_boolean_module(mod)
 
         # Class and type names have a separate namespace from values.  Define
         # local placeholders before checking signatures so references to types
         # declared later in the module are visible without leaking unrelated
         # modules' type declarations.
         self._define_local_type_placeholders(mod)
+
+        # Predeclare aliases before resolving them so forward chains and
+        # later aliases in field/signature annotations work in this module.
+        for node in mod.body:
+            if isinstance(node, AliasDecl):
+                self._pending_aliases[node.name] = node
+                self.scopes.define(node.name, Symbol(
+                    name=node.name, type=U0, kind="alias",
+                ))
+        for node in mod.body:
+            if isinstance(node, AliasDecl):
+                self._resolve_alias(node.name)
 
         # first pass: register type and class names before resolving any
         # signatures.  Otherwise a function or field that mentions a class
@@ -129,6 +165,19 @@ class TypeChecker:
                 # check for duplicate field names
                 seen_fields: set[str] = set()
                 for fld in node.fields:
+                    if "static" in fld.tags:
+                        raise SemanticError("[[static]] objects are only supported at module scope", fld.location)
+                    if fld.name == _IMPLICIT_RECEIVER_NAME:
+                        raise SemanticError(
+                            f"class '{node.name}': field name 'self' is reserved for the current object",
+                            fld.location,
+                            hint="use a distinct field name; 'self' is the implicit receiver inside class methods",
+                        )
+                    self._reject_unsupported_receiver_name(
+                        fld.name,
+                        f"class '{node.name}': field",
+                        fld.location,
+                    )
                     self._check_value_storage_type(
                         self._resolve_type(fld.type_expr),
                         f"field '{fld.name}'",
@@ -142,6 +191,11 @@ class TypeChecker:
                     seen_fields.add(fld.name)
                 seen_methods: set[str] = set()
                 for method in node.methods:
+                    self._reject_unsupported_receiver_name(
+                        method.name,
+                        f"class '{node.name}': method",
+                        method.location,
+                    )
                     if method.name in seen_methods:
                         raise SemanticError(
                             f"class '{node.name}': duplicate method '{method.name}'",
@@ -151,6 +205,11 @@ class TypeChecker:
             elif isinstance(node, TypeDecl):
                 seen_methods: set[str] = set()
                 for method in node.methods:
+                    self._reject_unsupported_receiver_name(
+                        method.name,
+                        f"type '{node.name}': method",
+                        method.location,
+                    )
                     if method.name in seen_methods:
                         raise SemanticError(
                             f"type '{node.name}': duplicate method '{method.name}'",
@@ -185,6 +244,7 @@ class TypeChecker:
                 fields=field_tuples, methods=method_names,
                 vtable_index=({e.method_name: e.slot_index for e in vt.entries} if vt else {}),
                 total_size=vt.class_size if vt else 2,
+                is_boolean=(mod is self._boolean_module and cls.name == "Bool"),
             )
             self.class_types[cls.name] = ct
             self.scopes.define(cls.name, Symbol(name=cls.name, type=ct, kind="class"))
@@ -198,15 +258,20 @@ class TypeChecker:
                 )
                 self.scopes.define(node.name, Symbol(name=node.name, type=ty, kind="type"))
 
-        # aliases can now resolve primitive names, class names, and imported
-        # names consistently.
+        # Resolve every callable signature in its declaration's module, even
+        # when a method is called before its body is visited or inherited by
+        # a consumer that cannot name its private dependency types.
         for node in mod.body:
-            if isinstance(node, AliasDecl):
-                resolved = self._resolve_type(node.target_type)
-                self.aliases[node.name] = resolved
-                self.scopes.define(node.name, Symbol(
-                    name=node.name, type=resolved, kind="alias",
-                ))
+            signatures = []
+            if isinstance(node, FunctionDecl):
+                signatures = [node]
+            elif isinstance(node, (ClassDecl, TypeDecl)):
+                signatures = list(node.methods)
+                if isinstance(node, ClassDecl):
+                    signatures.extend(fn for fn in (node.on_alloc, node.on_free) if fn)
+            for signature in signatures:
+                self._resolve_type(signature.return_type)
+                self._check_signature_value_types(signature)
 
         # Register global variable names before checking function bodies so
         # functions can refer to globals declared later in the module.
@@ -216,7 +281,14 @@ class TypeChecker:
                 self._check_value_storage_type(ty, f"global variable '{node.name}'", node.location)
                 self.scopes.define(node.name, Symbol(
                     name=node.name, type=ty, kind="var", is_global=True,
+                    is_static="static" in node.tags, declaration=node,
                 ))
+                if "static" in node.tags:
+                    self._validate_static_object(node, ty)
+                    self.static_objects[node.name] = node
+
+        if mod is self._boolean_module:
+            self._validate_boolean_declarations(mod)
 
         # register function signatures after all named types are known
         for node in mod.body:
@@ -242,13 +314,105 @@ class TypeChecker:
                 if node.initializer:
                     init_val = self._check_expr(node.initializer)
                     self._check_initializer_compatible(ty, init_val, node.initializer)
-                    self._check_global_initializer_static(node.name, ty, node.initializer)
+                    if "static" in node.tags:
+                        for _, value in node.initializer.kwargs:
+                            if isinstance(value, IdentifierExpr) and not getattr(value, "is_static_object", False):
+                                raise SemanticError(f"static object '{node.name}' requires static literal or static-object arguments", value.location)
+                    if "static" not in node.tags:
+                        self._check_global_initializer_static(node.name, ty, node.initializer)
                 self.scopes.define(node.name, Symbol(
                     name=node.name, type=ty, kind="var", is_global=True,
+                    is_static="static" in node.tags, declaration=node,
                 ))
                 self.globals.append((node.name, ty, node.initializer))
 
+        self._module_export_symbols[module_key] = self._collect_module_export_symbols(mod)
         self.scopes.pop()
+
+    def _module_uses_booleans(self, mod: ModuleDecl) -> bool:
+        bound = {node.name for node in mod.body if isinstance(node, VarDecl)}
+        bound.update(name for name, sym in self.scopes.current.visible_symbols().items()
+                     if sym.kind in {"var", "param"})
+
+        def walk(node, names):
+            if isinstance(node, IdentifierExpr) and node.name in {"true", "false"}:
+                return node.name not in names
+            if isinstance(node, BinaryExpr) and node.op in {"==", "!=", "<", ">", "<=", ">=", "&&", "||"}:
+                return True
+            if isinstance(node, UnaryExpr) and node.op == "!":
+                return True
+            if isinstance(node, FunctionDecl):
+                return walk(node.body, names | {param.name for param in node.params})
+            if isinstance(node, ClassDecl):
+                fields = names | {field.name for field in node.fields}
+                return any(walk(fn, fields) for fn in [*node.methods, node.on_alloc, node.on_free] if fn)
+            if isinstance(node, ForStmt):
+                nested = names | ({node.init.name} if isinstance(node.init, VarDecl) else set())
+                return walk(node.init, names) or any(
+                    walk(value, nested) for value in (node.condition, node.update, node.body)
+                )
+            if isinstance(node, CallExpr):
+                return walk(node.args, names)
+            if isinstance(node, ASTNode):
+                return any(walk(value, names) for key, value in vars(node).items()
+                           if key not in {"inferred_type", "location", "span"})
+            if isinstance(node, (tuple, list)):
+                nested = set(names)
+                for value in node:
+                    if walk(value, nested):
+                        return True
+                    if isinstance(value, VarDecl):
+                        nested.add(value.name)
+            return False
+        return any(walk(node, bound) for node in mod.body)
+
+    def _ensure_boolean_module(self, current: ModuleDecl | None = None) -> None:
+        if self._boolean_module is None:
+            if self._module_resolver is None:
+                from src.semantic.module_resolver import ModuleResolver
+                filename = current.location.file if current and current.location else "<stdin>"
+                self._module_resolver = ModuleResolver(Path(filename).resolve().parent)
+            try:
+                self._boolean_module = self._module_resolver.resolve(["stdlib", "types"], "bool")
+            except VelaError as exc:
+                raise SemanticError("boolean expressions require stdlib::types::bool source definitions",
+                                    current.location if current else None, hint=exc.message) from exc
+        module = self._boolean_module
+        if module is current:
+            return
+        if not self._has_imported_module(module):
+            self.imported_modules.append(module)
+        self._check_module(module)
+        self._inject_imported_symbols(module)
+
+    def _boolean_type(self) -> VelaType:
+        ct = self.class_types.get("Bool")
+        if ct is None or not ct.is_boolean or set(self.boolean_declarations) != {"true", "false"}:
+            raise SemanticError("stdlib::types::bool must define class Bool and static true/false objects")
+        return self._class_reference(ct, "Bool")
+
+    def _validate_static_object(self, node: VarDecl, ty: VelaType) -> None:
+        init = node.initializer
+        if not (isinstance(ty, PtrType_) and isinstance(ty.inner, ClassType)
+                and isinstance(init, InitExpr) and init.class_name == ty.inner.name):
+            raise SemanticError(f"static object '{node.name}' requires a concrete class Init initializer", node.location)
+        if any(not isinstance(value, (IntLiteral, FloatLiteral, CharLiteral, StringLiteral, NullLiteral, IdentifierExpr))
+               and not (isinstance(value, UnaryExpr) and value.op == "-"
+                        and isinstance(value.operand, (IntLiteral, FloatLiteral)))
+               for _, value in init.kwargs):
+            raise SemanticError(f"static object '{node.name}' requires static literal or static-object arguments", node.location)
+
+    def _validate_boolean_declarations(self, mod: ModuleDecl) -> None:
+        ct = self.class_types.get("Bool")
+        if ct is None or ("value", I8) not in ct.fields:
+            raise SemanticError("stdlib::types::bool requires class Bool with an I8 value field", mod.location)
+        for name in ("true", "false"):
+            sym = self.scopes.current.lookup_local(name)
+            if not (sym and sym.is_static and isinstance(sym.declaration, VarDecl)
+                    and isinstance(sym.type, PtrType_) and isinstance(sym.type.inner, ClassType)
+                    and sym.type.inner.is_boolean):
+                raise SemanticError(f"stdlib::types::bool must declare [[static]] Bool {name} = Init<Bool>(...)", mod.location)
+            self.boolean_declarations[name] = sym.declaration
 
     def _check_duplicate_top_level_declarations(self, mod: ModuleDecl) -> None:
         seen: dict[str, str] = {}
@@ -256,6 +420,11 @@ class TypeChecker:
             if not isinstance(node, (AliasDecl, ClassDecl, TypeDecl, FunctionDecl, VarDecl)):
                 continue
             name = node.name
+            self._reject_unsupported_receiver_name(
+                name,
+                f"top-level {self._decl_kind(node)}",
+                getattr(node, "location", None),
+            )
             if name.startswith("__"):
                 raise SemanticError(
                     f"top-level declaration '{name}' uses reserved internal prefix '__'",
@@ -398,7 +567,8 @@ class TypeChecker:
             if isinstance(node, ClassDecl):
                 self.scopes.define(node.name, Symbol(
                     name=node.name,
-                    type=ClassType(name=node.name, parent=node.parent),
+                    type=ClassType(name=node.name, parent=node.parent,
+                                   is_boolean=(mod is self._boolean_module and node.name == "Bool")),
                     kind="class",
                 ))
             elif isinstance(node, TypeDecl):
@@ -453,6 +623,8 @@ class TypeChecker:
             if "*" in imp.modules:
                 imported_mods = self._module_resolver.resolve_all(imp.package)
                 for imported_mod in imported_mods:
+                    if imp.package == ["stdlib", "types"] and imported_mod.name == "bool":
+                        self._boolean_module = imported_mod
                     if not self._has_imported_module(imported_mod):
                         self.imported_modules.append(imported_mod)
                     self._check_module(imported_mod)
@@ -460,59 +632,105 @@ class TypeChecker:
             else:
                 for mod_name in imp.modules:
                     imported_mod = self._module_resolver.resolve(imp.package, mod_name)
+                    if imp.package == ["stdlib", "types"] and mod_name == "bool":
+                        self._boolean_module = imported_mod
                     if not self._has_imported_module(imported_mod):
                         self.imported_modules.append(imported_mod)
                     self._check_module(imported_mod)
                     self._inject_imported_symbols(imported_mod)
 
+    def _check_import_names(self, imports: list[ImportDecl]) -> None:
+        for imp in imports:
+            for segment in imp.package:
+                self._reject_unsupported_receiver_name(
+                    segment,
+                    "import package",
+                    imp.location,
+                )
+            for module_name in imp.modules:
+                if module_name == "*":
+                    continue
+                self._reject_unsupported_receiver_name(
+                    module_name,
+                    "import module",
+                    imp.location,
+                )
+
     def _inject_imported_symbols(self, mod: ModuleDecl) -> None:
         """Expose imported top-level declarations in the current module scope."""
-        for node in mod.body:
-            if isinstance(node, ClassDecl):
-                ct = self.class_types.get(node.name)
-                if ct is not None:
-                    self.scopes.define(node.name, Symbol(
-                        name=node.name, type=ct, kind="class",
-                    ))
-            elif isinstance(node, TypeDecl):
-                self.scopes.define(node.name, Symbol(
-                    name=node.name,
-                    type=TypeDeclType(
-                        name=node.name,
-                        methods=tuple(m.name for m in node.methods),
-                    ),
-                    kind="type",
-                ))
+        module_key = self._module_key(mod)
+        exports = self._module_export_symbols.get(module_key)
+        if exports is None:
+            raise SemanticError(
+                f"circular import detected while resolving module '{mod.name}'",
+                mod.location,
+                hint="break the cycle by moving shared declarations into a third module",
+            )
 
-        for node in mod.body:
-            if isinstance(node, AliasDecl):
-                resolved = self._resolve_type(node.target_type)
-                self.aliases[node.name] = resolved
-                self.scopes.define(node.name, Symbol(
-                    name=node.name, type=resolved, kind="alias",
-                ))
+        for name, exported in exports.items():
+            symbol = self._copy_symbol(exported)
+            self.scopes.define(name, symbol)
+            if symbol.kind == "alias":
+                self.aliases[name] = symbol.type
 
+    def _collect_module_export_symbols(self, mod: ModuleDecl) -> dict[str, Symbol]:
+        """Snapshot declarations resolved in ``mod`` without its imported names."""
+        exports: dict[str, Symbol] = {}
         for node in mod.body:
-            if isinstance(node, FunctionDecl) and not node.is_skeleton:
-                ret = self._resolve_type(node.return_type)
-                param_types = [self._resolve_type(p.type_expr) for p in node.params]
-                self.scopes.define(node.name, Symbol(
-                    name=node.name, type=ret, kind="func",
-                    params=param_types, return_type=ret,
-                ))
-            elif isinstance(node, VarDecl):
-                ty = self._resolve_type(node.type_expr)
-                self.scopes.define(node.name, Symbol(
-                    name=node.name, type=ty, kind="var", is_global=True,
-                ))
+            if not isinstance(node, (AliasDecl, ClassDecl, TypeDecl, FunctionDecl, VarDecl)):
+                continue
+            if isinstance(node, FunctionDecl) and node.is_skeleton:
+                continue
+            symbol = self.scopes.current.lookup_local(node.name)
+            if symbol is not None:
+                exports[node.name] = self._copy_symbol(symbol)
+        return exports
+
+    @staticmethod
+    def _copy_symbol(symbol: Symbol) -> Symbol:
+        return Symbol(
+            name=symbol.name,
+            type=symbol.type,
+            kind=symbol.kind,
+            scope_depth=symbol.scope_depth,
+            offset=symbol.offset,
+            is_global=symbol.is_global,
+            is_static=symbol.is_static,
+            declaration=symbol.declaration,
+            params=list(symbol.params),
+            return_type=symbol.return_type,
+            class_name=symbol.class_name,
+            visible=symbol.visible,
+        )
 
     def _check_signature_value_types(self, fn: FunctionDecl) -> None:
         for param in fn.params:
+            self._reject_unsupported_receiver_name(
+                param.name,
+                f"function '{fn.name}': parameter",
+                param.location,
+            )
             self._check_value_storage_type(
                 self._resolve_type(param.type_expr),
                 f"parameter '{param.name}'",
                 param.location,
             )
+
+    def _reject_unsupported_receiver_name(
+        self,
+        name: str,
+        subject: str,
+        location: SourceLocation | None,
+        span: SourceSpan | None = None,
+    ) -> None:
+        if name != _UNSUPPORTED_RECEIVER_NAME:
+            return
+        raise SemanticError(
+            f"{subject} name 'this' is reserved; use 'self' for the current object",
+            location,
+            span=span,
+            hint="'self' is the implicit receiver inside class methods; 'this' is not part of Vela",
+        )
 
     def _check_value_storage_type(
         self,
@@ -535,6 +753,17 @@ class TypeChecker:
         self.scopes.push(fn.name)
         seen_params: set[str] = set()
         for p in fn.params:
+            if self._current_class is not None and p.name == _IMPLICIT_RECEIVER_NAME:
+                raise SemanticError(
+                    f"function '{fn.name}': parameter name 'self' is reserved for the current object",
+                    p.location,
+                    hint="rename the parameter; 'self' is the implicit receiver inside class methods",
+                )
+            self._reject_unsupported_receiver_name(
+                p.name,
+                f"function '{fn.name}': parameter",
+                p.location,
+            )
             if p.name in seen_params:
                 raise SemanticError(
                     f"function '{fn.name}': duplicate parameter '{p.name}'",
@@ -571,31 +800,59 @@ class TypeChecker:
             )
         if isinstance(stmt, WhileStmt):
             return (
-                isinstance(stmt.condition, BoolLiteral)
-                and stmt.condition.value is True
+                self._is_canonical_true(stmt.condition)
                 and self._block_always_returns(stmt.body)
             )
         if isinstance(stmt, ForStmt):
             condition_always_true = (
                 stmt.condition is None
                 or (
-                    isinstance(stmt.condition, BoolLiteral)
-                    and stmt.condition.value is True
+                    self._is_canonical_true(stmt.condition)
                 )
             )
             return condition_always_true and self._block_always_returns(stmt.body)
         return False
 
+    def _is_canonical_true(self, expr: Expr | None) -> bool:
+        # Bounded source proof, never an assumption based on the name `true`.
+        declaration = getattr(expr, "resolved_declaration", None)
+        if not any(declaration is node for node in self.boolean_declarations.values()):
+            return False
+        constructor = self.class_decls["Bool"].on_alloc
+        if constructor is None or len(constructor.body) != 1:
+            return False
+        assignment = constructor.body[0]
+        if not (isinstance(assignment, Assignment) and assignment.op == "="
+                and isinstance(assignment.value, IdentifierExpr)):
+            return False
+        target = assignment.target
+        payload_target = (isinstance(target, IdentifierExpr) and target.name == "value") or (
+            isinstance(target, FieldAccessExpr) and target.field_name == "value"
+            and isinstance(target.obj, IdentifierExpr) and target.obj.name == "self")
+        if not payload_target:
+            return False
+        arguments = dict(declaration.initializer.kwargs)
+        value = arguments.get(assignment.value.name)
+        payload = self._int_literal_value(value) if value is not None else None
+        return payload is not None and payload != 0
+
     def _check_class(self, cls: ClassDecl) -> None:
         self._current_class = cls.name
         ct = self.class_types.get(cls.name)
         self.scopes.push(cls.name)
-        # 'this' pointer
+        # implicit receiver pointer
         if ct:
-            self.scopes.define("this", Symbol(name="this", type=PtrType_(inner=ct), kind="param"))
+            self.scopes.define("self", Symbol(
+                name="self", type=self._class_reference(ct, cls.name), kind="param",
+            ))
         # fields accessible via self
         for field_name, field_type in self._collect_class_fields(cls.name):
-            self.scopes.define(field_name, Symbol(name=field_name, type=field_type, kind="var"))
+            self.scopes.define(field_name, Symbol(
+                name=field_name,
+                type=field_type,
+                kind="var",
+                class_name=cls.name,
+            ))
 
         self._check_class_method_overrides(cls)
         self._check_skeleton_signatures(cls)
@@ -657,21 +914,30 @@ class TypeChecker:
 
     def _check_stmt(self, stmt: Stmt) -> None:
         if isinstance(stmt, VarDecl):
+            if self._current_class is not None and stmt.name == _IMPLICIT_RECEIVER_NAME:
+                raise SemanticError(
+                    "local variable name 'self' is reserved for the current object",
+                    stmt.location,
+                    hint="rename the local; 'self' is the implicit receiver inside class methods",
+                )
+            self._reject_unsupported_receiver_name(
+                stmt.name,
+                "local variable",
+                stmt.location,
+            )
             ty = self._resolve_type(stmt.type_expr)
             self._check_value_storage_type(ty, f"local variable '{stmt.name}'", stmt.location)
             if stmt.initializer:
                 init_ty = self._check_expr(stmt.initializer)
-                # Bool class / BoolType variables: only accept Bool-like sources
-                if is_bool_like(ty) and not is_bool_like(init_ty):
+                # Canonical Bool references only accept Bool objects (or null).
+                if (
+                    is_bool_like(ty)
+                    and not is_bool_like(init_ty)
+                    and not self._argument_compatible(ty, init_ty, stmt.initializer)
+                ):
                     raise SemanticError(
                         f"cannot initialise Bool from {init_ty}; "
                         "use true, false, or a comparison",
-                        getattr(stmt.initializer, "location", None),
-                    )
-                # Prevent leaking BoolType into non-Bool targets
-                if isinstance(init_ty, BoolType) and not is_bool_like(ty):
-                    raise SemanticError(
-                        f"cannot assign Bool to {ty}",
                         getattr(stmt.initializer, "location", None),
                     )
                 self._check_initializer_compatible(ty, init_ty, stmt.initializer)
@@ -692,24 +958,24 @@ class TypeChecker:
                     hint="assign to a variable, field, pointer dereference, or indexed pointer element",
                 )
             target_ty = self._check_expr(stmt.target)
+            self._reject_static_write(stmt.target)
             value_ty = self._check_expr(stmt.value)
-            if is_bool_like(target_ty) and not is_bool_like(value_ty):
+            if (
+                is_bool_like(target_ty)
+                and not is_bool_like(value_ty)
+                and not self._argument_compatible(target_ty, value_ty, stmt.value)
+            ):
                 raise SemanticError(
                     f"cannot assign {value_ty} to Bool; "
                     "use true, false, or a comparison",
                     getattr(stmt.value, "location", None),
                 )
-            if isinstance(value_ty, BoolType) and not is_bool_like(target_ty):
-                raise SemanticError(
-                    f"cannot assign Bool to {target_ty}",
-                    getattr(stmt.value, "location", None),
-                )
             if not self._argument_compatible(target_ty, value_ty, stmt.value):
                 raise SemanticError(
-                    f"cannot assign {value_ty} to {target_ty}",
+                    f"cannot assign {self._mismatch_source_name(target_ty, value_ty)} to {target_ty}",
                     getattr(stmt.value, "location", None),
                     span=self._expr_span(stmt.value),
-                    hint="use Cast<T>(expr) only when the conversion is intentional",
+                    hint=self._conversion_hint(target_ty, value_ty),
                 )
         elif isinstance(stmt, ReturnStmt):
             expected = self._resolve_type(self._current_func.return_type) if self._current_func else U0
@@ -726,10 +992,13 @@ class TypeChecker:
                 if not self._argument_compatible(expected, actual, stmt.value):
                     raise SemanticError(
                         f"function '{self._current_func.name if self._current_func else '<unknown>'}' "
-                        f"returns {expected}, got {actual}",
+                        f"returns {expected}, got {self._mismatch_source_name(expected, actual)}",
                         getattr(stmt.value, "location", None),
                         span=self._expr_span(stmt.value),
-                        hint="return a value compatible with the function declaration",
+                        hint=self._conversion_hint(
+                            expected, actual,
+                            "return a value compatible with the function declaration",
+                        ),
                     )
             elif not isinstance(expected, VoidType):
                 raise SemanticError(
@@ -747,27 +1016,27 @@ class TypeChecker:
                     "use a comparison (e.g. x != 0)",
                     getattr(stmt.condition, "location", None),
                 )
-            for s in stmt.then_body:
-                self._check_stmt(s)
-            for s in stmt.else_body:
-                self._check_stmt(s)
+            self._check_scoped_statements(stmt.then_body, "if")
+            self._check_scoped_statements(stmt.else_body, "else")
         elif isinstance(stmt, ForStmt):
             self.scopes.push("for")
-            if stmt.init:
-                self._check_stmt(stmt.init)
-            if stmt.condition:
-                cond_ty = self._check_expr(stmt.condition)
-                if not is_bool_like(cond_ty):
-                    raise SemanticError(
-                        f"for condition must be Bool, got {cond_ty}; "
-                        "use a comparison (e.g. i < n)",
-                        getattr(stmt.condition, "location", None),
-                    )
-            if stmt.update:
-                self._check_stmt(stmt.update)
-            for s in stmt.body:
-                self._check_stmt(s)
-            self.scopes.pop()
+            try:
+                if stmt.init:
+                    self._check_stmt(stmt.init)
+                if stmt.condition:
+                    cond_ty = self._check_expr(stmt.condition)
+                    if not is_bool_like(cond_ty):
+                        raise SemanticError(
+                            f"for condition must be Bool, got {cond_ty}; "
+                            "use a comparison (e.g. i < n)",
+                            getattr(stmt.condition, "location", None),
+                        )
+                if stmt.update:
+                    self._check_stmt(stmt.update)
+                for s in stmt.body:
+                    self._check_stmt(s)
+            finally:
+                self.scopes.pop()
         elif isinstance(stmt, WhileStmt):
             cond_ty = self._check_expr(stmt.condition)
             if not is_bool_like(cond_ty):
@@ -776,8 +1045,7 @@ class TypeChecker:
                     "use a comparison (e.g. x != 0)",
                     getattr(stmt.condition, "location", None),
                 )
-            for s in stmt.body:
-                self._check_stmt(s)
+            self._check_scoped_statements(stmt.body, "while")
         elif isinstance(stmt, ExprStmt):
             if stmt.expr:
                 self._check_expr(stmt.expr)
@@ -804,14 +1072,40 @@ class TypeChecker:
         elif isinstance(stmt, AsmBlock):
             self._check_asm_block(stmt)
 
+    def _check_scoped_statements(self, statements: list[Stmt], name: str) -> None:
+        self.scopes.push(name)
+        try:
+            for statement in statements:
+                self._check_stmt(statement)
+        finally:
+            self.scopes.pop()
+
     def _check_asm_block(self, stmt: AsmBlock) -> None:
-        for binding in [*stmt.inputs, *stmt.outputs]:
+        for binding in stmt.bindings:
+            if not binding.tags:
+                raise SemanticError(
+                    "ASM binding must have an 'in' or 'out' direction tag",
+                    binding.location,
+                    hint="use [[in]] for an input or [[out]] for an output",
+                )
+            for tag in binding.tags:
+                if tag not in {"in", "out"}:
+                    raise SemanticError(
+                        f"ASM binding tag must be 'in' or 'out', got '{tag}'",
+                        binding.location,
+                        hint="use [[in]] for an input or [[out]] for an output",
+                    )
             if not self._valid_asm_register(binding.register):
                 raise SemanticError(
                     f"ASM binding register must be R0..R9, got '{binding.register}'",
                     binding.location,
                     hint="use a concrete general-purpose register such as R0 or R1",
                 )
+            self._reject_unsupported_receiver_name(
+                binding.variable,
+                "ASM binding variable",
+                binding.location,
+            )
             sym = self.scopes.lookup(binding.variable)
             if sym is None or sym.kind not in {"var", "param"}:
                 raise self._undefined_name_error(
@@ -857,13 +1151,16 @@ class TypeChecker:
                 )
             expr.inferred_type = U8
             return U8
-        if isinstance(expr, BoolLiteral):
-            expr.inferred_type = BOOL
-            return BOOL
         if isinstance(expr, NullLiteral):
             expr.inferred_type = NULL_PTR
             return NULL_PTR
         if isinstance(expr, IdentifierExpr):
+            self._reject_unsupported_receiver_name(
+                expr.name,
+                "receiver",
+                expr.location,
+                self._expr_span(expr, len(expr.name)),
+            )
             sym = self.scopes.lookup(expr.name)
             if sym is None:
                 raise self._undefined_name_error(
@@ -881,13 +1178,15 @@ class TypeChecker:
                     hint="use variables, parameters, fields, or call functions with parentheses",
                 )
             expr.inferred_type = sym.type
+            expr.resolved_declaration = sym.declaration
+            expr.is_static_object = sym.is_static
             return sym.type
         if isinstance(expr, BinaryExpr):
             lt = self._check_expr(expr.left)
             rt = self._check_expr(expr.right)
             if expr.op in ("==", "!=", "<", ">", "<=", ">="):
                 self._check_comparison_operands(expr.op, lt, rt, expr)
-                expr.inferred_type = BOOL
+                expr.inferred_type = self._boolean_type()
             elif expr.op in ("&&", "||"):
                 if not is_bool_like(lt):
                     raise SemanticError(
@@ -899,7 +1198,7 @@ class TypeChecker:
                         f"right operand of '{expr.op}' must be Bool, got {rt}",
                         getattr(expr.right, "location", None),
                     )
-                expr.inferred_type = BOOL
+                expr.inferred_type = self._boolean_type()
             elif expr.op in ("+", "-", "*", "/", "%"):
                 self._check_arithmetic_operands(expr.op, lt, rt, expr)
                 result_ty = self._numeric_common_type(lt, rt, expr.left, expr.right)
@@ -927,8 +1226,9 @@ class TypeChecker:
                         f"operand of '!' must be Bool, got {ot}",
                         getattr(expr.operand, "location", None),
                     )
-                expr.inferred_type = BOOL
+                expr.inferred_type = self._boolean_type()
             elif expr.op in ("post++", "post--"):
+                self._reject_static_write(expr.operand)
                 if not self._is_lvalue_expr(expr.operand):
                     raise SemanticError(
                         f"operator '{expr.op[-2:]}' requires an assignable target",
@@ -972,6 +1272,12 @@ class TypeChecker:
                     getattr(expr.callee, "location", None),
                     span=self._expr_span(expr.callee) if expr.callee else None,
                 )
+            self._reject_unsupported_receiver_name(
+                expr.callee.name,
+                "function",
+                expr.callee.location,
+                self._expr_span(expr.callee, len(expr.callee.name)),
+            )
             sym = self.scopes.lookup(expr.callee.name)
             arg_types = [self._check_expr(a) for a in expr.args]
             if sym is None:
@@ -1063,7 +1369,8 @@ class TypeChecker:
                 )
             expr.inferred_type = I16
             if isinstance(ot, PtrType_) and isinstance(ot.inner, ClassType):
-                for fn, ft in ot.inner.fields:
+                class_type = self.class_types.get(ot.inner.name, ot.inner)
+                for fn, ft in class_type.fields:
                     if fn == expr.field_name:
                         expr.inferred_type = ft
                         return ft
@@ -1072,7 +1379,7 @@ class TypeChecker:
                     expr.field_name,
                     expr.field_location or expr.location,
                     self._location_span(expr.field_location or expr.location, len(expr.field_name)),
-                    [name for name, _ in ot.inner.fields],
+                    [name for name, _ in class_type.fields],
                     owner=f"type '{ot.inner.name}'",
                 )
             raise SemanticError(
@@ -1128,13 +1435,15 @@ class TypeChecker:
         if isinstance(expr, AddressOfExpr):
             ot = self._check_expr(expr.operand)
             if isinstance(expr.operand, IdentifierExpr):
+                self._reject_static_write(expr.operand)
+            if isinstance(expr.operand, IdentifierExpr):
                 sym = self.scopes.lookup(expr.operand.name)
-                is_current_field = (
-                    self._current_class is not None
-                    and any(name == expr.operand.name
-                            for name, _ in self._collect_class_fields(self._current_class))
+                resolves_to_current_field = (
+                    sym is not None
+                    and self._current_class is not None
+                    and sym.class_name == self._current_class
                 )
-                if sym and not sym.is_global and not is_current_field:
+                if sym and not sym.is_global and not resolves_to_current_field:
                     raise SemanticError(
                         f"cannot take address of local or parameter '{expr.operand.name}'; "
                         "only globals, fields, dereferences and indexed pointers are addressable",
@@ -1171,7 +1480,7 @@ class TypeChecker:
                     self.class_types.keys(),
                 )
             self._check_init_args(expr)
-            expr.inferred_type = PtrType_(inner=ct)
+            expr.inferred_type = self._class_reference(ct, expr.class_name)
             return expr.inferred_type
         if isinstance(expr, MallocExpr):
             size_ty = self._check_expr(expr.size)
@@ -1313,10 +1622,11 @@ class TypeChecker:
             if self._argument_compatible(expected_ty, actual_ty, args[idx - 1]):
                 continue
             raise SemanticError(
-                f"argument {idx} of {callable_name} expects {expected_ty}, got {actual_ty}",
+                f"argument {idx} of {callable_name} expects {expected_ty}, "
+                f"got {self._mismatch_source_name(expected_ty, actual_ty)}",
                 getattr(args[idx - 1], "location", None),
                 span=self._expr_span(args[idx - 1]),
-                hint="use Cast<T>(expr) only when the conversion is intentional",
+                hint=self._conversion_hint(expected_ty, actual_ty),
             )
 
     def _check_global_initializer_static(
@@ -1340,8 +1650,17 @@ class TypeChecker:
         if isinstance(ty, FloatType):
             return self._float_literal_value(expr) is not None
         if isinstance(ty, PtrType_):
-            return isinstance(expr, NullLiteral)
+            return (isinstance(expr, NullLiteral)
+                    or isinstance(expr, IdentifierExpr) and getattr(expr, "is_static_object", False))
         return False
+
+    def _reject_static_write(self, expr: Expr) -> None:
+        root = expr
+        while isinstance(root, FieldAccessExpr):
+            root = root.obj
+        if isinstance(root, IdentifierExpr) and getattr(root, "is_static_object", False):
+            raise SemanticError(f"static object '{root.name}' is immutable and has no writable binding address",
+                                expr.location, span=self._expr_span(expr))
 
     def _check_initializer_compatible(
         self,
@@ -1352,10 +1671,10 @@ class TypeChecker:
         if self._initializer_compatible(target, source, expr):
             return
         raise SemanticError(
-            f"cannot initialise {target} from {source}",
+            f"cannot initialise {target} from {self._mismatch_source_name(target, source)}",
             getattr(expr, "location", None),
             span=self._expr_span(expr),
-            hint="use Cast<T>(expr) only when the conversion is intentional",
+            hint=self._conversion_hint(target, source),
         )
 
     def _initializer_compatible(self, target: VelaType, source: VelaType, expr: Expr) -> bool:
@@ -1363,8 +1682,6 @@ class TypeChecker:
             return True
         if is_bool_like(target):
             return is_bool_like(source)
-        if isinstance(source, BoolType):
-            return is_bool_like(target)
         if not (
             isinstance(target, PtrType_)
             and isinstance(target.inner, ClassType)
@@ -1512,11 +1829,29 @@ class TypeChecker:
             if not self._argument_compatible(expected_ty, actual_ty, value_expr):
                 raise SemanticError(
                     f"argument '{name}' of Init<{expr.class_name}> expects "
-                    f"{expected_ty}, got {actual_ty}",
+                    f"{expected_ty}, got {self._mismatch_source_name(expected_ty, actual_ty)}",
                     getattr(value_expr, "location", None),
                     span=self._expr_span(value_expr),
-                    hint="use Cast<T>(expr) only when the conversion is intentional",
+                    hint=self._conversion_hint(expected_ty, actual_ty),
                 )
+
+    @staticmethod
+    def _mismatch_source_name(expected: VelaType, actual: VelaType) -> str:
+        if isinstance(expected, PtrType_) and isinstance(expected.inner, ClassType):
+            if isinstance(actual, ClassType):
+                return f"{actual.name} class value"
+        return str(actual)
+
+    @staticmethod
+    def _conversion_hint(
+        expected: VelaType,
+        actual: VelaType,
+        default: str = "use Cast<T>(expr) only when the conversion is intentional",
+    ) -> str:
+        if isinstance(expected, PtrType_) and isinstance(expected.inner, ClassType):
+            if isinstance(actual, ClassType):
+                return "pass an object reference, not a dereferenced class layout"
+        return default
 
     def _numeric_common_type(
         self,
@@ -1580,20 +1915,69 @@ class TypeChecker:
     def _resolve_type(self, texpr: TypeExpr | None) -> VelaType:
         if texpr is None:
             return U0
+        cached = self._resolved_types.get(id(texpr))
+        if cached is not None:
+            return cached[1]
+        resolved = self._resolve_type_uncached(texpr)
+        self._resolved_types[id(texpr)] = (texpr, resolved)
+        return resolved
+
+    def _resolve_alias(self, name: str) -> VelaType:
+        declaration = self._pending_aliases.get(name)
+        if declaration is None:
+            return self.aliases[name]
+        if name in self._active_aliases:
+            raise SemanticError(
+                f"cyclic alias involving '{name}'",
+                declaration.location,
+                hint="break the alias cycle by naming a concrete type",
+            )
+        self._active_aliases.add(name)
+        try:
+            resolved = self._resolve_type(declaration.target_type)
+        finally:
+            self._active_aliases.remove(name)
+        self.aliases[name] = resolved
+        self._lookup_visible_symbol(name, {"alias"}).type = resolved
+        del self._pending_aliases[name]
+        return resolved
+
+    @staticmethod
+    def _class_reference(class_type: ClassType, source_name: str) -> PtrType_:
+        return PtrType_(
+            inner=class_type, source_name=source_name, implicit_class_ref=True,
+        )
+
+    @staticmethod
+    def _source_type_name(texpr: TypeExpr) -> str:
+        if isinstance(texpr, NamedType):
+            return texpr.name
+        if isinstance(texpr, PtrType) and texpr.inner is not None:
+            return f"Ptr<{TypeChecker._source_type_name(texpr.inner)}>"
+        raise ValueError("unsupported type spelling")
+
+    def _resolve_type_uncached(self, texpr: TypeExpr) -> VelaType:
         if isinstance(texpr, NamedType):
             if texpr.name in PRIMITIVE_MAP:
                 return PRIMITIVE_MAP[texpr.name]
             visible = self._lookup_visible_symbol(texpr.name, {"alias", "class", "type"})
             if visible is not None:
                 if visible.kind == "alias":
-                    return visible.type
+                    alias = (
+                        self._resolve_alias(texpr.name)
+                        if texpr.name in self._pending_aliases else visible.type
+                    )
+                    return (
+                        replace(alias, source_name=texpr.name)
+                        if isinstance(alias, PtrType_) else alias
+                    )
                 if visible.kind == "class":
                     if isinstance(visible.type, ClassType):
-                        return PtrType_(inner=visible.type)
-                    return PtrType_(inner=self.class_types.get(
+                        return self._class_reference(visible.type, texpr.name)
+                    return self._class_reference(self.class_types.get(
                         texpr.name,
                         ClassType(name=texpr.name),
-                    ))
+                    ), texpr.name)
                 if visible.kind == "type":
                     return visible.type
             # Outside an active module scope, keep the historical lookup path
@@ -1606,16 +1990,17 @@ class TypeChecker:
                     hint="use a primitive type, class name, type declaration, alias, or Ptr<T>",
                 )
             if texpr.name in self.aliases:
-                return self.aliases[texpr.name]
+                alias = self.aliases[texpr.name]
+                return replace(alias, source_name=texpr.name) if isinstance(alias, PtrType_) else alias
             if texpr.name in self.class_types:
-                return PtrType_(inner=self.class_types[texpr.name])
+                return self._class_reference(self.class_types[texpr.name], texpr.name)
             if texpr.name in self.class_decls:
                 vt = self.vtables.get(texpr.name)
-                return PtrType_(inner=ClassType(
+                return self._class_reference(ClassType(
                     name=texpr.name,
                     parent=self.class_decls[texpr.name].parent,
                     total_size=vt.class_size if vt else 2,
-                ))
+                ), texpr.name)
             if texpr.name in self.type_decls:
                 td = self.type_decls[texpr.name]
                 return TypeDeclType(
@@ -1630,9 +2015,13 @@ class TypeChecker:
             )
         if isinstance(texpr, PtrType):
             inner = self._resolve_type(texpr.inner)
-            if isinstance(inner, PtrType_) and isinstance(inner.inner, ClassType):
+            if (
+                isinstance(inner, PtrType_)
+                and inner.implicit_class_ref
+                and isinstance(inner.inner, ClassType)
+            ):
                 inner = inner.inner
-            return PtrType_(inner=inner)
+            return PtrType_(inner=inner, source_name=self._source_type_name(texpr))
         raise SemanticError(
             "unknown type expression",
             getattr(texpr, "location", None),

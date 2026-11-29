@@ -43,6 +43,10 @@ class InheritanceResolver:
 
     def resolve_all(self, type_size_fn) -> dict[str, VtableInfo]:
         """Build vtables for all registered classes. type_size_fn(TypeExpr) -> int."""
+        # Nested implicit-base imports can resolve a class before its parent
+        # is attached. Rebuild after every registration/parent update rather
+        # than retaining a layout computed from that incomplete graph.
+        self._vtables = {}
         for name, cls in self._classes.items():
             if cls.parent and cls.parent not in self._classes and cls.parent not in self._types:
                 raise SemanticError(

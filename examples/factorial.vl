@@ -1,4 +1,5 @@
 module factorial {
+    import stdlib::types::{bool};
     I16 factorial(I16 n) {
         if (n <= 1) {
             ret 1;

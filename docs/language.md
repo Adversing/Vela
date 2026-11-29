@@ -12,7 +12,11 @@ program:
     module-declaration+
 
 module-declaration:
-    module identifier { module-item* }
+    module module-name { module-item* }
+
+module-name:
+    identifier
+    null
 
 module-item:
     import-declaration
@@ -54,17 +58,75 @@ module hello {
 ### Comments
 
 ```vl
-// comment
-# comment
+// A line comment runs to the end of this line.
+
+/* A block comment may appear inline. */
+
+/* A block comment may also
+   span multiple lines. */
 ```
 
-Comments extend to the end of the line.
+In Vela source files (`.vl`), a `//` comment runs to the
+next line ending or end of file. A `/* ... */` comment may span line endings.
+Block comments do not nest: the first `*/` after an opening `/*` closes the
+comment, even if another `/*` occurs in its payload. Reaching end of file before
+that closing delimiter is a lexical error reported at the opening delimiter.
+
+Comments are lexical trivia and do not affect the program syntax. Comment-like
+text inside string and character literals is literal data, and `/` and `/=`
+remain operators when they do not begin a comment. The character `#` has no
+comment meaning in `.vl`. Outside comments and literals, it is valid only as
+an optional shift-amount prefix inside inline `ASM` (for example
+`LSL R0, R1, #5` or `ADD R0, R1, R2 LSL #V3`). Other uses, including
+`MOV R0, #5`, are lexical errors.
+
+Vela's assembly editor recognizes the same slash comment delimiters in `.de1`
+files. The external CPU assembler is maintained separately and accepts `#`
+comments. Vela emits slash-comment-free `.de1` and normalizes supported shift
+amounts to native `V<decimal>` operands. Hash characters inside literals remain
+literal hashes. These output rules preserve shift values and string bytes.
+
+#### Documentation Blocks
+
+A block whose opening delimiter is exactly `/*@docs` carries source
+documentation:
+
+```vl
+/*@docs
+# Add two values
+
+Returns **the sum** $a + b$.
+*/
+I16 add(I16 a, I16 b) {
+    ret a + b;
+}
+```
+
+A documentation block attaches only to the immediately following documentable
+declaration when the gap after `*/` contains whitespace alone. An intervening
+ordinary comment, documentation block, or other token breaks that association.
+Documentable declarations include functions, class methods, `OnAlloc` and
+`OnFree` lifecycle methods, skeleton methods, and other declarations exposed as
+documented symbols by tooling. Ordinary `/* ... */` blocks never become source
+documentation.
+
+The documentation payload uses Markdown. Tooling normalizes line endings to
+`\n`, trims surrounding blank space, removes common indentation, and preserves
+Markdown markers. Inline LaTeX may be written between single dollar delimiters,
+as in `$a + b$`; escaped delimiters and dollar signs inside Markdown code spans
+are not math delimiters. Malformed math remains readable source text rather than
+causing a language or compilation error. The compiler accepts documentation
+blocks as ordinary trivia with no runtime meaning; documentation-aware tooling
+is responsible for association and presentation.
 
 ### Identifiers
 
 Identifiers begin with a letter or `_` and continue with letters, digits, or
 `_`. Keywords and built-in names listed below are reserved in the positions
-where the grammar recognizes them.
+where the grammar recognizes them. The name `this` is reserved and invalid;
+use `self` for the current object inside class methods. The literal spelling
+`null` is additionally accepted in module-name and import-path positions so
+the public `stdlib::types::{null}` module remains importable.
 
 ### Keywords
 
@@ -88,14 +150,19 @@ Malloc Free Init SizeOf Cast Print
 
 | Form | Type | Notes |
 | --- | --- | --- |
-| `42`, `1_000` | integer | Decimal. |
-| `0xFF` | integer | Hexadecimal. |
-| `0b1010` | integer | Binary. |
-| `3.14`, `1.0e-2` | `F16` | Binary16 value in the backend. |
+| `42`, `1_000` | integer | Decimal with optional single `_` digit separators. |
+| `0xFF`, `0x_CA` | integer | Hexadecimal; a single `_` may appear after the prefix or between digits. |
+| `0b1010`, `0b_1010` | integer | Binary; a single `_` may appear after the prefix or between digits. |
+| `3.14`, `1.`, `1.e2`, `1.0e-2` | `F16` | Binary16 value in the backend; digits may use single `_` separators. |
 | `'A'`, `'\n'` | `U8` | Character code shall fit in 0..255. |
-| `"text"` | `Ptr<U8>` | Emitted as zero-terminated data. |
-| `true`, `false` | Bool | Internal boolean value. |
+| `"text"` | `Ptr<U8>` | Emitted as zero-terminated data; raw newlines are not allowed, use `\n`. |
+| `true`, `false` | `Bool` | Shared static objects declared in `stdlib/types/bool.vl`. |
 | `null` | `Ptr<U0>` | Assignable to any pointer type. |
+
+The truth spellings `true` and `false` are source-backed identifiers, included
+here for reference rather than scalar literal tokens. They follow ordinary
+scope resolution. Compiler-generated comparison and logical results always use
+the canonical declarations, even if a local declaration shadows either name.
 
 Integer literals shall fit in the 16-bit range accepted by the compiler.
 Negative integer literals are parsed as unary `-` applied to a positive
@@ -110,11 +177,11 @@ import-declaration:
     import package-path::{ import-list } ;
 
 package-path:
-    identifier (:: identifier)*
+    module-name (:: module-name)*
 
 import-list:
     *
-    identifier (, identifier)*
+    module-name (, module-name)*
 ```
 
 ### Semantics
@@ -186,6 +253,16 @@ Box a = Init<Box>();
 Ptr<Box> b = Init<Box>();
 ```
 
+A parameter declared `Box p` receives that object reference. Passing an
+argument does not copy the object or automatically transfer ownership. The
+editor displays the declared `Box` spelling; `Ptr<Box>` remains visible when
+the declaration explicitly uses it.
+
+Each additional explicit pointer layer is distinct. `Ptr<Ptr<Box>>` points to
+a slot containing a `Box` reference, such as the address of a class-typed
+global. It cannot accept a `Box` reference directly. Aliases preserve this
+distinction: after `alias P <- Ptr<Box>;`, `Ptr<P>` has two pointer levels.
+
 ### Type Compatibility
 
 Assignment, arguments, and return statements use these compatibility rules:
@@ -216,13 +293,58 @@ Ptr<I16> words = Cast<Ptr<I16>>(Malloc(8));
 
 ### Semantics
 
-The literals `true` and `false` produce the compiler's boolean type. A value is
-Bool-like if it is this internal Bool type or the standard library `Bool`
-class.
+`true` and `false` name the canonical `Bool` objects declared with `[[static]]`
+in `stdlib/types/bool.vl`. Their source initializers supply payloads `1` and `0`.
+They are real objects with the normal class header and methods, not integer
+literals or heap allocations. The resolver loads their canonical module when
+boolean syntax needs it; using the `Bool` type name still follows normal import
+visibility rules.
+
+Comparisons, `!`, `&&`, and `||` also produce canonical `Bool` object references.
+Conditions read a `Bool` object's payload: zero is false and any nonzero value is
+true. `&&` and `||` retain short-circuit evaluation. Raw CPU predicate bits are
+an internal implementation detail, not a second source-visible Bool type.
+
+Declarations, arguments, assignments, fields, and returns can use these objects
+directly, without allocating a wrapper:
+
+```vl
+module app {
+    import stdlib::types::{bool};
+
+    Bool Invert(Bool value) { ret !value; }
+    I16 Read(Bool value) { ret value.ToInt(); }
+
+    I16 main() {
+        Bool argument = true;
+        argument = Invert(argument);
+        I16 result = Read(2 < 3);
+        Free(argument); // Safe no-op; static truth objects do not need Free.
+        ret result;
+    }
+}
+```
+
+Canonical truth objects are shared, read-only, and valid for the program
+lifetime. A local holding one may be rebound, but the static bindings cannot be
+reassigned or addressed as writable slots. Direct static-root writes are
+rejected. Writes through aliases, fields, returned references, or casts trap at
+runtime before changing any static object byte. Re-entering `OnAlloc` on an
+initialized static object therefore traps as well. Inline `ASM` remains an
+explicit unsafe escape hatch.
+
+`Free` on a static object or an address inside it is a safe no-op: it calls
+neither a destructor nor the allocator. This also holds through aliases and
+pointer casts. In contrast, an explicit `Init<Bool>(val: 7)` creates an
+independent mutable heap object, which its owner must release with `Free`.
+`Normalize()` returns a shared canonical result without changing that heap
+object. `Bool.Equals` and `Bool.Xor` retain raw-payload comparison semantics;
+different nonzero payloads are both truthy but compare unequal.
 
 ### Constraints
 
-Conditions in `if`, `while`, and `for` shall be Bool-like.
+Conditions in `if`, `while`, and `for` shall have the canonical `Bool` class
+type.
 
 Integer values are not conditions by themselves.
 
@@ -240,16 +362,28 @@ I16 main() {
 }
 ```
 
-Many standard library predicates return `I8`. Compare those values before
-using them as conditions:
+Standard-library predicates and logical combinators return shared static
+`Bool` objects. No result allocation or cleanup is required, including when a
+predicate call appears directly in a condition:
 
 ```vl
-Int n = 0;
-if (n.IsZero() != 0) {
-    Print(1);
+module app {
+    import stdlib::types::{int, bool};
+
+    I16 main() {
+        Int n = 0;
+        if (n.IsZero()) {
+            Print(1);
+        }
+        Free(n);
+        ret 0;
+    }
 }
-Free(n);
 ```
+
+Logical combinators such as `And` and `Equals` borrow their `Bool` operands and
+do not free them. The wrapped `I8` payload remains available explicitly through
+`GetValue()`; predicate APIs still return `Bool`, not `I8`.
 
 ## 6. Declarations
 
@@ -268,6 +402,11 @@ alias Word <- I16;
 Word count = 3;
 ```
 
+Module-level aliases may refer to later type or alias declarations in the
+same module. Alias cycles are errors. Imported fields and callable signatures
+resolve their types in the declaring module; private dependency names do not
+become visible to callers merely because a signature uses them.
+
 ### Variable Declarations
 
 #### Syntax
@@ -280,13 +419,28 @@ variable-declaration:
 
 #### Constraints
 
-Global initializers shall be static scalar initializers:
+Ordinary global initializers shall be static scalar initializers:
 
 - integer or character literal for integer types;
 - float literal for `F16`;
 - `null` for pointer types.
 
 Dynamic initialization shall be performed inside a function.
+
+A module-level `[[static]]` object declaration is the explicit exception. Its
+initializer must be `Init<ConcreteClass>(...)` with supported static arguments:
+
+```vl
+[[static]] Bool true = Init<Bool>(val: 1);
+[[static]] Bool false = Init<Bool>(val: 0);
+```
+
+These canonical declarations belong to `stdlib/types/bool.vl`. Static storage
+contains a complete object, including its vtable pointer. Startup initializes
+each object once through its source `OnAlloc`, after its dependencies are
+ready. Only the object currently being initialized may be written; subsequent
+constructors cannot overwrite an already initialized static object. Static
+bindings and initialized object bytes are read-only for the program lifetime.
 
 #### Semantics
 
@@ -351,7 +505,6 @@ U0 printSum(I16 a, I16 b) {
 
 ```text
 statement:
-    block
     variable-declaration
     expression ;
     assignment ;
@@ -371,7 +524,7 @@ non-`U0` function.
 
 ### Selection
 
-The condition of `if` shall be Bool-like.
+The condition of `if` shall be an object of the canonical `Bool` class.
 
 ```vl
 if (x > 0) {
@@ -383,7 +536,8 @@ if (x > 0) {
 
 ### Iteration
 
-The conditions of `while` and `for` shall be Bool-like.
+The conditions of `while` and `for` shall be objects of the canonical `Bool`
+class.
 
 ```vl
 while (i < 10) {
@@ -395,13 +549,19 @@ for (I16 i = 0; i < n; i++) {
 }
 ```
 
+Every function body and every `if`, `else`, `while`, and `for` body introduces
+a lexical scope. A variable declared in one of these bodies is not visible
+after the body closes. A variable declared by a `for` initializer is visible
+in the loop condition, increment expression, and body, but not after the loop.
+An inner scope may shadow a name from an enclosing scope.
+
 ### Assignment
 
 An assignment target shall be a variable, field, dereference, or indexed
 element. The supported assignment operators are:
 
 ```text
-= -= *= /= =
+= += -= *= /=
 ```
 
 ## 9. Expressions
@@ -428,13 +588,18 @@ used with integer operands. Mixed integer and `F16` arithmetic is rejected.
 
 ### Logical Operators
 
-Operands of `&&`, `||`, and `!` shall be Bool-like. `&&` and `||` preserve
+Operands of `&&`, `||`, and `!` shall be objects of the canonical `Bool` class.
+Their results are shared static `Bool` references. `&&` and `||` preserve
 short-circuit evaluation.
 
 ### Comparisons
 
 Ordered comparisons are defined for integer values and for `F16` values.
 Equality is also defined for compatible pointer values.
+
+For `Bool` operands, `==` and `!=` compare the wrapped `I8` payloads, not object
+identity. Distinct nonzero payloads compare unequal even though both are truthy.
+Every comparison produces a shared canonical `Bool` object reference.
 
 ### Postfix Update
 
@@ -509,8 +674,10 @@ Free(pointer-expression);
 
 #### Semantics
 
-`Free(null)` has no effect. When the expression has class pointer type, the
-resolved `OnFree` path is called before raw deallocation.
+`Free(null)` has no effect. Freeing static object storage, including aliases
+and interior addresses, also has no effect and skips both `OnFree` and raw
+deallocation. For a heap object with class pointer type, the resolved `OnFree`
+path is called before raw deallocation.
 
 ### Init
 
@@ -584,8 +751,8 @@ implicitly.
 ### Semantics
 
 Class values are object references. Inside methods and `OnAlloc` or `OnFree`,
-field names may be used directly. The names `this` and `self` refer to the
-current object.
+field names may be used directly. The name `self` refers to the current object.
+Class fields, method parameters, and local variables cannot be named `self`.
 
 `OnAlloc` is called by `Init<T>`. `OnFree` is called by `Free` for class
 pointers.
@@ -696,11 +863,25 @@ asm-binding:
 Binding registers shall be `R0` through `R9`. Binding variables shall name
 visible variables or parameters.
 
+The raw body follows DE1 syntax. Its comments use `//` and `/* ... */`, never
+`#`. The optional `#` prefix is accepted for shift amounts in shift
+pseudo-instructions and barrel-shifted operands, including `#5`, `#V5`, and
+`#VB101`. The amount keeps the CPU grammar's optional sign and digit
+separators, so spellings such as `#V+5` and `#VB0_101` also survive inline-ASM
+compilation; the CPU still enforces the valid shift range. It is not a general
+immediate prefix: `MOV R0, #5` is invalid.
+
 ### Semantics
 
 Input bindings copy Vela values into CPU registers before the raw assembly
 body. Output bindings copy CPU registers back into Vela variables after the
 body.
+
+An inline label resolves within its defining block first. Other blocks can
+reference a uniquely named inline label; an ambiguous nonlocal reference is
+an error. Reusing a local label in separate blocks does not create a target
+symbol collision. Existing S-suffixed shift spellings retain their condition
+and special-register behavior through normalization to current CPU syntax.
 
 ### Example
 

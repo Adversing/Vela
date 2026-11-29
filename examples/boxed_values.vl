@@ -6,28 +6,36 @@ module boxed_values {
         Int x = -42;
         I16 abs_x = x.Abs();
         Print(abs_x);
+        Free(x);
 
         Int a = 10;
         I16 sum = a.Add(25);
         Print(sum);
+        Free(a);
 
         Int zero = 0;
-        I8 is_z = zero.IsZero();
-        Print(is_z);
+        // Predicate results are shared static Bool objects, not heap allocations.
+        Bool is_z = zero.IsZero();
+        I16 is_z_value = is_z.ToInt();
+        Print(is_z_value);
+        Free(zero);
 
         Int p = 7;
         I16 bigger = p.MaxWith(15);
         Print(bigger);
+        Free(p);
 
         Int val = 100;
         I16 clamped = val.Clamp(0, 50);
         Print(clamped);
+        Free(val);
 
         Bool flag = true;
-        I8 inv = flag.Not();
-        Print(inv);
+        Bool inv = flag.Not();
+        I16 inv_value = inv.ToInt();
+        Print(inv_value);
 
-        I16 total = abs_x + sum + is_z + bigger + clamped + inv;
+        I16 total = abs_x + sum + is_z_value + bigger + clamped + inv_value;
         Print(total);
         ret total;
     }

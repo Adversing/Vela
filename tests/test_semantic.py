@@ -5,8 +5,8 @@ from src.parser.parser import Parser
 from src.parser.ast_nodes import CallExpr, Expr, IntLiteral, Program
 from src.semantic.type_checker import TypeChecker
 from src.semantic.types import (
-    VelaType, VoidType, IntType, FloatType, PtrType_, BoolType,
-    ClassType, U0, U8, I8, U16, I16, F16, BOOL, NULL_PTR,
+    VelaType, VoidType, IntType, FloatType, PtrType_,
+    ClassType, U0, U8, I8, U16, I16, F16, NULL_PTR,
     PRIMITIVE_MAP, types_compatible,
 )
 from src.semantic.scope import ScopeStack, Symbol, Scope
@@ -184,6 +184,114 @@ class TestClassChecking:
         ct = tc.class_types["Foo"]
         assert "getVal" in ct.methods
 
+    def test_self_receiver_inside_method_allowed(self):
+        check_module("""
+            class Foo {
+                I16 val;
+                I16 getVal() { ret self.val; }
+            }
+        """)
+
+    def test_this_receiver_inside_method_rejected(self):
+        with pytest.raises(SemanticError, match="receiver name 'this' is reserved"):
+            check_module("""
+                class Foo {
+                    I16 val;
+                    I16 getVal() { ret this.val; }
+                }
+            """)
+
+    def test_this_module_name_rejected(self):
+        with pytest.raises(SemanticError, match="module name 'this' is reserved"):
+            check("module this { I16 main() { ret 0; } }")
+
+    @pytest.mark.parametrize(
+        ("source", "message"),
+        [
+            (
+                "module app { import this::{foo}; I16 main() { ret 0; } }",
+                "import package name 'this' is reserved",
+            ),
+            (
+                "module app { import pkg::{this}; I16 main() { ret 0; } }",
+                "import module name 'this' is reserved",
+            ),
+        ],
+    )
+    def test_this_import_name_rejected(self, source, message):
+        with pytest.raises(SemanticError, match=message):
+            check(source)
+
+    @pytest.mark.parametrize(
+        ("source", "message"),
+        [
+            (
+                "I16 this() { ret 0; }",
+                "top-level function name 'this' is reserved",
+            ),
+            (
+                """
+                class Foo {
+                    I16 this;
+                }
+                """,
+                "field name 'this' is reserved",
+            ),
+            (
+                """
+                class Foo {
+                    I16 getVal(I16 this) { ret this; }
+                }
+                """,
+                "parameter name 'this' is reserved",
+            ),
+            (
+                """
+                class Foo {
+                    I16 getVal() { I16 this = 1; ret this; }
+                }
+                """,
+                "local variable name 'this' is reserved",
+            ),
+        ],
+    )
+    def test_this_name_is_rejected(self, source, message):
+        with pytest.raises(SemanticError, match=message):
+            check_module(source)
+
+    @pytest.mark.parametrize(
+        ("source", "message"),
+        [
+            (
+                """
+                class Foo {
+                    I16 self;
+                }
+                """,
+                "field name 'self' is reserved",
+            ),
+            (
+                """
+                class Foo {
+                    I16 getVal(I16 self) { ret self; }
+                }
+                """,
+                "parameter name 'self' is reserved",
+            ),
+            (
+                """
+                class Foo {
+                    I16 getVal() { I16 self = 1; ret self; }
+                }
+                """,
+                "local variable name 'self' is reserved",
+            ),
+        ],
+    )
+    def test_self_receiver_name_cannot_be_shadowed_inside_classes(self, source, message):
+        with pytest.raises(SemanticError, match=message):
+            check_module(source)
+
 
 class TestTagExpansion:
     def test_get_tag_generates_getter(self):
@@ -359,6 +467,35 @@ class TestSemanticErrors:
                     ret x;
                 }
             """)
+
+    @pytest.mark.parametrize("keyword", ["if", "while"])
+    def test_block_local_does_not_escape(self, keyword):
+        with pytest.raises(SemanticError, match="undefined identifier 'inside'"):
+            check_module(f"""
+                I16 main() {{
+                    {keyword} (true) {{ I16 inside = 1; }}
+                    ret inside;
+                }}
+            """)
+
+    def test_if_and_else_have_independent_local_scopes(self):
+        check_module("""
+            I16 main() {
+                if (true) { I16 value = 1; }
+                else { I16 value = 2; }
+                ret 0;
+            }
+        """)
+
+    @pytest.mark.parametrize("keyword", ["if", "while"])
+    def test_block_local_can_shadow_outer_local(self, keyword):
+        check_module(f"""
+            I16 main() {{
+                I16 value = 1;
+                {keyword} (true) {{ I16 value = 2; }}
+                ret value;
+            }}
+        """)
 
     def test_duplicate_parameter_name_rejected(self):
         with pytest.raises(SemanticError, match="duplicate parameter 'x'"):
@@ -564,6 +701,32 @@ class TestSemanticErrors:
                     ret 0;
                 }
             """)
+
+    def test_address_of_local_shadowing_field_rejected(self):
+        with pytest.raises(
+            SemanticError,
+            match="cannot take address of local or parameter 'value'",
+        ):
+            check_module("""
+                class Box {
+                    I16 value;
+                    Ptr<I16> Bad() {
+                        I16 value = 1;
+                        ret &value;
+                    }
+                }
+            """)
+
+    def test_address_of_explicit_field_allowed_when_local_shadows_it(self):
+        check_module("""
+            class Box {
+                I16 value;
+                Ptr<I16> FieldAddress() {
+                    I16 value = 1;
+                    ret &self.value;
+                }
+            }
+        """)
 
     def test_incompatible_var_initializer_rejected(self):
         with pytest.raises(SemanticError, match="cannot initialise I8 from I16"):
@@ -831,6 +994,29 @@ class TestSemanticErrors:
         tc = check_module("Ptr<I16> p = null;")
         types = {name: ty for name, ty, _ in tc.globals}
         assert str(types["p"]) == "Ptr<I16>"
+
+    def test_boxed_bool_local_and_assignment_accept_null(self):
+        check_module("""
+            class Bool {
+                I8 value;
+                OnAlloc(I8 initial) { value = initial; }
+            }
+            I16 main() {
+                Bool flag = null;
+                flag = null;
+                ret 0;
+            }
+        """)
+
+    def test_boxed_bool_local_still_rejects_number(self):
+        with pytest.raises(SemanticError, match="cannot initialise Bool"):
+            check_module("""
+                I16 main() {
+                    Bool known = true;
+                    Bool flag = 1;
+                    ret 0;
+                }
+            """)
 
     def test_void_global_variable_rejected(self):
         with pytest.raises(SemanticError, match="global variable 'x' cannot have type U0"):
@@ -1138,6 +1324,42 @@ class TestSemanticErrors:
                 }
             """)
 
+    @pytest.mark.parametrize("tag", ["bad", "get", "visible"])
+    def test_asm_binding_invalid_direction_tag_rejected(self, tag):
+        with pytest.raises(
+            SemanticError,
+            match=rf"ASM binding tag must be 'in' or 'out', got '{tag}'",
+        ):
+            check_module(f"""
+                I16 main() {{
+                    I16 x = 1;
+                    ASM([[{tag}]] R0 = x;) {{
+                    }}
+                    ret x;
+                }}
+            """)
+
+    def test_asm_binding_empty_direction_tag_rejected(self):
+        with pytest.raises(SemanticError, match="must have an 'in' or 'out'"):
+            check_module("""
+                I16 main() {
+                    I16 x = 1;
+                    ASM([[]] R0 = x;) {
+                    }
+                    ret x;
+                }
+            """)
+
+    def test_asm_binding_can_be_bidirectional(self):
+        check_module("""
+            I16 main() {
+                I16 x = 1;
+                ASM([[in, out]] R0 = x;) {
+                }
+                ret x;
+            }
+        """)
+
     def test_post_increment_requires_integer_target(self):
         with pytest.raises(SemanticError, match="operator '\\+\\+' requires an integer target"):
             check_module("""
@@ -1236,14 +1458,15 @@ class TestTypeCompatibility:
 
     def test_bool_from_int(self):
         # Bool is NOT implicitly convertible from integers
-        assert types_compatible(BOOL, I16) is False
+        assert types_compatible(PtrType_(inner=ClassType(name="Bool", is_boolean=True)), I16) is False
 
     def test_int_from_bool(self):
         # Bool is NOT implicitly convertible to integers
-        assert types_compatible(I16, BOOL) is False
+        assert types_compatible(I16, PtrType_(inner=ClassType(name="Bool", is_boolean=True))) is False
 
     def test_bool_self_compatible(self):
-        assert types_compatible(BOOL, BOOL) is True
+        boolean = PtrType_(inner=ClassType(name="Bool", is_boolean=True))
+        assert types_compatible(boolean, boolean) is True
 
     def test_different_ptr_incompatible(self):
         assert types_compatible(PtrType_(inner=I16), PtrType_(inner=U8)) is False
@@ -1266,7 +1489,7 @@ class TestTypeProperties:
         assert PtrType_(inner=I16).size() == 2
 
     def test_bool_size(self):
-        assert BOOL.size() == 1
+        assert PtrType_(inner=ClassType(name="Bool", is_boolean=True)).size() == 2
 
     def test_int_is_numeric(self):
         assert I16.is_numeric() is True

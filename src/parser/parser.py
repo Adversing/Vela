@@ -4,7 +4,7 @@ from src.errors import ParseError, SourceLocation
 from src.lexer.tokens import Token, TokenKind
 from src.parser.ast_nodes import (
     AddressOfExpr, AliasDecl, AsmBinding, AsmBlock, Assignment,
-    BinaryExpr, BoolLiteral, CallExpr, CastExpr, CharLiteral,
+    BinaryExpr, CallExpr, CastExpr, CharLiteral,
     ClassDecl, DerefExpr, Expr, ExprStmt, FieldAccessExpr,
     FloatLiteral, ForStmt, FreeStmt, FunctionDecl, IdentifierExpr,
     IfStmt, ImportDecl, IndexExpr, InitExpr, IntLiteral,
@@ -13,6 +13,32 @@ from src.parser.ast_nodes import (
     PtrType, ReturnStmt, SizeOfExpr, Stmt, StringLiteral,
     TypeDecl, TypeExpr, UnaryExpr, VarDecl, WhileStmt,
 )
+
+
+def _quote_asm_literal(value: str, quote: str) -> str:
+    """Serialize a decoded Vela literal for the downstream DE1 grammar."""
+    escaped: list[str] = []
+    named_escapes = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
+    for ch in value:
+        if ch == "\\":
+            escaped.append("\\\\")
+        elif ch == quote:
+            escaped.append(f"\\{quote}")
+        elif ch in named_escapes:
+            escaped.append(named_escapes[ch])
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            escaped.append(f"\\x{ord(ch):02x}")
+        else:
+            escaped.append(ch)
+    return f"{quote}{''.join(escaped)}{quote}"
+
+
+def _serialize_asm_token(token: Token) -> str:
+    if token.kind == TokenKind.STRING_LITERAL:
+        return _quote_asm_literal(token.value, '"')
+    if token.kind == TokenKind.CHAR_LITERAL:
+        return _quote_asm_literal(token.value, "'")
+    return token.value
 
 
 class Parser:
@@ -59,6 +85,19 @@ class Parser:
                 hint=self._expected_hint(kind, token),
             )
         return self._advance()
+
+    def _expect_module_name(self, msg: str = "expected module name") -> Token:
+        # `null` is a public stdlib module. It remains a reserved literal in
+        # expression/declaration positions and is accepted only as a path name.
+        if self._at(TokenKind.IDENTIFIER, TokenKind.NULL_LITERAL):
+            return self._advance()
+        token = self._cur()
+        raise ParseError(
+            msg,
+            token.location,
+            span=token.span,
+            hint="insert an identifier (or the stdlib module name 'null')",
+        )
 
     def _kind_label(self, kind: TokenKind) -> str:
         labels = {
@@ -119,7 +158,7 @@ class Parser:
     def _parse_module(self) -> ModuleDecl:
         loc = self._loc()
         self._expect(TokenKind.KW_MODULE)
-        name = self._expect(TokenKind.IDENTIFIER).value
+        name = self._expect_module_name().value
         self._expect(TokenKind.LBRACE)
         mod = ModuleDecl(name=name, imports=[], body=[], location=loc)
         while not self._at(TokenKind.RBRACE, TokenKind.EOF):
@@ -134,10 +173,14 @@ class Parser:
         loc = self._loc()
         self._expect(TokenKind.KW_IMPORT)
         # parse package path: pkg1::pkg2::...::pkgN::{modules}
-        path_segments: list[str] = [self._expect(TokenKind.IDENTIFIER).value]
+        path_segments: list[str] = [
+            self._expect_module_name("expected import package segment").value
+        ]
         self._expect(TokenKind.DOUBLE_COLON)
         while not self._at(TokenKind.LBRACE, TokenKind.EOF):
-            path_segments.append(self._expect(TokenKind.IDENTIFIER).value)
+            path_segments.append(
+                self._expect_module_name("expected import package segment").value
+            )
             self._expect(TokenKind.DOUBLE_COLON)
         self._expect(TokenKind.LBRACE)
         modules: list[str] = []
@@ -145,7 +188,9 @@ class Parser:
             modules.append("*")
         else:
             while not self._at(TokenKind.RBRACE, TokenKind.EOF):
-                modules.append(self._expect(TokenKind.IDENTIFIER).value)
+                modules.append(
+                    self._expect_module_name("expected imported module name").value
+                )
                 if not self._match(TokenKind.COMMA):
                     break
         self._expect(TokenKind.RBRACE)
@@ -287,11 +332,22 @@ class Parser:
         self._expect(TokenKind.LBRACE)
         td = TypeDecl(name=name, parent=parent, methods=[], location=loc)
         while not self._at(TokenKind.RBRACE, TokenKind.EOF):
-            is_skel = bool(self._match(TokenKind.KW_SKELETON))
+            method_loc = self._loc()
+            self._expect(TokenKind.KW_SKELETON)
             ty = self._parse_type_expr()
             n = self._expect(TokenKind.IDENTIFIER).value
-            meth = self._parse_function_body(ty, n)
-            meth.is_skeleton = is_skel
+            self._expect(TokenKind.LPAREN)
+            params = self._parse_param_list()
+            self._expect(TokenKind.RPAREN)
+            self._expect(TokenKind.SEMICOLON)
+            meth = FunctionDecl(
+                return_type=ty,
+                name=n,
+                params=params,
+                body=[],
+                is_skeleton=True,
+                location=method_loc,
+            )
             td.methods.append(meth)
         self._expect(TokenKind.RBRACE)
         return td
@@ -514,14 +570,22 @@ class Parser:
         loc = self._loc()
         self._expect(TokenKind.KW_ASM)
         self._expect(TokenKind.LPAREN)
+        bindings: list[AsmBinding] = []
         inputs: list[AsmBinding] = []
         outputs: list[AsmBinding] = []
         while not self._at(TokenKind.RPAREN, TokenKind.EOF):
+            binding_loc = self._loc()
             tags = self._parse_tags()
             reg = self._expect(TokenKind.IDENTIFIER).value
             self._expect(TokenKind.ASSIGN)
             var = self._expect(TokenKind.IDENTIFIER).value
-            binding = AsmBinding(register=reg, variable=var, location=self._loc())
+            binding = AsmBinding(
+                tags=tags,
+                register=reg,
+                variable=var,
+                location=binding_loc,
+            )
+            bindings.append(binding)
             if "in" in tags:
                 inputs.append(binding)
             if "out" in tags:
@@ -540,11 +604,17 @@ class Parser:
                 body_lines.append(" ".join(current_tokens))
                 current_tokens = []
             current_line = tok_line
-            current_tokens.append(tok.value)
+            current_tokens.append(_serialize_asm_token(tok))
         if current_tokens:
             body_lines.append(" ".join(current_tokens))
         self._expect(TokenKind.RBRACE)
-        return AsmBlock(inputs=inputs, outputs=outputs, body=body_lines, location=loc)
+        return AsmBlock(
+            bindings=bindings,
+            inputs=inputs,
+            outputs=outputs,
+            body=body_lines,
+            location=loc,
+        )
 
     def _parse_expr_or_assign(self) -> Stmt:
         loc = self._loc()
@@ -708,14 +778,6 @@ class Parser:
         if self._at(TokenKind.CHAR_LITERAL):
             tok = self._advance()
             return CharLiteral(value=tok.value, location=loc, span=tok.span)
-
-        if self._at(TokenKind.BOOL_TRUE):
-            tok = self._advance()
-            return BoolLiteral(value=True, location=loc, span=tok.span)
-
-        if self._at(TokenKind.BOOL_FALSE):
-            tok = self._advance()
-            return BoolLiteral(value=False, location=loc, span=tok.span)
 
         if self._at(TokenKind.NULL_LITERAL):
             tok = self._advance()

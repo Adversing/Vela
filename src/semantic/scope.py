@@ -15,6 +15,8 @@ class Symbol:
     # for variables: stack offset or global label
     offset: int | None = None
     is_global: bool = False
+    is_static: bool = False
+    declaration: object | None = None
     # for functions
     params: list[VelaType] = field(default_factory=list)
     return_type: VelaType | None = None

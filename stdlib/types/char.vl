@@ -1,139 +1,255 @@
+/*@docs
+Provides the ASCII-oriented `Char` wrapper type.
+
+Import this module with `import stdlib::types::{char};`.
+*/
 module char {
+    import stdlib::types::{bool};
+
+    /*@docs
+    Wraps one `U8` code unit and provides ASCII classification and conversion.
+
+    Classification is limited to the 7-bit ASCII ranges named by each method;
+    `Char` does not decode or normalize Unicode text. Case conversion leaves
+    bytes outside the ASCII letter ranges unchanged.
+    Classification and equality methods return shared static `Bool` objects.
+    Results live for the program lifetime; no allocation or `Free` is required.
+
+    ```vela
+    module example {
+        import stdlib::types::{char, bool};
+
+        I16 main() {
+            Char digit = 'F';
+            Bool hexadecimal = digit.IsHexDigit();
+            I16 result = hexadecimal.ToInt();
+            Free(digit);
+            ret result;
+        }
+    }
+    ```
+    */
     class Char {
+        /*@docs
+        Stores the wrapped `U8` code unit.
+
+        The generated `GetValue()` accessor returns this value unchanged.
+        */
         [[get, visible]] U8 value;
 
+        /*@docs
+        Initializes the wrapper with `val` without validation or normalization.
+
+        Any `U8` value is accepted.
+        */
         OnAlloc(U8 val) {
             value = val;
         }
 
-        I8 IsAlpha() {
+        /*@docs
+        Returns a shared static `Bool` that is true for an ASCII letter
+        (`A`-`Z` or `a`-`z`), otherwise false.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsAlpha() {
             if (value >= 65) {
                 if (value <= 90) {
-                    ret 1;
+                    ret true;
                 }
             }
             if (value >= 97) {
                 if (value <= 122) {
-                    ret 1;
+                    ret true;
                 }
             }
-            ret 0;
+            ret false;
         }
 
-        I8 IsDigit() {
+        /*@docs
+        Returns a shared static `Bool` that is true for an ASCII decimal
+        digit (`0`-`9`), otherwise false.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsDigit() {
             if (value >= 48) {
                 if (value <= 57) {
-                    ret 1;
+                    ret true;
                 }
             }
-            ret 0;
+            ret false;
         }
 
-        I8 IsAlnum() {
+        /*@docs
+        Returns a shared static `Bool` that is true for an ASCII letter or
+        decimal digit, otherwise false.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsAlnum() {
             if (value >= 48) {
                 if (value <= 57) {
-                    ret 1;
+                    ret true;
                 }
             }
             if (value >= 65) {
                 if (value <= 90) {
-                    ret 1;
+                    ret true;
                 }
             }
             if (value >= 97) {
                 if (value <= 122) {
-                    ret 1;
+                    ret true;
                 }
             }
-            ret 0;
+            ret false;
         }
 
-        I8 IsHexDigit() {
+        /*@docs
+        Returns a shared static `Bool` that is true for an ASCII hexadecimal
+        digit (`0`-`9`, `A`-`F`, or `a`-`f`), otherwise false.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsHexDigit() {
             if (value >= 48) {
                 if (value <= 57) {
-                    ret 1;
+                    ret true;
                 }
             }
             if (value >= 65) {
                 if (value <= 70) {
-                    ret 1;
+                    ret true;
                 }
             }
             if (value >= 97) {
                 if (value <= 102) {
-                    ret 1;
+                    ret true;
                 }
             }
-            ret 0;
+            ret false;
         }
 
-        I8 IsUpper() {
+        /*@docs
+        Returns a shared static `Bool` that is true for an uppercase ASCII
+        letter (`A`-`Z`), otherwise false.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsUpper() {
             if (value >= 65) {
                 if (value <= 90) {
-                    ret 1;
+                    ret true;
                 }
             }
-            ret 0;
+            ret false;
         }
 
-        I8 IsLower() {
+        /*@docs
+        Returns a shared static `Bool` that is true for a lowercase ASCII
+        letter (`a`-`z`), otherwise false.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsLower() {
             if (value >= 97) {
                 if (value <= 122) {
-                    ret 1;
+                    ret true;
                 }
             }
-            ret 0;
+            ret false;
         }
 
-        I8 IsSpace() {
+        /*@docs
+        Returns a shared static `Bool` that is true only for the ASCII space
+        byte (`32`), otherwise false.
+
+        Use `IsWhitespace()` when horizontal tab or line-ending bytes should
+        also match.
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsSpace() {
             if (value == 32) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 IsWhitespace() {
+        /*@docs
+        Tests the whitespace bytes recognized by this wrapper.
+
+        Returns a shared static `Bool` that is true for ASCII space (`32`),
+        horizontal tab (`9`), line feed (`10`), or carriage return (`13`),
+        otherwise false.
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsWhitespace() {
             if (value == 32) {
-                ret 1;
+                ret true;
             }
             if (value == 9) {
-                ret 1;
+                ret true;
             }
             if (value == 10) {
-                ret 1;
+                ret true;
             }
             if (value == 13) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 IsAscii() {
+        /*@docs
+        Returns a shared static `Bool` that is true when the wrapped value is
+        in the 7-bit ASCII range `0`-`127`, otherwise false.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsAscii() {
             if (value <= 127) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 IsControl() {
+        /*@docs
+        Returns a shared static `Bool` that is true for an ASCII control code
+        (`0`-`31` or `127`), otherwise false.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsControl() {
             if (value < 32) {
-                ret 1;
+                ret true;
             }
             if (value == 127) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 IsPrintable() {
+        /*@docs
+        Returns a shared static `Bool` that is true for a printable ASCII
+        value (`32`-`126`), otherwise false.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsPrintable() {
             if (value >= 32) {
                 if (value <= 126) {
-                    ret 1;
+                    ret true;
                 }
             }
-            ret 0;
+            ret false;
         }
 
+        /*@docs
+        Converts a lowercase ASCII letter to its uppercase byte value.
+
+        Returns the original `U8` value when it is outside `a`-`z`. The wrapped
+        value is not modified.
+        */
         U8 ToUpper() {
             if (value >= 97) {
                 if (value <= 122) {
@@ -143,6 +259,12 @@ module char {
             ret value;
         }
 
+        /*@docs
+        Converts an uppercase ASCII letter to its lowercase byte value.
+
+        Returns the original `U8` value when it is outside `A`-`Z`. The wrapped
+        value is not modified.
+        */
         U8 ToLower() {
             if (value >= 65) {
                 if (value <= 90) {
@@ -152,10 +274,19 @@ module char {
             ret value;
         }
 
+        /*@docs
+        Returns the wrapped byte's numeric value as an `I16`.
+        */
         I16 ToInt() {
             ret value;
         }
 
+        /*@docs
+        Converts an ASCII hexadecimal digit to its numeric value.
+
+        Returns `0`-`15` for `0`-`9`, `A`-`F`, or `a`-`f`; returns `-1` for
+        every other byte. The wrapped value is not modified.
+        */
         I16 HexValue() {
             if (value >= 48) {
                 if (value <= 57) {
@@ -175,11 +306,20 @@ module char {
             ret 0 - 1;
         }
 
-        I8 Equals(U8 other) {
+        /*@docs
+        Compares the wrapped byte with `other`.
+
+        - `other`: the `U8` value to compare.
+        - Returns: a shared static `Bool` that is true when both values are
+          equal, otherwise false.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool Equals(U8 other) {
             if (value == other) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
     }
 }

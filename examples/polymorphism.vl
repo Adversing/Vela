@@ -1,13 +1,16 @@
 module polymorphism {
+    /*@docs
+    A type that represents a drawable object.
+    */
     type Drawable {
         skeleton U0 draw();
-        skeleton I16 getArea();
+        skeleton F16 GetArea();
     }
 
     class Circle : Drawable {
-        I16 radius;
+        F16 radius;
 
-        OnAlloc(I16 r) {
+        OnAlloc(F16 r) {
             radius = r;
         }
 
@@ -16,15 +19,15 @@ module polymorphism {
             ret;
         }
 
-        I16 getArea() {
-            ret radius * radius * 3;
+        F16 GetArea() {
+            ret radius * radius * 3.14;
         }
     }
 
     class Square : Drawable {
-        I16 side;
+        F16 side;
 
-        OnAlloc(I16 s) {
+        OnAlloc(F16 s) {
             side = s;
         }
 
@@ -33,20 +36,23 @@ module polymorphism {
             ret;
         }
 
-        I16 getArea() {
+        /*@docs
+        Returns the area of the square, which is $s^2$.
+        */
+        F16 GetArea() {
             ret side * side;
         }
     }
 
     I16 main() {
-        Ptr<Circle> c = Init<Circle>(r: 5);
-        Ptr<Square> s = Init<Square>(s: 4);
-        I16 area1 = c.getArea();
-        I16 area2 = s.getArea();
-        I16 total = area1 + area2;
+        Ptr<Circle> c = Init<Circle>(r: 5.0);
+        Ptr<Square> s = Init<Square>(s: 4.0);
+        F16 area1 = c.GetArea();
+        F16 area2 = s.GetArea();
+        F16 total = area1 + area2;
         Print(total);
         Free(c);
         Free(s);
-        ret total;
+        ret 0;
     }
 }

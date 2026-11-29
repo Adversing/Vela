@@ -6,7 +6,6 @@ import {
   AnalysisResult,
   AsmBlockNode,
   AssignmentStmtNode,
-  BOOL,
   BinaryExprNode,
   BlockStmtNode,
   CallExprNode,
@@ -53,9 +52,11 @@ import {
   isInteger,
   isNumeric,
   rangeLength,
+  sourceTypeToString,
   typeSize,
   typeToString,
 } from "./model.js";
+import { moduleNeedsCanonicalBool } from "./booleanSemantics.js";
 
 const PRIMITIVE_TO_BOXED: Record<string, string> = {
   I16: "Int",
@@ -66,11 +67,17 @@ const PRIMITIVE_TO_BOXED: Record<string, string> = {
   Bool: "Bool",
 };
 
+const IMPLICIT_RECEIVER_NAME = "self";
+const UNSUPPORTED_RECEIVER_NAME = "this";
+
+function isLifecycleName(name: string): name is "OnAlloc" | "OnFree" {
+  return name === "OnAlloc" || name === "OnFree";
+}
+
 export interface SemanticEnvironment {
   resolveImport(importDecl: ImportDeclNode, fromUri: string): ModuleDeclNode[];
   moduleUri(module: ModuleDeclNode): string | undefined;
   isDefaultLibraryUri(uri: string): boolean;
-  documentationFor(symbol: VelaSymbol): string | undefined;
   requireMainDiagnostic: "off" | "currentFile" | "workspaceEntry";
 }
 
@@ -83,13 +90,13 @@ interface Scope {
 interface FunctionSignature {
   name: string;
   returnType: VelaType;
-  params: { name: string; type: VelaType; range: VelaRange }[];
+  params: { name: string; type: VelaType; declaredType?: TypeExprNode; range: VelaRange }[];
   decl: FunctionDeclNode;
   symbol: VelaSymbol;
 }
 
 interface IncludedEntry {
-  moduleKey: string;
+  declarationKey: string;
   description: string;
   range: VelaRange;
 }
@@ -102,9 +109,18 @@ class Analyzer {
   private readonly diagnostics: VelaDiagnostic[] = [];
   private readonly symbols: VelaSymbol[] = [];
   private readonly references: VelaReference[] = [];
+  private readonly referenceKeys = new Set<string>();
   private readonly expressionTypes: { range: VelaRange; type: VelaType }[] = [];
+  private readonly expressionSymbols = new WeakMap<ExprNode, VelaSymbol>();
   private readonly callEdges: { from: VelaSymbol; to: VelaSymbol; range: VelaRange }[] = [];
   private readonly moduleScopes = new Map<ModuleDeclNode, Scope>();
+  private readonly moduleImports = new Map<ModuleDeclNode, ModuleDeclNode[]>();
+  private readonly moduleOwnSymbols = new Map<ModuleDeclNode, Map<string, VelaSymbol>>();
+  private readonly preparingModules = new Set<ModuleDeclNode>();
+  private readonly preparedModules = new Set<ModuleDeclNode>();
+  private readonly preparationStack: ModuleDeclNode[] = [];
+  private readonly reportedImportCycles = new Set<string>();
+  private readonly rootModules: Set<ModuleDeclNode>;
   private readonly classDecls = new Map<string, ClassDeclNode>();
   private readonly classDeclsByModule = new Map<string, ClassDeclNode>();
   private readonly classModules = new WeakMap<ClassDeclNode, ModuleDeclNode>();
@@ -114,19 +130,27 @@ class Analyzer {
   private readonly classTypes = new Map<string, VelaType>();
   private readonly classTypeSymbols = new WeakMap<VelaType, VelaSymbol>();
   private readonly functions = new Map<string, FunctionSignature>();
+  private readonly typeExpressionModules = new WeakMap<TypeExprNode, ModuleDeclNode>();
+  private readonly resolvedTypes = new WeakMap<TypeExprNode, VelaType>();
+  private readonly resolvingAliases = new Set<VelaSymbol>();
+  private readonly failedAliasIds = new Set<string>();
   private readonly processedTags = new WeakSet<ClassDeclNode>();
   private readonly includedTopLevelNames = new Map<string, IncludedEntry>();
   private readonly includedAssemblyLabels = new Map<string, IncludedEntry>();
+  private readonly reportedCollisionPairs = new Set<string>();
   private currentScope: Scope = { name: "global", symbols: new Map() };
   private currentFunction?: FunctionDeclNode;
   private currentFunctionSymbol?: VelaSymbol;
   private currentClass?: ClassDeclNode;
   private currentModule?: ModuleDeclNode;
+  private canonicalBoolModuleCache?: ModuleDeclNode | null;
+  private readonly reportedBoolDefinitions = new Set<ModuleDeclNode | undefined>();
 
   constructor(
     private readonly parse: ParseResult,
     private readonly env: SemanticEnvironment,
   ) {
+    this.rootModules = new Set(parse.program.modules);
     this.diagnostics.push(...parse.diagnostics);
   }
 
@@ -135,20 +159,40 @@ class Analyzer {
     for (const module of this.parse.program.modules) {
       this.checkModule(module);
     }
+    if (this.env.requireMainDiagnostic !== "off") {
+      this.checkMain();
+    }
     return {
       uri: this.parse.uri,
       diagnostics: this.diagnostics,
       symbols: this.symbols,
       references: this.references,
       expressionTypes: this.expressionTypes,
-      visibleSymbols: [...this.currentScope.symbols.values(), ...this.symbols.filter((symbol) => symbol.kind !== "local" && symbol.kind !== "param")],
+      visibleSymbols: this.visibleRootSymbols(),
       callEdges: this.callEdges,
     };
+  }
+
+  private visibleRootSymbols(): VelaSymbol[] {
+    const visible = new Map<string, VelaSymbol>();
+    for (const module of this.parse.program.modules) {
+      for (const symbol of this.moduleScopes.get(module)?.symbols.values() ?? []) {
+        visible.set(symbol.id, symbol);
+      }
+    }
+    for (const symbol of this.symbols) {
+      if ((symbol.kind === "local" || symbol.kind === "param" || symbol.kind === "field")
+        && symbol.uri === this.parse.uri) {
+        visible.set(symbol.id, symbol);
+      }
+    }
+    return [...visible.values()];
   }
 
   private checkDuplicateModules(): void {
     const seen = new Map<string, ModuleDeclNode>();
     for (const module of this.parse.program.modules) {
+      this.addUnsupportedReceiverNameDiagnostic(module.name, "module", module.nameRange);
       const previous = seen.get(module.name);
       if (previous) {
         this.addDiagnostic(
@@ -165,32 +209,126 @@ class Analyzer {
   }
 
   private checkModule(module: ModuleDeclNode): void {
+    this.prepareModule(module);
     this.currentModule = module;
-    const scope: Scope = { name: module.name, parent: undefined, symbols: new Map() };
-    this.currentScope = scope;
-    this.moduleScopes.set(module, scope);
-    this.addModuleSymbol(module);
-
-    const importedModules = this.resolveImports(module);
-    for (const imported of importedModules) {
-      this.registerModuleDeclarations(imported, true);
-    }
-    this.registerModuleDeclarations(module, false);
-    this.validateTopLevel(module, importedModules);
-    this.expandTags(module);
-    this.buildClassTypes(module);
-    this.validateInheritance(module);
+    this.currentScope = this.moduleScopes.get(module)!;
+    this.validateTopLevel(module, this.importClosure(module));
     this.defineAliases(module);
     this.defineValues(module);
     this.checkTopLevelBodies(module);
-    if (this.env.requireMainDiagnostic !== "off") {
-      this.checkMain(module);
+  }
+
+  private prepareModule(module: ModuleDeclNode): void {
+    if (this.preparedModules.has(module) || this.preparingModules.has(module)) {
+      return;
     }
+
+    const previousModule = this.currentModule;
+    const previousScope = this.currentScope;
+    const scope: Scope = { name: module.name, parent: undefined, symbols: new Map() };
+    this.moduleScopes.set(module, scope);
+    this.currentModule = module;
+    this.currentScope = scope;
+    this.preparingModules.add(module);
+    this.preparationStack.push(module);
+
+    try {
+      this.addModuleSymbol(module);
+      const importedModules = this.resolveImports(module);
+      this.moduleImports.set(module, importedModules);
+      for (const imported of importedModules) {
+        if (this.preparingModules.has(imported)) {
+          this.reportImportCycle(imported);
+          continue;
+        }
+        this.prepareModule(imported);
+        this.currentModule = module;
+        this.currentScope = scope;
+        this.importModuleDeclarations(imported);
+      }
+
+      this.currentModule = module;
+      this.currentScope = scope;
+      this.registerModuleDeclarations(module, false);
+      this.moduleOwnSymbols.set(module, this.ownTopLevelSymbols(module, scope));
+      this.buildClassTypes(module);
+      this.validateInheritance(module);
+      this.preparedModules.add(module);
+    } finally {
+      const stackIndex = this.preparationStack.lastIndexOf(module);
+      if (stackIndex >= 0) {
+        this.preparationStack.splice(stackIndex, 1);
+      }
+      this.preparingModules.delete(module);
+      this.currentModule = previousModule;
+      this.currentScope = previousScope;
+    }
+  }
+
+  private reportImportCycle(repeated: ModuleDeclNode): void {
+    const cycleStart = this.preparationStack.indexOf(repeated);
+    const cycle = [...this.preparationStack.slice(Math.max(0, cycleStart)), repeated];
+    const cycleModules = cycle.slice(0, -1);
+    const key = cycleModules.map((module) => this.moduleKey(module)).sort().join("|");
+    if (this.reportedImportCycles.has(key)) {
+      return;
+    }
+    this.reportedImportCycles.add(key);
+    const root = this.preparationStack.find((module) => this.rootModules.has(module)) ?? cycleModules[0];
+    const previousModule = this.currentModule;
+    this.currentModule = root;
+    this.addDiagnostic(
+      "vela.import.circular",
+      `circular import detected: ${cycle.map((module) => module.name).join(" -> ")}`,
+      root?.nameRange ?? this.parse.program.range,
+      "break the cycle by moving shared declarations into a third module",
+    );
+    this.currentModule = previousModule;
+  }
+
+  private moduleKey(module: ModuleDeclNode): string {
+    return `${this.env.moduleUri(module) ?? this.parse.uri}#${module.name}`;
+  }
+
+  private importModuleDeclarations(module: ModuleDeclNode): void {
+    for (const [name, symbol] of this.moduleOwnSymbols.get(module) ?? []) {
+      this.define(name, symbol, true);
+    }
+  }
+
+  private ownTopLevelSymbols(module: ModuleDeclNode, scope: Scope): Map<string, VelaSymbol> {
+    const moduleUri = this.env.moduleUri(module) ?? this.parse.uri;
+    return new Map([...scope.symbols].filter(([, symbol]) =>
+      symbol.uri === moduleUri
+      && symbol.moduleName === module.name
+      && !symbol.className
+      && ["alias", "class", "function", "global", "type"].includes(symbol.kind)));
+  }
+
+  private importClosure(module: ModuleDeclNode): ModuleDeclNode[] {
+    const result: ModuleDeclNode[] = [];
+    const seen = new Set<ModuleDeclNode>([module]);
+    const visit = (owner: ModuleDeclNode): void => {
+      for (const imported of this.moduleImports.get(owner) ?? []) {
+        if (seen.has(imported)) {
+          continue;
+        }
+        seen.add(imported);
+        visit(imported);
+        result.push(imported);
+      }
+    };
+    visit(module);
+    return result;
   }
 
   private resolveImports(module: ModuleDeclNode): ModuleDeclNode[] {
     const imported: ModuleDeclNode[] = [];
+    const fromUri = this.env.moduleUri(module) ?? this.parse.uri;
     for (const imp of module.imports) {
+      if (this.addUnsupportedImportNameDiagnostics(imp)) {
+        continue;
+      }
       if (!imp.wildcard && !imp.modules.includes("*")) {
         for (let i = 0; i < imp.modules.length; i++) {
           const moduleName = imp.modules[i];
@@ -198,7 +336,7 @@ class Analyzer {
             continue;
           }
           const singleImport = { ...imp, modules: [moduleName], moduleRanges: imp.moduleRanges[i] ? [imp.moduleRanges[i]!] : [], wildcard: false };
-          const modules = this.env.resolveImport(singleImport, this.parse.uri);
+          const modules = this.env.resolveImport(singleImport, fromUri);
           if (modules.length === 0) {
             this.addDiagnostic(
               "vela.import.unresolved",
@@ -213,7 +351,7 @@ class Analyzer {
         }
         continue;
       }
-      const modules = this.env.resolveImport(imp, this.parse.uri);
+      const modules = this.env.resolveImport(imp, fromUri);
       if (modules.length === 0) {
         this.addDiagnostic(
           "vela.import.unresolved",
@@ -237,13 +375,79 @@ class Analyzer {
         wildcard: false,
         range: module.nameRange,
       };
-      for (const importedModule of this.env.resolveImport(storeableImport, this.parse.uri)) {
+      for (const importedModule of this.env.resolveImport(storeableImport, fromUri)) {
         if (!imported.includes(importedModule)) {
           imported.push(importedModule);
         }
       }
     }
+    const importedValues = imported.flatMap((dependency) => dependency.body.filter((node): node is VarDeclNode => node.kind === "VarDecl").map((node) => node.name));
+    if (moduleNeedsCanonicalBool(module, importedValues)) {
+      const canonical = this.canonicalBoolModule();
+      if (canonical && canonical !== module && !imported.includes(canonical)) imported.push(canonical);
+      if (!canonical) this.booleanResultType(module.nameRange);
+    }
     return imported;
+  }
+
+  private canonicalBoolModule(): ModuleDeclNode | undefined {
+    if (this.canonicalBoolModuleCache === undefined) {
+      const imp: ImportDeclNode = {
+        kind: "ImportDecl", package: ["stdlib", "types"], packageRanges: [],
+        modules: ["bool"], moduleRanges: [], wildcard: false,
+        range: this.currentModule?.nameRange ?? this.parse.program.range,
+      };
+      this.canonicalBoolModuleCache = this.env.resolveImport(imp, this.parse.uri).find((module) => module.name === "bool") ?? null;
+    }
+    return this.canonicalBoolModuleCache ?? undefined;
+  }
+
+  private booleanResultType(range: VelaRange): VelaType {
+    const module = this.canonicalBoolModule();
+    const cls = module?.body.find((node): node is ClassDeclNode => node.kind === "ClassDecl" && node.name === "Bool");
+    const constants = module?.body.filter((node): node is VarDeclNode => node.kind === "VarDecl" && ["true", "false"].includes(node.name));
+    const valid = cls && constants?.length === 2 && ["true", "false"].every((name) => constants.some((node) => node.name === name
+      && node.typeExpr.kind === "NamedType" && node.typeExpr.name === "Bool"
+      && node.tags.includes("static") && node.initializer?.kind === "InitExpr" && node.initializer.className === "Bool"
+      && node.initializer.kwargs.length === 1 && node.initializer.kwargs[0]?.name === cls.onAlloc?.params[0]?.name
+      && intLiteralValue(node.initializer.kwargs[0]!.value) !== undefined
+      && intFits(intLiteralValue(node.initializer.kwargs[0]!.value)!, I8)))
+      && cls.onAlloc?.params.length === 1 && cls.onAlloc.params[0]?.typeExpr.kind === "NamedType"
+      && cls.onAlloc.params[0].typeExpr.name === "I8"
+      && cls.fields.some((field) => field.name === "value" && field.typeExpr.kind === "NamedType" && field.typeExpr.name === "I8");
+    if (!module || !cls || !valid) {
+      if (!this.reportedBoolDefinitions.has(this.currentModule)) {
+        this.reportedBoolDefinitions.add(this.currentModule);
+        this.addDiagnostic("vela.sem.canonicalBoolDefinition", "boolean expressions require the canonical stdlib Bool class and static true/false source declarations", range,
+          "restore stdlib/types/bool.vl or configure the correct stdlib path");
+      }
+      return UNKNOWN;
+    }
+    const type = this.ensureClassType("Bool", new Set(), cls);
+    return { kind: "ptr", inner: type, implicitClassReference: true };
+  }
+
+  private addUnsupportedImportNameDiagnostics(imp: ImportDeclNode): boolean {
+    let invalid = false;
+    for (let i = 0; i < imp.package.length; i++) {
+      invalid = this.addUnsupportedReceiverNameDiagnostic(
+        imp.package[i]!,
+        "import package",
+        imp.packageRanges[i] ?? imp.range,
+      ) || invalid;
+    }
+    for (let i = 0; i < imp.modules.length; i++) {
+      const moduleName = imp.modules[i]!;
+      if (moduleName === "*") {
+        continue;
+      }
+      invalid = this.addUnsupportedReceiverNameDiagnostic(
+        moduleName,
+        "import module",
+        imp.moduleRanges[i] ?? imp.range,
+      ) || invalid;
+    }
+    return invalid;
   }
 
   private needsImplicitStoreable(module: ModuleDeclNode, imported: ModuleDeclNode[]): boolean {
@@ -257,6 +461,26 @@ class Analyzer {
 
   private registerModuleDeclarations(module: ModuleDeclNode, imported: boolean): void {
     this.expandTags(module);
+    const registerType = (type: TypeExprNode): void => {
+      this.typeExpressionModules.set(type, module);
+      if (type.kind === "PtrType") registerType(type.inner);
+    };
+    const registerFunction = (fn: FunctionDeclNode): void => {
+      registerType(fn.returnType);
+      fn.params.forEach((param) => registerType(param.typeExpr));
+    };
+    for (const node of module.body) {
+      if (node.kind === "FunctionDecl") registerFunction(node);
+      if (node.kind === "VarDecl") registerType(node.typeExpr);
+      if (node.kind === "AliasDecl") registerType(node.targetType);
+      if (node.kind === "ClassDecl") {
+        node.fields.forEach((field) => registerType(field.typeExpr));
+        node.methods.forEach(registerFunction);
+        if (node.onAlloc) registerFunction(node.onAlloc);
+        if (node.onFree) registerFunction(node.onFree);
+      }
+      if (node.kind === "TypeDecl") node.methods.forEach(registerFunction);
+    }
     const moduleUri = this.env.moduleUri(module) ?? this.parse.uri;
     const defaultLibrary = this.env.isDefaultLibraryUri(moduleUri);
 
@@ -294,6 +518,30 @@ class Analyzer {
           decl: node,
         });
         this.define(node.name, symbol, imported);
+      }
+    }
+
+    // Register aliases after class names, before any field or signature can
+    // resolve them (including declarations appearing earlier in the source).
+    for (const node of module.body) {
+      if (node.kind !== "AliasDecl") continue;
+      this.define(node.name, this.addSymbol({
+        id: topLevelId(moduleUri, module.name, "alias", node.name),
+        name: node.name, kind: "alias", type: UNKNOWN, uri: moduleUri,
+        range: node.range, selectionRange: node.nameRange,
+        moduleName: module.name, defaultLibrary, decl: node,
+      }), imported);
+    }
+    for (const node of module.body) {
+      if (node.kind !== "AliasDecl") continue;
+      const target = this.resolveType(node.targetType);
+      this.aliases.set(node.name, target);
+      const symbol = this.lookup(node.name, new Set(["alias"]));
+      if (symbol) symbol.type = target;
+    }
+
+    for (const node of module.body) {
+      if (node.kind === "TypeDecl") {
         for (const method of node.methods) {
           const signature = this.signatureFor(method);
           this.addSymbol({
@@ -316,23 +564,7 @@ class Analyzer {
     }
 
     for (const node of module.body) {
-      if (node.kind === "AliasDecl") {
-        const target = this.resolveType(node.targetType);
-        this.aliases.set(node.name, target);
-        const symbol = this.addSymbol({
-          id: topLevelId(moduleUri, module.name, "alias", node.name),
-          name: node.name,
-          kind: "alias",
-          type: target,
-          uri: moduleUri,
-          range: node.range,
-          selectionRange: node.nameRange,
-          moduleName: module.name,
-          defaultLibrary,
-          decl: node,
-        });
-        this.define(node.name, symbol, imported);
-      } else if (node.kind === "FunctionDecl" && !node.isSkeleton) {
+      if (node.kind === "FunctionDecl" && !node.isSkeleton) {
         const signature = this.signatureFor(node);
         const symbol = this.addSymbol({
           id: topLevelId(moduleUri, module.name, "function", node.name),
@@ -376,6 +608,7 @@ class Analyzer {
       if (!hasName(node)) {
         continue;
       }
+      this.addUnsupportedReceiverNameDiagnostic(node.name, "top-level declaration", node.nameRange);
       if (node.name.startsWith("__")) {
         this.addDiagnostic(
           "vela.sem.reservedName",
@@ -393,7 +626,10 @@ class Analyzer {
         );
       }
       const includedName = this.includedTopLevelNames.get(node.name);
-      if (includedName && !sameIncludedEntry(includedName, this.includedEntry(module, declKindDescription(node), node.nameRange))) {
+      const localEntry = this.includedEntry(module, declKindDescription(node), node.nameRange);
+      if (includedName
+        && !sameIncludedEntry(includedName, localEntry)
+        && this.markCollisionPair("top-level", node.name, includedName, localEntry)) {
         this.addDiagnostic(
           "vela.sem.includedTopLevelCollision",
           `top-level declaration '${node.name}' conflicts with included ${includedName.description}`,
@@ -422,7 +658,10 @@ class Analyzer {
           this.addDiagnostic("vela.sem.flatAssemblyCollision", `assembly label 'space' for ${label.description} conflicts with the data section label`, label.range, "rename the declaration");
         }
         const includedLabel = this.includedAssemblyLabels.get(label.name);
-        if (includedLabel && !sameIncludedEntry(includedLabel, this.includedEntry(module, label.description, label.range))) {
+        const localLabelEntry = this.includedEntry(module, label.description, label.range);
+        if (includedLabel
+          && !sameIncludedEntry(includedLabel, localLabelEntry)
+          && this.markCollisionPair("assembly", label.name, includedLabel, localLabelEntry)) {
           this.addDiagnostic(
             "vela.sem.flatAssemblyCollision",
             `assembly label '${label.name}' for ${label.description} conflicts with included ${includedLabel.description}`,
@@ -463,7 +702,9 @@ class Analyzer {
         }
         const entry = this.includedEntry(imported, declKindDescription(node), node.nameRange);
         const previous = this.includedTopLevelNames.get(node.name);
-        if (previous && !sameIncludedEntry(previous, entry)) {
+        if (previous
+          && !sameIncludedEntry(previous, entry)
+          && this.markCollisionPair("top-level", node.name, previous, entry)) {
           this.addDiagnostic(
             "vela.sem.includedTopLevelCollision",
             `included ${entry.description} conflicts with included ${previous.description}`,
@@ -479,7 +720,9 @@ class Analyzer {
         for (const label of assemblyLabelsFor(node)) {
           const labelEntry = this.includedEntry(imported, label.description, label.range);
           const previousLabel = this.includedAssemblyLabels.get(label.name);
-          if (previousLabel && !sameIncludedEntry(previousLabel, labelEntry)) {
+          if (previousLabel
+            && !sameIncludedEntry(previousLabel, labelEntry)
+            && this.markCollisionPair("assembly", label.name, previousLabel, labelEntry)) {
             this.addDiagnostic(
               "vela.sem.flatAssemblyCollision",
               `included assembly label '${label.name}' for ${label.description} conflicts with included ${previousLabel.description}`,
@@ -498,7 +741,22 @@ class Analyzer {
   }
 
   private includedEntry(module: ModuleDeclNode, description: string, range: VelaRange): IncludedEntry {
-    return { moduleKey: `${this.env.moduleUri(module) ?? this.parse.uri}#${module.name}`, description, range };
+    const moduleKey = this.moduleKey(module);
+    return {
+      declarationKey: `${moduleKey}@${range.start.offset}:${range.end.offset}:${description}`,
+      description,
+      range,
+    };
+  }
+
+  private markCollisionPair(namespace: "assembly" | "top-level", name: string, left: IncludedEntry, right: IncludedEntry): boolean {
+    const pair = [left.declarationKey, right.declarationKey].sort();
+    const key = `${namespace}:${name}:${pair[0]}|${pair[1]}`;
+    if (this.reportedCollisionPairs.has(key)) {
+      return false;
+    }
+    this.reportedCollisionPairs.add(key);
+    return true;
   }
 
   private rememberIncludedTopLevel(name: string, entry: IncludedEntry): void {
@@ -527,8 +785,19 @@ class Analyzer {
       for (const field of node.fields) {
         for (let tagIndex = 0; tagIndex < field.tags.length; tagIndex++) {
           const tag = field.tags[tagIndex]!;
+          if (tag === "static") {
+            this.addDiagnostic("vela.sem.staticObjectScope", "[[static]] object declarations are only supported at module scope", field.tagRanges[tagIndex] ?? field.range);
+            continue;
+          }
           if (tag !== "get" && tag !== "set" && tag !== "visible") {
-            this.addDiagnostic("vela.sem.unknownTag", `unknown field tag '${tag}'`, field.tagRanges[tagIndex] ?? field.range, "supported tags are get, set, and visible");
+            this.addDiagnostic(
+              "vela.sem.unknownTag",
+              `unknown field tag '${tag}'`,
+              field.tagRanges[tagIndex] ?? field.range,
+              "the compiler ignores unrecognized field tags; supported LSP features use get, set, and visible",
+              undefined,
+              DiagnosticSeverity.Hint,
+            );
             continue;
           }
           if (tag === "get") {
@@ -611,6 +880,7 @@ class Analyzer {
       methods: [],
       size: 2,
       vtable: {},
+      canonicalBool: cls.name === "Bool" && this.classModules.get(cls) === this.canonicalBoolModule(),
     };
     this.classTypes.set(key, provisionalClassType);
     const classModule = this.classModules.get(cls);
@@ -640,6 +910,13 @@ class Analyzer {
     }
     const seenLocalFields = new Map<string, VarDeclNode>();
     for (const field of cls.fields) {
+      if (field.name === IMPLICIT_RECEIVER_NAME) {
+        this.addReservedReceiverNameDiagnostic("field", field.nameRange, `class '${cls.name}'`);
+        continue;
+      }
+      if (this.addUnsupportedReceiverNameDiagnostic(field.name, "field", field.nameRange, `class '${cls.name}'`)) {
+        continue;
+      }
       const fieldType = this.resolveType(field.typeExpr);
       this.checkValueStorageType(fieldType, `field '${field.name}'`, field.nameRange);
       const previousLocalField = seenLocalFields.get(field.name);
@@ -664,7 +941,7 @@ class Analyzer {
           [{ message: "inherited field", range: inheritedField.range }],
         );
       }
-      fields.push({ name: field.name, type: fieldType, range: field.nameRange, offset });
+      fields.push({ name: field.name, type: fieldType, declaredType: field.typeExpr, range: field.nameRange, offset });
       offset += Math.max(1, typeSize(fieldType));
       this.addSymbol({
         id: memberId(classUri, cls.name, "field", field.name, classModule?.name),
@@ -704,6 +981,7 @@ class Analyzer {
       });
     }
     for (const method of cls.methods) {
+      this.addUnsupportedReceiverNameDiagnostic(method.name, "method", method.nameRange, `class '${cls.name}'`);
       const previousMethod = seenMethods.get(method.name);
       if (previousMethod) {
         this.addDiagnostic(
@@ -748,12 +1026,11 @@ class Analyzer {
       size: offset,
       vtable,
     };
-    this.classTypes.set(key, classType);
-    if (classSymbol) {
-      this.classTypeSymbols.set(classType, classSymbol);
-    }
+    // Recursive signatures may already hold the provisional object. Complete
+    // that same object so their field and method information stays canonical.
+    Object.assign(provisionalClassType, classType);
     stack.delete(key);
-    return classType;
+    return provisionalClassType;
   }
 
   private validateInheritance(module: ModuleDeclNode): void {
@@ -783,6 +1060,7 @@ class Analyzer {
       if (node.kind === "TypeDecl") {
         const seen = new Map<string, FunctionDeclNode>();
         for (const method of node.methods) {
+          this.addUnsupportedReceiverNameDiagnostic(method.name, "method", method.nameRange, `type '${node.name}'`);
           const previousMethod = seen.get(method.name);
           if (previousMethod) {
             this.addDiagnostic(
@@ -816,7 +1094,7 @@ class Analyzer {
       const expected = this.signatureFor(parentMethod);
       this.addDiagnostic(
         "vela.sem.invalidOverride",
-        `class '${cls.name}' method '${method.name}' must match inherited signature ${typeToString(expected.returnType)}(${expected.params.map((param) => typeToString(param.type)).join(", ")})`,
+        `class '${cls.name}' method '${method.name}' must match inherited signature ${sourceTypeToString(expected.returnType, expected.decl.returnType)}(${expected.params.map((param) => sourceTypeToString(param.type, param.declaredType)).join(", ")})`,
         method.nameRange,
         "overridden methods must keep the same return type and parameter types",
       );
@@ -839,7 +1117,7 @@ class Analyzer {
         const expected = this.signatureFor(skeleton);
         this.addDiagnostic(
           "vela.sem.invalidSkeletonSignature",
-          `class '${cls.name}' method '${impl.name}' must match skeleton signature ${typeToString(expected.returnType)}(${expected.params.map((param) => typeToString(param.type)).join(", ")}) from type '${parent.name}'`,
+          `class '${cls.name}' method '${impl.name}' must match skeleton signature ${sourceTypeToString(expected.returnType, expected.decl.returnType)}(${expected.params.map((param) => sourceTypeToString(param.type, param.declaredType)).join(", ")}) from type '${parent.name}'`,
           impl.nameRange,
           "use the same return type and parameter types as the skeleton method",
         );
@@ -921,10 +1199,20 @@ class Analyzer {
 
   private checkGlobalVar(node: VarDeclNode): void {
     const type = this.resolveType(node.typeExpr);
+    if (node.tags.includes("static")) {
+      if (type.kind !== "ptr" || type.inner.kind !== "class" || node.initializer?.kind !== "InitExpr") {
+        this.addDiagnostic("vela.sem.staticObjectInitializer", "[[static]] requires a concrete class reference initialized with Init<Class>(...)", node.range);
+      }
+      if (node.initializer?.kind === "InitExpr") {
+        for (const argument of node.initializer.kwargs) {
+          if (!this.isStaticArgument(argument.value)) this.addDiagnostic("vela.sem.staticObjectArgument", "static object arguments must be literals or static object references", argument.value.range);
+        }
+      }
+    }
     if (node.initializer) {
       const initType = this.checkExpr(node.initializer);
-      this.checkInitializerCompatible(type, initType, node.initializer);
-      if (!this.isStaticGlobalInitializer(type, node.initializer)) {
+      this.checkInitializerCompatible(type, initType, node.initializer, node.typeExpr);
+      if (type.kind !== "unknown" && initType.kind !== "unknown" && !node.tags.includes("static") && !this.isStaticGlobalInitializer(type, node.initializer)) {
         this.addDiagnostic(
           "vela.sem.dynamicGlobalInitializer",
           `global initializer for '${node.name}' must be a static literal`,
@@ -940,8 +1228,12 @@ class Analyzer {
     this.pushScope(cls.name);
     const classType = this.ensureClassType(cls.name, new Set(), cls);
     if (classType.kind === "class") {
-      this.define("this", this.syntheticClassSymbol(cls, "this", { kind: "ptr", inner: classType }));
+      const selfType = { kind: "ptr", inner: classType } satisfies VelaType;
+      this.define("self", this.syntheticClassSymbol(cls, "self", selfType));
       for (const field of classType.fields) {
+        if (field.name === IMPLICIT_RECEIVER_NAME) {
+          continue;
+        }
         const fieldSymbol = this.symbolForClassField(cls.name, field.name) ?? makeLocalSymbol(field.name, "field", field.type, field.range, this.parse.uri);
         this.define(field.name, fieldSymbol);
       }
@@ -973,6 +1265,11 @@ class Analyzer {
     for (const param of fn.params) {
       const paramType = this.resolveType(param.typeExpr);
       this.checkValueStorageType(paramType, `parameter '${param.name}'`, param.nameRange);
+      const reservedReceiver = this.currentClass && param.name === IMPLICIT_RECEIVER_NAME;
+      if (reservedReceiver) {
+        this.addReservedReceiverNameDiagnostic("parameter", param.nameRange, `function '${fn.name}'`);
+      }
+      const unsupportedReceiver = this.addUnsupportedReceiverNameDiagnostic(param.name, "parameter", param.nameRange, `function '${fn.name}'`);
       const previous = seenParams.get(param.name);
       if (previous) {
         this.addDiagnostic(
@@ -984,6 +1281,9 @@ class Analyzer {
         );
       } else {
         seenParams.set(param.name, param);
+      }
+      if (reservedReceiver || unsupportedReceiver) {
+        continue;
       }
       const paramSymbol = this.addSymbol({
         id: localId(this.parse.uri, fn.name, "param", param.name, param.nameRange.start.offset),
@@ -1003,10 +1303,10 @@ class Analyzer {
       this.checkStmt(stmt);
     }
     const returnType = this.resolveType(fn.returnType);
-    if (returnType.kind !== "void" && !this.blockAlwaysReturns(fn.body)) {
+    if (returnType.kind !== "unknown" && returnType.kind !== "void" && !this.blockAlwaysReturns(fn.body)) {
       this.addDiagnostic(
         "vela.sem.missingReturn",
-        `function '${fn.name}' must return ${typeToString(returnType)} on all paths`,
+        `function '${fn.name}' must return ${sourceTypeToString(returnType, fn.returnType)} on all paths`,
         fn.nameRange,
         "add a return statement or change the function return type to U0",
       );
@@ -1063,9 +1363,12 @@ class Analyzer {
         break;
       case "FreeStmt": {
         const type = this.checkExpr(stmt.expr);
+        if (type.kind === "unknown") {
+          break;
+        }
         if (type.kind !== "ptr") {
           this.addDiagnostic("vela.sem.freeNonPointer", `Free expects a pointer, got ${typeToString(type)}`, stmt.expr.range, "only values returned by Malloc, Init<T>, null, or pointer expressions can be freed");
-        } else if (type.inner.kind === "class") {
+        } else if (type.inner.kind === "class" && !(stmt.expr.kind === "IdentifierExpr" && this.staticRoot(stmt.expr))) {
           const classSymbol = this.classSymbolForType(type.inner);
           const onFree = classSymbol ? this.symbolForClassMethodSymbol(classSymbol, "OnFree") : this.symbolForClassMethod(type.inner.name, "OnFree");
           if (onFree) {
@@ -1094,6 +1397,11 @@ class Analyzer {
   private checkLocalVar(node: VarDeclNode): void {
     const type = this.resolveType(node.typeExpr);
     this.checkValueStorageType(type, `local variable '${node.name}'`, node.nameRange);
+    const reservedReceiver = this.currentClass && node.name === IMPLICIT_RECEIVER_NAME;
+    if (reservedReceiver) {
+      this.addReservedReceiverNameDiagnostic("local variable", node.nameRange);
+    }
+    const unsupportedReceiver = this.addUnsupportedReceiverNameDiagnostic(node.name, "local variable", node.nameRange);
     const previous = this.currentScope.symbols.get(node.name);
     if (previous) {
       this.addDiagnostic(
@@ -1106,13 +1414,18 @@ class Analyzer {
     }
     if (node.initializer) {
       const initType = this.checkExpr(node.initializer);
-      if (isBoolLike(type) && !isBoolLike(initType) && !this.typesCompatible(type, initType)) {
-        this.addDiagnostic("vela.sem.boolInitializer", `cannot initialise Bool from ${typeToString(initType)}; use true, false, or a comparison`, node.initializer.range);
-      } else if (initType.kind === "bool" && !isBoolLike(type)) {
-        this.addDiagnostic("vela.sem.boolAssignment", `cannot assign Bool to ${typeToString(type)}`, node.initializer.range);
+      if (type.kind === "unknown" || initType.kind === "unknown") {
+        this.checkInitializerCompatible(type, initType, node.initializer, node.typeExpr);
+      } else if (isBoolLike(type) && !isBoolLike(initType) && !this.typesCompatible(type, initType)) {
+        this.addDiagnostic("vela.sem.boolInitializer", `cannot initialise ${sourceTypeToString(type, node.typeExpr)} from ${typeToString(initType)}; use true, false, or a comparison`, node.initializer.range);
+      } else if (isBoolLike(initType) && !isBoolLike(type) && !this.typesCompatible(type, initType)) {
+        this.addDiagnostic("vela.sem.boolAssignment", `cannot assign Bool to ${sourceTypeToString(type, node.typeExpr)}`, node.initializer.range);
       } else {
-        this.checkInitializerCompatible(type, initType, node.initializer);
+        this.checkInitializerCompatible(type, initType, node.initializer, node.typeExpr);
       }
+    }
+    if (reservedReceiver || unsupportedReceiver) {
+      return;
     }
     const symbol = this.addSymbol({
       id: localId(this.parse.uri, this.currentFunction?.name ?? "<module>", "local", node.name, node.nameRange.start.offset),
@@ -1134,20 +1447,24 @@ class Analyzer {
       this.addDiagnostic("vela.sem.invalidAssignmentTarget", `assignment '${stmt.op}' requires an assignable target`, stmt.target.range, "assign to a variable, field, pointer dereference, or indexed pointer element");
     }
     const targetType = this.checkExpr(stmt.target, true);
+    if (this.staticRoot(stmt.target)) this.addDiagnostic("vela.sem.staticObjectWrite", "cannot reassign or mutate a static object directly", stmt.target.range, "bind the reference to a local variable to rebind it; static object storage is immutable");
     const valueType = this.checkExpr(stmt.value);
-    if (isBoolLike(targetType) && !isBoolLike(valueType) && !this.typesCompatible(targetType, valueType)) {
-      this.addDiagnostic("vela.sem.boolAssignment", `cannot assign ${typeToString(valueType)} to Bool; use true, false, or a comparison`, stmt.value.range);
+    if (targetType.kind === "unknown" || valueType.kind === "unknown") {
       return;
     }
-    if (valueType.kind === "bool" && !isBoolLike(targetType)) {
-      this.addDiagnostic("vela.sem.boolAssignment", `cannot assign Bool to ${typeToString(targetType)}`, stmt.value.range);
+    if (isBoolLike(targetType) && !isBoolLike(valueType) && !this.typesCompatible(targetType, valueType)) {
+      this.addDiagnostic("vela.sem.boolAssignment", `cannot assign ${typeToString(valueType)} to ${sourceTypeToString(targetType, stmt.target.declaredType)}; use true, false, or a comparison`, stmt.value.range);
+      return;
+    }
+    if (isBoolLike(valueType) && !isBoolLike(targetType) && !this.typesCompatible(targetType, valueType)) {
+      this.addDiagnostic("vela.sem.boolAssignment", `cannot assign Bool to ${sourceTypeToString(targetType, stmt.target.declaredType)}`, stmt.value.range);
       return;
     }
     if (this.hasOutOfRangeLiteralForSameIntType(targetType, valueType, stmt.value)) {
       return;
     }
     if (!this.argumentCompatible(targetType, valueType, stmt.value)) {
-      this.addDiagnostic("vela.sem.incompatibleAssignment", `cannot assign ${typeToString(valueType)} to ${typeToString(targetType)}`, stmt.value.range, "use Cast<T>(expr) only when the conversion is intentional");
+      this.addDiagnostic("vela.sem.incompatibleAssignment", `cannot assign ${this.actualTypeDescription(valueType, stmt.value, targetType)} to ${sourceTypeToString(targetType, stmt.target.declaredType)}`, stmt.value.range, this.compatibilityHint(targetType, valueType));
     }
   }
 
@@ -1160,22 +1477,31 @@ class Analyzer {
       } else if (this.hasOutOfRangeLiteralForSameIntType(expected, actual, stmt.value)) {
         return;
       } else if (!this.argumentCompatible(expected, actual, stmt.value)) {
-        this.addDiagnostic("vela.sem.incompatibleReturn", `function '${this.currentFunction?.name ?? "<unknown>"}' returns ${typeToString(expected)}, got ${typeToString(actual)}`, stmt.value.range, "return a value compatible with the function declaration");
+        this.addDiagnostic("vela.sem.incompatibleReturn", `function '${this.currentFunction?.name ?? "<unknown>"}' returns ${sourceTypeToString(expected, this.currentFunction?.returnType)}, got ${this.actualTypeDescription(actual, stmt.value, expected)}`, stmt.value.range, this.compatibilityHint(expected, actual, "return a value compatible with the function declaration"));
       }
-    } else if (expected.kind !== "void") {
-      this.addDiagnostic("vela.sem.returnMissingValue", `function '${this.currentFunction?.name ?? "<unknown>"}' must return ${typeToString(expected)}`, stmt.range, "return a value or change the function return type to U0");
+    } else if (expected.kind !== "unknown" && expected.kind !== "void") {
+      this.addDiagnostic("vela.sem.returnMissingValue", `function '${this.currentFunction?.name ?? "<unknown>"}' must return ${sourceTypeToString(expected, this.currentFunction?.returnType)}`, stmt.range, "return a value or change the function return type to U0");
     }
   }
 
   private checkCondition(kind: "if" | "while" | "for", expr: ExprNode): void {
     const type = this.checkExpr(expr);
-    if (!isBoolLike(type)) {
+    if (isBoolLike(type)) this.booleanResultType(expr.range);
+    if (type.kind !== "unknown" && !isBoolLike(type)) {
       this.addDiagnostic(`vela.sem.${kind}Condition`, `${kind} condition must be Bool, got ${typeToString(type)}; use a comparison (e.g. x != 0)`, expr.range);
     }
   }
 
   private checkAsm(stmt: AsmBlockNode): void {
     for (const binding of stmt.bindings) {
+      if (binding.tags.length === 0) {
+        this.addDiagnostic(
+          "vela.sem.invalidAsmTag",
+          "ASM binding must have an 'in' or 'out' direction tag",
+          binding.range,
+          "use [[in]] for an input or [[out]] for an output",
+        );
+      }
       binding.tags.forEach((tag, index) => {
         if (!ASM_TAG_NAMES.includes(tag as (typeof ASM_TAG_NAMES)[number])) {
           this.addDiagnostic("vela.sem.invalidAsmTag", `ASM binding tag must be 'in' or 'out', got '${tag}'`, binding.tagRanges[index] ?? binding.range, "use [[in]] for input bindings and [[out]] for output bindings");
@@ -1184,16 +1510,29 @@ class Analyzer {
       if (!ASM_REGISTER_NAMES.includes(binding.register as (typeof ASM_REGISTER_NAMES)[number])) {
         this.addDiagnostic("vela.sem.invalidAsmRegister", `ASM binding register must be R0..R9, got '${binding.register}'`, binding.registerRange, "use a concrete general-purpose register such as R0 or R1");
       }
+      if (this.addUnsupportedReceiverNameDiagnostic(binding.variable, "ASM binding variable", binding.variableRange)) {
+        continue;
+      }
       const symbol = this.lookup(binding.variable, new Set(["local", "param", "global", "field"]));
       if (!symbol) {
         this.undefined("ASM binding variable", binding.variable, binding.variableRange, this.visibleNames(new Set(["local", "param", "global", "field"])));
       } else {
-        this.addReference(symbol, binding.variable, binding.variableRange, binding.direction === "out");
+        const input = binding.tags.includes("in");
+        const output = binding.tags.includes("out");
+        if (input || !output) {
+          this.addReference(symbol, binding.variable, binding.variableRange);
+        }
+        if (output) {
+          this.addReference(symbol, binding.variable, binding.variableRange, true);
+        }
       }
     }
   }
 
   private checkExpr(expr: ExprNode, write = false): VelaType {
+    // Parsed documents can be analyzed again after an imported signature edit.
+    // Source metadata belongs to this analysis, just like inferredType.
+    delete expr.declaredType;
     let type: VelaType = UNKNOWN;
     switch (expr.kind) {
       case "IntLiteral":
@@ -1214,13 +1553,14 @@ class Analyzer {
         }
         type = U8;
         break;
-      case "BoolLiteral":
-        type = BOOL;
-        break;
       case "NullLiteral":
         type = NULL_PTR;
         break;
       case "IdentifierExpr": {
+        if (this.addUnsupportedReceiverNameDiagnostic(expr.name, "receiver", expr.nameRange)) {
+          type = UNKNOWN;
+          break;
+        }
         const symbol = this.lookup(expr.name, new Set(["local", "param", "global", "field"]));
         if (!symbol) {
           const other = this.lookup(expr.name);
@@ -1232,7 +1572,12 @@ class Analyzer {
           type = UNKNOWN;
         } else {
           this.addReference(symbol, expr.name, expr.nameRange, write);
+          this.expressionSymbols.set(expr, symbol);
+          expr.declaredType = symbol.declaredType;
           type = symbol.type;
+          if (["true", "false"].includes(expr.name) && symbol.decl && this.canonicalBoolModule()?.body.includes(symbol.decl as DeclNode)) {
+            this.booleanResultType(expr.range);
+          }
         }
         break;
       }
@@ -1254,7 +1599,9 @@ class Analyzer {
       case "IndexExpr": {
         const objectType = this.checkExpr(expr.obj);
         const indexType = this.checkExpr(expr.index);
-        if (objectType.kind !== "ptr") {
+        if (objectType.kind === "unknown") {
+          type = UNKNOWN;
+        } else if (objectType.kind !== "ptr") {
           this.addDiagnostic("vela.sem.indexNonPointer", `indexing requires a pointer, got ${typeToString(objectType)}`, expr.obj.range, "index only Ptr<T> values");
           type = UNKNOWN;
         } else if (objectType.inner.kind === "void") {
@@ -1263,14 +1610,16 @@ class Analyzer {
         } else {
           type = objectType.inner;
         }
-        if (!isInteger(indexType)) {
+        if (indexType.kind !== "unknown" && !isInteger(indexType)) {
           this.addDiagnostic("vela.sem.pointerIndexType", `pointer index must be an integer, got ${typeToString(indexType)}`, expr.index.range);
         }
         break;
       }
       case "DerefExpr": {
         const operandType = this.checkExpr(expr.operand);
-        if (operandType.kind !== "ptr") {
+        if (operandType.kind === "unknown") {
+          type = UNKNOWN;
+        } else if (operandType.kind !== "ptr") {
           this.addDiagnostic("vela.sem.derefNonPointer", `dereference requires a pointer, got ${typeToString(operandType)}`, expr.operand.range, "use '*' only on Ptr<T> values");
           type = UNKNOWN;
         } else if (operandType.inner.kind === "void") {
@@ -1284,6 +1633,9 @@ class Analyzer {
       case "AddressOfExpr": {
         const operandType = this.checkExpr(expr.operand);
         const operand = expr.operand;
+        if (operand.kind === "IdentifierExpr" && this.staticRoot(operand)) {
+          this.addDiagnostic("vela.sem.staticObjectAddress", "cannot take the writable binding address of a static object", expr.range);
+        }
         if (operand.kind === "IdentifierExpr") {
           const symbol = this.lookup(operand.name);
           if (symbol && symbol.kind !== "global" && symbol.kind !== "field") {
@@ -1325,24 +1677,33 @@ class Analyzer {
     const right = this.checkExpr(expr.right);
     if (["==", "!=", "<", ">", "<=", ">="].includes(expr.op)) {
       this.checkComparison(expr.op, left, right, expr);
-      return BOOL;
+      return this.booleanResultType(expr.range);
     }
     if (expr.op === "&&" || expr.op === "||") {
-      if (!isBoolLike(left)) {
+      if (left.kind !== "unknown" && !isBoolLike(left)) {
         this.addDiagnostic("vela.sem.logicalOperand", `left operand of '${expr.op}' must be Bool, got ${typeToString(left)}`, expr.left.range);
       }
-      if (!isBoolLike(right)) {
+      if (right.kind !== "unknown" && !isBoolLike(right)) {
         this.addDiagnostic("vela.sem.logicalOperand", `right operand of '${expr.op}' must be Bool, got ${typeToString(right)}`, expr.right.range);
       }
-      return BOOL;
+      return this.booleanResultType(expr.range);
     }
     if (["+", "-", "*", "/", "%"].includes(expr.op)) {
-      if (!isNumeric(left) || !isNumeric(right)) {
-        this.addDiagnostic("vela.sem.arithmeticOperand", `operator '${expr.op}' requires numeric operands, got ${typeToString(left)} and ${typeToString(right)}`, expr.range, "use arithmetic only with integer or F16 values");
-        return UNKNOWN;
+      let invalidOperand = false;
+      if (left.kind !== "unknown" && !isNumeric(left)) {
+        this.addDiagnostic("vela.sem.arithmeticOperand", `left operand of '${expr.op}' must be numeric, got ${typeToString(left)}`, expr.left.range, "use arithmetic only with integer or F16 values");
+        invalidOperand = true;
       }
-      if (expr.op === "%" && (isFloat(left) || isFloat(right))) {
+      if (right.kind !== "unknown" && !isNumeric(right)) {
+        this.addDiagnostic("vela.sem.arithmeticOperand", `right operand of '${expr.op}' must be numeric, got ${typeToString(right)}`, expr.right.range, "use arithmetic only with integer or F16 values");
+        invalidOperand = true;
+      }
+      const invalidModulo = expr.op === "%"
+        && ((left.kind !== "unknown" && isFloat(left)) || (right.kind !== "unknown" && isFloat(right)));
+      if (invalidModulo) {
         this.addDiagnostic("vela.sem.moduloFloat", "operator '%' requires integer operands", expr.range, "use '/' for F16 division; modulo is integer-only");
+      }
+      if (left.kind === "unknown" || right.kind === "unknown" || invalidOperand || invalidModulo) {
         return UNKNOWN;
       }
       const common = this.numericCommonType(left, right, expr.left, expr.right);
@@ -1358,22 +1719,23 @@ class Analyzer {
   private checkUnary(expr: UnaryExprNode, write: boolean): VelaType {
     const operand = this.checkExpr(expr.operand, write || expr.op.startsWith("post"));
     if (expr.op === "!") {
-      if (!isBoolLike(operand)) {
+      if (operand.kind !== "unknown" && !isBoolLike(operand)) {
         this.addDiagnostic("vela.sem.notOperand", `operand of '!' must be Bool, got ${typeToString(operand)}`, expr.operand.range);
       }
-      return BOOL;
+      return this.booleanResultType(expr.range);
     }
     if (expr.op === "post++" || expr.op === "post--") {
+      if (this.staticRoot(expr.operand)) this.addDiagnostic("vela.sem.staticObjectWrite", "cannot mutate a static object directly", expr.operand.range);
       if (!isLvalue(expr.operand)) {
         this.addDiagnostic("vela.sem.incrementTarget", `operator '${expr.op.slice(-2)}' requires an assignable target`, expr.operand.range, "use increment or decrement on variables, fields, dereferences, or indexed elements");
       }
-      if (!isInteger(operand)) {
+      if (operand.kind !== "unknown" && !isInteger(operand)) {
         this.addDiagnostic("vela.sem.incrementInteger", `operator '${expr.op.slice(-2)}' requires an integer target, got ${typeToString(operand)}`, expr.operand.range);
       }
       return operand;
     }
     if (expr.op === "-") {
-      if (!isNumeric(operand)) {
+      if (operand.kind !== "unknown" && !isNumeric(operand)) {
         this.addDiagnostic("vela.sem.unaryMinus", `operator '-' requires a numeric operand, got ${typeToString(operand)}`, expr.operand.range);
       }
       const literal = intLiteralValue(expr);
@@ -1390,6 +1752,10 @@ class Analyzer {
       this.addDiagnostic("vela.sem.nonIdentifierCall", "call target must be a function name", expr.callee.range);
       return UNKNOWN;
     }
+    if (this.addUnsupportedReceiverNameDiagnostic(expr.callee.name, "function", expr.callee.nameRange)) {
+      expr.args.forEach((arg) => this.checkExpr(arg));
+      return UNKNOWN;
+    }
     const symbol = this.lookup(expr.callee.name, new Set(["function"]));
     const argTypes = expr.args.map((arg) => this.checkExpr(arg));
     if (!symbol) {
@@ -1404,7 +1770,8 @@ class Analyzer {
     this.addReference(symbol, expr.callee.name, expr.callee.nameRange);
     this.addCallEdge(symbol, expr.callee.nameRange);
     this.checkArity(symbol.name, symbol.params?.length ?? 0, expr.args.length, expr.range);
-    this.checkArgumentTypes(symbol.name, symbol.params?.map((param) => param.type) ?? [], argTypes, expr.args);
+    this.checkArgumentTypes(symbol.name, symbol.params ?? [], argTypes, expr.args);
+    expr.declaredType = symbol.declaredType;
     return symbol.returnType ?? symbol.type;
   }
 
@@ -1413,7 +1780,13 @@ class Analyzer {
     for (const arg of expr.args) {
       this.checkExpr(arg);
     }
+    if (objectType.kind === "unknown") {
+      return UNKNOWN;
+    }
     const actual = objectType.kind === "ptr" ? objectType.inner : objectType;
+    if (actual.kind === "unknown") {
+      return UNKNOWN;
+    }
     const boxed = primitiveBoxedSuggestion(actual);
     if (boxed) {
       this.addDiagnostic("vela.sem.primitiveMethod", `primitive type '${typeToString(actual)}' has no methods; use the boxed type '${boxed}' instead`, expr.methodRange);
@@ -1437,19 +1810,26 @@ class Analyzer {
     }
     const argTypes = expr.args.map((arg) => arg.inferredType ?? this.checkExpr(arg));
     this.checkArity(`${actual.name}.${expr.method}`, signature.params.length, expr.args.length, expr.range);
-    this.checkArgumentTypes(`${actual.name}.${expr.method}`, signature.params.map((param) => param.type), argTypes, expr.args);
+    this.checkArgumentTypes(`${actual.name}.${expr.method}`, signature.params, argTypes, expr.args);
+    expr.declaredType = method.returnType;
     return signature.returnType;
   }
 
   private checkFieldAccess(expr: FieldAccessExprNode, write: boolean): VelaType {
     const objectType = this.checkExpr(expr.obj);
+    if (objectType.kind === "unknown") {
+      return UNKNOWN;
+    }
     const actual = objectType.kind === "ptr" ? objectType.inner : objectType;
+    if (actual.kind === "unknown") {
+      return UNKNOWN;
+    }
     const boxed = primitiveBoxedSuggestion(actual);
     if (boxed) {
       this.addDiagnostic("vela.sem.primitiveField", `primitive type '${typeToString(actual)}' has no fields; use the boxed type '${boxed}' instead`, expr.fieldRange);
       return UNKNOWN;
     }
-    if (actual.kind !== "class") {
+    if (objectType.kind !== "ptr" || actual.kind !== "class") {
       this.addDiagnostic("vela.sem.fieldNonClass", `field access requires a class instance, got ${typeToString(objectType)}`, expr.obj.range, "use fields only on class values or Ptr<Class> values");
       return UNKNOWN;
     }
@@ -1463,10 +1843,12 @@ class Analyzer {
     if (symbol) {
       this.addReference(symbol, expr.fieldName, expr.fieldRange, write);
     }
+    expr.declaredType = field.declaredType;
     return field.type;
   }
 
   private checkInit(expr: InitExprNode): VelaType {
+    const argTypes = expr.kwargs.map((arg) => this.checkExpr(arg.value));
     const classSymbol = this.lookup(expr.className, new Set(["class"]));
     if (!classSymbol) {
       this.undefined("class", expr.className, expr.classNameRange, this.visibleNames(new Set(["class"])));
@@ -1480,29 +1862,28 @@ class Analyzer {
       return UNKNOWN;
     }
     this.addReference(classSymbol, expr.className, expr.classNameRange);
-    const onAlloc = this.symbolForClassMethodSymbol(classSymbol, "OnAlloc");
+    const onAlloc = this.directLifecycleSymbolForClassSymbol(classSymbol, "OnAlloc");
     if (onAlloc) {
       this.addCallEdge(onAlloc, expr.classNameRange);
     }
-    const params = this.findMethodDeclForClassSymbol(classSymbol, "OnAlloc")?.params ?? [];
+    const params = classSymbol.decl.onAlloc?.params ?? [];
     this.checkArity(`Init<${expr.className}>`, params.length, expr.kwargs.length, expr.range);
     const expectedNames = params.map((param) => param.name);
     expr.kwargs.forEach((arg, index) => {
       const param = params[index];
       if (!param) {
-        this.checkExpr(arg.value);
         return;
       }
       if (arg.name !== param.name) {
         this.addDiagnostic("vela.sem.initArgName", `argument ${index + 1} of Init<${expr.className}> is named '${arg.name}', expected '${param.name}'`, arg.nameRange, didYouMean(arg.name, expectedNames) ?? "Init<T> arguments are named but lowered in OnAlloc parameter order");
       }
-      const actual = this.checkExpr(arg.value);
+      const actual = argTypes[index]!;
       const expected = this.resolveType(param.typeExpr);
       if (!this.argumentCompatible(expected, actual, arg.value)) {
         if (this.hasOutOfRangeLiteralForSameIntType(expected, actual, arg.value)) {
           return;
         }
-        this.addDiagnostic("vela.sem.initArgType", `argument '${arg.name}' of Init<${expr.className}> expects ${typeToString(expected)}, got ${typeToString(actual)}`, arg.value.range);
+        this.addDiagnostic("vela.sem.initArgType", `argument '${arg.name}' of Init<${expr.className}> expects ${sourceTypeToString(expected, param.typeExpr)}, got ${this.actualTypeDescription(actual, arg.value, expected)}`, arg.value.range, this.compatibilityHint(expected, actual));
       }
     });
     return { kind: "ptr", inner: classType };
@@ -1510,7 +1891,7 @@ class Analyzer {
 
   private checkMalloc(expr: MallocExprNode): VelaType {
     const sizeType = this.checkExpr(expr.size);
-    if (!isInteger(sizeType)) {
+    if (sizeType.kind !== "unknown" && !isInteger(sizeType)) {
       this.addDiagnostic("vela.sem.mallocSize", `Malloc size must be an integer, got ${typeToString(sizeType)}`, expr.size.range, "pass the allocation size in bytes as an integer expression");
     }
     const literal = intLiteralValue(expr.size);
@@ -1521,9 +1902,10 @@ class Analyzer {
   }
 
   private checkCast(expr: CastExprNode): VelaType {
+    expr.declaredType = expr.targetType;
     const source = this.checkExpr(expr.operand);
     const target = this.resolveType(expr.targetType);
-    if (source.kind === "float" !== (target.kind === "float")) {
+    if (source.kind !== "unknown" && target.kind !== "unknown" && source.kind === "float" !== (target.kind === "float")) {
       this.addDiagnostic("vela.sem.floatCast", `cannot cast ${typeToString(source)} to ${typeToString(target)}`, expr.range, "integer and pointer conversions to or from F16 are not supported by the CPU backend");
     }
     return target;
@@ -1533,7 +1915,13 @@ class Analyzer {
     const argTypes = expr.args.map((arg) => this.checkExpr(arg));
     for (const target of expr.targets) {
       const targetType = this.checkExpr(target);
+      if (targetType.kind === "unknown") {
+        continue;
+      }
       const actual = targetType.kind === "ptr" ? targetType.inner : targetType;
+      if (actual.kind === "unknown") {
+        continue;
+      }
       if (actual.kind !== "class") {
         this.addDiagnostic("vela.sem.multiDispatchTarget", `multi-dispatch target must be a class instance, got ${typeToString(targetType)}`, target.range);
         continue;
@@ -1551,12 +1939,34 @@ class Analyzer {
         this.addCallEdge(methodSymbol, expr.methodRange);
       }
       this.checkArity(`${actual.name}.${expr.method}`, signature.params.length, expr.args.length, expr.range);
-      this.checkArgumentTypes(`${actual.name}.${expr.method}`, signature.params.map((param) => param.type), argTypes, expr.args);
+      this.checkArgumentTypes(`${actual.name}.${expr.method}`, signature.params, argTypes, expr.args);
     }
     return U0;
   }
 
   private resolveType(typeExpr: TypeExprNode | undefined): VelaType {
+    if (!typeExpr) return U0;
+    const cached = this.resolvedTypes.get(typeExpr);
+    if (cached) return cached;
+    const owner = this.typeExpressionModules.get(typeExpr);
+    const scope = owner ? this.moduleScopes.get(owner) : undefined;
+    const previousModule = this.currentModule;
+    const previousScope = this.currentScope;
+    if (owner && scope) {
+      this.currentModule = owner;
+      this.currentScope = scope;
+    }
+    try {
+      const type = this.resolveTypeExpression(typeExpr);
+      if (type.kind !== "unknown") this.resolvedTypes.set(typeExpr, type);
+      return type;
+    } finally {
+      this.currentModule = previousModule;
+      this.currentScope = previousScope;
+    }
+  }
+
+  private resolveTypeExpression(typeExpr: TypeExprNode | undefined): VelaType {
     if (!typeExpr) {
       return U0;
     }
@@ -1572,20 +1982,34 @@ class Analyzer {
       if (symbol) {
         this.addReference(symbol, typeExpr.name, typeExpr.nameRange);
         if (symbol.kind === "alias") {
+          if (symbol.type.kind === "unknown" && symbol.decl?.kind === "AliasDecl") {
+            if (this.failedAliasIds.has(symbol.id)) return UNKNOWN;
+            if (this.resolvingAliases.has(symbol)) {
+              for (const active of this.resolvingAliases) this.failedAliasIds.add(active.id);
+              this.addDiagnostic("vela.sem.unknownType", `cyclic alias involving '${symbol.name}'`, typeExpr.nameRange);
+              return UNKNOWN;
+            }
+            this.resolvingAliases.add(symbol);
+            try {
+              symbol.type = this.resolveType(symbol.decl.targetType);
+            } finally {
+              this.resolvingAliases.delete(symbol);
+            }
+          }
           return symbol.type;
         }
         if (symbol.kind === "class") {
           const classType = symbol.decl?.kind === "ClassDecl"
             ? this.ensureClassType(typeExpr.name, new Set(), symbol.decl)
             : this.ensureClassType(typeExpr.name, new Set());
-          return { kind: "ptr", inner: classType };
+          return { kind: "ptr", inner: classType, implicitClassReference: true };
         }
         if (symbol.kind === "type") {
           return symbol.type;
         }
       }
       if (!this.currentModule && this.classDecls.has(typeExpr.name)) {
-        return { kind: "ptr", inner: this.ensureClassType(typeExpr.name, new Set()) };
+        return { kind: "ptr", inner: this.ensureClassType(typeExpr.name, new Set()), implicitClassReference: true };
       }
       if (!this.currentModule && this.typeDecls.has(typeExpr.name)) {
         const decl = this.typeDecls.get(typeExpr.name)!;
@@ -1596,7 +2020,7 @@ class Analyzer {
     }
     if (typeExpr.kind === "PtrType") {
       let inner = this.resolveType(typeExpr.inner);
-      if (inner.kind === "ptr" && inner.inner.kind === "class") {
+      if (inner.kind === "ptr" && inner.inner.kind === "class" && inner.implicitClassReference) {
         inner = inner.inner;
       }
       return { kind: "ptr", inner };
@@ -1609,6 +2033,7 @@ class Analyzer {
     const params = fn.params.map((param) => ({
       name: param.name,
       type: this.resolveType(param.typeExpr),
+      declaredType: param.typeExpr,
       range: param.nameRange,
     }));
     return {
@@ -1622,6 +2047,7 @@ class Analyzer {
 
   private checkSignatureValueTypes(fn: FunctionDeclNode): void {
     for (const param of fn.params) {
+      this.addUnsupportedReceiverNameDiagnostic(param.name, "parameter", param.nameRange, `function '${fn.name}'`);
       this.checkValueStorageType(this.resolveType(param.typeExpr), `parameter '${param.name}'`, param.nameRange);
     }
   }
@@ -1632,30 +2058,25 @@ class Analyzer {
     }
   }
 
-  private checkInitializerCompatible(target: VelaType, source: VelaType, expr: ExprNode): void {
+  private checkInitializerCompatible(target: VelaType, source: VelaType, expr: ExprNode, declaredType?: TypeExprNode): void {
     if (this.initializerCompatible(target, source, expr)) {
       return;
     }
     if (this.hasOutOfRangeLiteralForSameIntType(target, source, expr)) {
       return;
     }
-    this.addDiagnostic("vela.sem.incompatibleInitializer", `cannot initialise ${typeToString(target)} from ${typeToString(source)}`, expr.range, "use Cast<T>(expr) only when the conversion is intentional");
+    this.addDiagnostic("vela.sem.incompatibleInitializer", `cannot initialise ${sourceTypeToString(target, declaredType)} from ${this.actualTypeDescription(source, expr, target)}`, expr.range, this.compatibilityHint(target, source));
   }
 
   private initializerCompatible(target: VelaType, source: VelaType, expr: ExprNode): boolean {
     if (this.argumentCompatible(target, source, expr)) {
       return true;
     }
-    if (isBoolLike(target)) {
-      return isBoolLike(source) || this.typesCompatible(target, source);
-    }
-    if (source.kind === "bool") {
-      return isBoolLike(target);
-    }
     if (!(target.kind === "ptr" && target.inner.kind === "class" && source.kind !== "ptr")) {
       return false;
     }
-    const cls = this.classDeclForName(target.inner.name);
+    const owner = this.classSymbolForType(target.inner);
+    const cls = owner?.decl?.kind === "ClassDecl" ? owner.decl : this.classDeclForName(target.inner.name);
     const first = cls?.onAlloc?.params[0];
     return !!first && this.argumentCompatible(this.resolveType(first.typeExpr), source, expr);
   }
@@ -1668,9 +2089,24 @@ class Analyzer {
       return floatLiteralValue(expr) !== undefined;
     }
     if (target.kind === "ptr") {
-      return expr.kind === "NullLiteral";
+      return expr.kind === "NullLiteral" || expr.kind === "IdentifierExpr" && this.lookup(expr.name)?.staticObject === true;
     }
     return false;
+  }
+
+  private isStaticArgument(expr: ExprNode): boolean {
+    return intLiteralValue(expr) !== undefined || floatLiteralValue(expr) !== undefined
+      || ["CharLiteral", "StringLiteral", "NullLiteral"].includes(expr.kind)
+      || expr.kind === "IdentifierExpr" && this.lookup(expr.name)?.staticObject === true;
+  }
+
+  private staticRoot(expr: ExprNode): VelaSymbol | undefined {
+    if (expr.kind === "IdentifierExpr") {
+      const symbol = this.lookup(expr.name);
+      return symbol?.staticObject ? symbol : undefined;
+    }
+    if (expr.kind === "FieldAccessExpr") return this.staticRoot(expr.obj);
+    return undefined;
   }
 
   private argumentCompatible(expected: VelaType, actual: VelaType, expr: ExprNode): boolean {
@@ -1679,6 +2115,20 @@ class Analyzer {
       return intFits(literal, expected);
     }
     return this.typesCompatible(expected, actual);
+  }
+
+  private actualTypeDescription(actual: VelaType, expr: ExprNode, expected: VelaType): string {
+    if (expected.kind === "ptr" && expected.inner.kind === "class") {
+      if (actual.kind === "class") return `${typeToString(actual)} class value`;
+    }
+    return sourceTypeToString(actual, expr.declaredType);
+  }
+
+  private compatibilityHint(expected: VelaType, actual: VelaType, fallback = "use Cast<T>(expr) only when the conversion is intentional"): string {
+    if (expected.kind === "ptr" && expected.inner.kind === "class" && actual.kind === "class") {
+      return "pass an object reference, not a dereferenced class layout";
+    }
+    return fallback;
   }
 
   private typesCompatible(target: VelaType, source: VelaType): boolean {
@@ -1715,7 +2165,6 @@ class Analyzer {
     }
     switch (left.kind) {
       case "void":
-      case "bool":
         return true;
       case "int":
         return right.kind === "int" && left.bits === right.bits && left.signed === right.signed;
@@ -1773,13 +2222,24 @@ class Analyzer {
 
   private checkComparison(op: string, left: VelaType, right: VelaType, expr: BinaryExprNode): void {
     if (["<", ">", "<=", ">="].includes(op)) {
-      if (isNumeric(left) && isNumeric(right)) {
-        if (!this.numericCommonType(left, right, expr.left, expr.right)) {
-          this.addDiagnostic("vela.sem.comparisonOperands", `operator '${op}' requires compatible numeric operands, got ${typeToString(left)} and ${typeToString(right)}`, expr.range);
-        }
-      } else {
-        this.addDiagnostic("vela.sem.comparisonOperands", `operator '${op}' requires numeric operands, got ${typeToString(left)} and ${typeToString(right)}`, expr.range, "ordered comparisons are only defined for integer and F16 values");
+      let invalidOperand = false;
+      if (left.kind !== "unknown" && !isNumeric(left)) {
+        this.addDiagnostic("vela.sem.comparisonOperands", `left operand of '${op}' must be numeric, got ${typeToString(left)}`, expr.left.range, "ordered comparisons are only defined for integer and F16 values");
+        invalidOperand = true;
       }
+      if (right.kind !== "unknown" && !isNumeric(right)) {
+        this.addDiagnostic("vela.sem.comparisonOperands", `right operand of '${op}' must be numeric, got ${typeToString(right)}`, expr.right.range, "ordered comparisons are only defined for integer and F16 values");
+        invalidOperand = true;
+      }
+      if (left.kind === "unknown" || right.kind === "unknown" || invalidOperand) {
+        return;
+      }
+      if (!this.numericCommonType(left, right, expr.left, expr.right)) {
+        this.addDiagnostic("vela.sem.comparisonOperands", `operator '${op}' requires compatible numeric operands, got ${typeToString(left)} and ${typeToString(right)}`, expr.range);
+      }
+      return;
+    }
+    if (left.kind === "unknown" || right.kind === "unknown") {
       return;
     }
     if (isBoolLike(left) || isBoolLike(right)) {
@@ -1806,8 +2266,9 @@ class Analyzer {
     this.addDiagnostic("vela.sem.arity", `${name} expects ${expected} ${expected === 1 ? "argument" : "arguments"}, got ${actual}`, range, "adjust the argument list to match the declaration");
   }
 
-  private checkArgumentTypes(name: string, expected: VelaType[], actual: VelaType[], args: ExprNode[]): void {
-    expected.forEach((expectedType, index) => {
+  private checkArgumentTypes(name: string, expected: FunctionSignature["params"], actual: VelaType[], args: ExprNode[]): void {
+    expected.forEach((param, index) => {
+      const expectedType = param.type;
       const actualType = actual[index];
       const arg = args[index];
       if (!actualType || !arg || this.argumentCompatible(expectedType, actualType, arg)) {
@@ -1816,7 +2277,7 @@ class Analyzer {
       if (this.hasOutOfRangeLiteralForSameIntType(expectedType, actualType, arg)) {
         return;
       }
-      this.addDiagnostic("vela.sem.argumentType", `argument ${index + 1} of ${name} expects ${typeToString(expectedType)}, got ${typeToString(actualType)}`, arg.range, "use Cast<T>(expr) only when the conversion is intentional");
+      this.addDiagnostic("vela.sem.argumentType", `argument ${index + 1} of ${name} expects ${sourceTypeToString(expectedType, param.declaredType)}, got ${this.actualTypeDescription(actualType, arg, expectedType)}`, arg.range, this.compatibilityHint(expectedType, actualType));
     });
   }
 
@@ -1832,10 +2293,10 @@ class Analyzer {
       return stmt.thenBody.length > 0 && stmt.elseBody.length > 0 && this.blockAlwaysReturns(stmt.thenBody) && this.blockAlwaysReturns(stmt.elseBody);
     }
     if (stmt.kind === "WhileStmt") {
-      return stmt.condition.kind === "BoolLiteral" && stmt.condition.value && this.blockAlwaysReturns(stmt.body);
+      return this.provablyTrueCondition(stmt.condition) && this.blockAlwaysReturns(stmt.body);
     }
     if (stmt.kind === "ForStmt") {
-      return (!stmt.condition || (stmt.condition.kind === "BoolLiteral" && stmt.condition.value)) && this.blockAlwaysReturns(stmt.body);
+      return (!stmt.condition || this.provablyTrueCondition(stmt.condition)) && this.blockAlwaysReturns(stmt.body);
     }
     if (stmt.kind === "BlockStmt") {
       return this.blockAlwaysReturns(stmt.body);
@@ -1843,10 +2304,30 @@ class Analyzer {
     return false;
   }
 
-  private checkMain(module: ModuleDeclNode): void {
-    const hasMainFunction = module.body.some((node) => node.kind === "FunctionDecl" && node.name === "main");
+  private provablyTrueCondition(expr: ExprNode): boolean {
+    const symbol = this.expressionSymbols.get(expr);
+    const module = this.canonicalBoolModule();
+    if (!symbol?.staticObject || symbol.decl?.kind !== "VarDecl" || !module?.body.includes(symbol.decl)) return false;
+    const initializer = symbol.decl.initializer;
+    const cls = module.body.find((node): node is ClassDeclNode => node.kind === "ClassDecl" && node.name === "Bool");
+    const constructor = cls?.onAlloc;
+    if (initializer?.kind !== "InitExpr" || initializer.kwargs.length !== 1 || constructor?.body.length !== 1 || constructor.params.length !== 1) return false;
+    const assignment = constructor.body[0]!;
+    if (assignment.kind !== "Assignment" || assignment.op !== "=" || assignment.value.kind !== "IdentifierExpr"
+      || assignment.value.name !== constructor.params[0]!.name) return false;
+    const target = assignment.target;
+    const payloadTarget = target.kind === "IdentifierExpr" && target.name === "value" && constructor.params[0]!.name !== "value"
+      || target.kind === "FieldAccessExpr" && target.fieldName === "value" && target.obj.kind === "IdentifierExpr" && target.obj.name === "self";
+    const payload = intLiteralValue(initializer.kwargs[0]!.value);
+    return payloadTarget && payload !== undefined && intFits(payload, I8) && payload !== 0;
+  }
+
+  private checkMain(): void {
+    const hasMainFunction = this.parse.program.modules.some((module) =>
+      module.body.some((node) => node.kind === "FunctionDecl" && node.name === "main" && !node.isSkeleton));
     if (!hasMainFunction) {
-      this.addDiagnostic("vela.sem.missingMain", `module '${module.name}' has no top-level main function`, module.nameRange, "set vela.requireMainDiagnostic to off or currentFile/workspaceEntry according to project role");
+      const range = this.parse.program.modules[0]?.nameRange ?? this.parse.program.range;
+      this.addDiagnostic("vela.sem.missingMain", "program has no concrete top-level main function", range, "set vela.requireMainDiagnostic to off or currentFile/workspaceEntry according to project role");
     }
   }
 
@@ -1894,17 +2375,14 @@ class Analyzer {
   }
 
   private findMethodDeclForClassDecl(cls: ClassDeclNode, methodName: string, seen: Set<string>): FunctionDeclNode | undefined {
+    if (isLifecycleName(methodName)) {
+      return undefined;
+    }
     const key = this.classTypeKey(cls);
     if (seen.has(key)) {
       return undefined;
     }
     seen.add(key);
-    if (methodName === "OnAlloc" && cls.onAlloc) {
-      return cls.onAlloc;
-    }
-    if (methodName === "OnFree" && cls.onFree) {
-      return cls.onFree;
-    }
     const method = cls.methods.find((item) => item.name === methodName);
     if (method) {
       return method;
@@ -1913,7 +2391,11 @@ class Analyzer {
     return parent?.decl?.kind === "ClassDecl" ? this.findMethodDeclForClassDecl(parent.decl, methodName, seen) : undefined;
   }
 
-  private symbolForClassMethodSymbol(classSymbol: VelaSymbol, methodName: string): VelaSymbol | undefined {
+  private symbolForClassMethodSymbol(classSymbol: VelaSymbol, methodName: string, seen: Set<string> = new Set()): VelaSymbol | undefined {
+    if (seen.has(classSymbol.id)) {
+      return undefined;
+    }
+    seen.add(classSymbol.id);
     const direct = this.symbols.find((symbol) =>
       symbol.kind === "method"
       && symbol.className === classSymbol.name
@@ -1927,10 +2409,23 @@ class Analyzer {
       return this.symbolForClassMethod(classSymbol.name, methodName);
     }
     const parent = this.parentSymbolForClassDecl(classSymbol.decl, new Set(["class"]));
-    return parent ? this.symbolForClassMethodSymbol(parent, methodName) : undefined;
+    return parent ? this.symbolForClassMethodSymbol(parent, methodName, seen) : undefined;
   }
 
-  private symbolForClassFieldSymbol(classSymbol: VelaSymbol, fieldName: string): VelaSymbol | undefined {
+  private directLifecycleSymbolForClassSymbol(classSymbol: VelaSymbol, lifecycleName: "OnAlloc" | "OnFree"): VelaSymbol | undefined {
+    return this.symbols.find((symbol) =>
+      symbol.kind === "method"
+      && symbol.className === classSymbol.name
+      && symbol.uri === classSymbol.uri
+      && symbol.moduleName === classSymbol.moduleName
+      && symbol.name === lifecycleName);
+  }
+
+  private symbolForClassFieldSymbol(classSymbol: VelaSymbol, fieldName: string, seen: Set<string> = new Set()): VelaSymbol | undefined {
+    if (seen.has(classSymbol.id)) {
+      return undefined;
+    }
+    seen.add(classSymbol.id);
     const direct = this.symbols.find((symbol) =>
       symbol.kind === "field"
       && symbol.className === classSymbol.name
@@ -1944,7 +2439,7 @@ class Analyzer {
       return this.symbolForClassField(classSymbol.name, fieldName);
     }
     const parent = this.parentSymbolForClassDecl(classSymbol.decl, new Set(["class"]));
-    return parent ? this.symbolForClassFieldSymbol(parent, fieldName) : undefined;
+    return parent ? this.symbolForClassFieldSymbol(parent, fieldName, seen) : undefined;
   }
 
   private effectiveClassParent(cls: ClassDeclNode | undefined): string | undefined {
@@ -1976,14 +2471,17 @@ class Analyzer {
   }
 
   private findMethodDecl(className: string, methodName: string): FunctionDeclNode | undefined {
+    if (isLifecycleName(methodName)) {
+      return undefined;
+    }
+    const seen = new Set<string>();
     let cls = this.classDeclForName(className);
     while (cls) {
-      if (methodName === "OnAlloc" && cls.onAlloc) {
-        return cls.onAlloc;
+      const key = this.classTypeKey(cls);
+      if (seen.has(key)) {
+        return undefined;
       }
-      if (methodName === "OnFree" && cls.onFree) {
-        return cls.onFree;
-      }
+      seen.add(key);
       const method = cls.methods.find((item) => item.name === methodName);
       if (method) {
         return method;
@@ -1995,23 +2493,25 @@ class Analyzer {
   }
 
   private classMethodNames(className: string): string[] {
-    const names: string[] = [];
+    const names = new Set<string>();
+    const seen = new Set<string>();
     let cls = this.classDeclForName(className);
     while (cls) {
-      if (cls.onAlloc) {
-        names.push(cls.onAlloc.name);
+      const key = this.classTypeKey(cls);
+      if (seen.has(key)) {
+        break;
       }
-      if (cls.onFree) {
-        names.push(cls.onFree.name);
+      seen.add(key);
+      for (const method of cls.methods) {
+        names.add(method.name);
       }
-      names.push(...cls.methods.map((method) => method.name));
       const parent = this.effectiveClassParent(cls);
       cls = parent ? this.classDeclForName(parent) : undefined;
     }
-    return names;
+    return [...names];
   }
 
-  private symbolForClassMethod(className: string, methodName: string): VelaSymbol | undefined {
+  private symbolForClassMethod(className: string, methodName: string, seen: Set<string> = new Set()): VelaSymbol | undefined {
     const direct = this.currentModule
       ? this.symbols.find((symbol) => symbol.kind === "method" && symbol.className === className && symbol.name === methodName && symbol.moduleName === this.currentModule?.name)
       : undefined;
@@ -2020,14 +2520,22 @@ class Analyzer {
       return fallback;
     }
     const cls = this.classDeclForName(className);
+    if (!cls) {
+      return undefined;
+    }
+    const key = this.classTypeKey(cls);
+    if (seen.has(key)) {
+      return undefined;
+    }
+    seen.add(key);
     const parent = this.effectiveClassParent(cls);
     if (!parent) {
       return undefined;
     }
-    return this.symbolForClassMethod(parent, methodName);
+    return this.symbolForClassMethod(parent, methodName, seen);
   }
 
-  private symbolForClassField(className: string, fieldName: string): VelaSymbol | undefined {
+  private symbolForClassField(className: string, fieldName: string, seen: Set<string> = new Set()): VelaSymbol | undefined {
     const direct = this.currentModule
       ? this.symbols.find((symbol) => symbol.kind === "field" && symbol.className === className && symbol.name === fieldName && symbol.moduleName === this.currentModule?.name)
       : undefined;
@@ -2036,11 +2544,19 @@ class Analyzer {
       return fallback;
     }
     const cls = this.classDeclForName(className);
+    if (!cls) {
+      return undefined;
+    }
+    const key = this.classTypeKey(cls);
+    if (seen.has(key)) {
+      return undefined;
+    }
+    seen.add(key);
     const parent = this.effectiveClassParent(cls);
     if (!parent) {
       return undefined;
     }
-    return this.symbolForClassField(parent, fieldName);
+    return this.symbolForClassField(parent, fieldName, seen);
   }
 
   private addModuleSymbol(module: ModuleDeclNode): void {
@@ -2055,7 +2571,7 @@ class Analyzer {
       selectionRange: module.nameRange,
       moduleName: module.name,
       defaultLibrary: this.env.isDefaultLibraryUri(uri),
-      decl: module as never,
+      decl: module,
     });
   }
 
@@ -2072,7 +2588,12 @@ class Analyzer {
   }
 
   private addSymbol(symbol: VelaSymbol): VelaSymbol {
-    symbol.documentation = this.env.documentationFor(symbol);
+    const decl = symbol.decl;
+    symbol.staticObject = decl?.kind === "VarDecl" && symbol.kind === "global" && decl.tags.includes("static");
+    symbol.declaredType = decl?.kind === "FunctionDecl" ? decl.returnType
+      : decl?.kind === "ParamDecl" || decl?.kind === "VarDecl" ? decl.typeExpr
+      : decl?.kind === "AliasDecl" ? decl.targetType : symbol.declaredType;
+    symbol.documentation = sourceDocumentationForSymbol(symbol);
     if (!this.symbols.some((existing) => existing.id === symbol.id)) {
       this.symbols.push(symbol);
     }
@@ -2157,6 +2678,14 @@ class Analyzer {
   }
 
   private addReference(symbol: VelaSymbol, name: string, range: VelaRange, write = false): void {
+    if (this.currentModule && !this.rootModules.has(this.currentModule)) {
+      return;
+    }
+    const key = `${symbol.id}\u0000${range.uri}\u0000${range.start.offset}:${range.end.offset}\u0000${name}\u0000${write ? "write" : "read"}`;
+    if (this.referenceKeys.has(key)) {
+      return;
+    }
+    this.referenceKeys.add(key);
     this.references.push({
       symbolId: symbol.id,
       name,
@@ -2179,11 +2708,21 @@ class Analyzer {
     this.addDiagnostic("vela.sem.unknownIdentifier", message, range, didYouMean(name, candidates) ?? "check the spelling, declaration order, and imports");
   }
 
-  private addDiagnostic(code: string, message: string, range: VelaRange, hint?: string, related?: { message: string; range: VelaRange }[]): void {
+  private addDiagnostic(
+    code: string,
+    message: string,
+    range: VelaRange,
+    hint?: string,
+    related?: { message: string; range: VelaRange }[],
+    severity: DiagnosticSeverity = DiagnosticSeverity.Error,
+  ): void {
+    if (this.currentModule && !this.rootModules.has(this.currentModule)) {
+      return;
+    }
     this.diagnostics.push({
       code,
       message,
-      severity: DiagnosticSeverity.Error,
+      severity,
       range,
       hint,
       related,
@@ -2191,9 +2730,62 @@ class Analyzer {
     });
   }
 
+  private addReservedReceiverNameDiagnostic(kind: string, range: VelaRange, owner?: string): void {
+    const subject = owner ? `${owner}: ${kind}` : kind;
+    this.addDiagnostic(
+      "vela.sem.reservedReceiverName",
+      `${subject} name '${IMPLICIT_RECEIVER_NAME}' is reserved for the current object`,
+      range,
+      `rename it; '${IMPLICIT_RECEIVER_NAME}' is the implicit receiver inside class methods`,
+    );
+  }
+
+  private addUnsupportedReceiverNameDiagnostic(name: string, kind: string, range: VelaRange, owner?: string): boolean {
+    if (name !== UNSUPPORTED_RECEIVER_NAME) {
+      return false;
+    }
+    const subject = owner ? `${owner}: ${kind}` : kind;
+    this.addDiagnostic(
+      "vela.sem.unsupportedReceiverName",
+      `${subject} name '${UNSUPPORTED_RECEIVER_NAME}' is reserved; use '${IMPLICIT_RECEIVER_NAME}' for the current object`,
+      range,
+      `'${IMPLICIT_RECEIVER_NAME}' is the implicit receiver inside class methods; '${UNSUPPORTED_RECEIVER_NAME}' is not part of Vela`,
+    );
+    return true;
+  }
+
   private isBuiltinStoreable(module: ModuleDeclNode): boolean {
     const uri = this.env.moduleUri(module) ?? this.parse.uri;
     return module.name === "storeable" && uri.replaceAll("\\", "/").endsWith("stdlib/core/storeable.vl");
+  }
+}
+
+function sourceDocumentationForSymbol(symbol: VelaSymbol): string | undefined {
+  const decl = symbol.decl;
+  if (!decl || decl.documentation === undefined) {
+    return undefined;
+  }
+  switch (decl.kind) {
+    case "ModuleDecl":
+      return symbol.kind === "module" && symbol.name === decl.name ? decl.documentation : undefined;
+    case "AliasDecl":
+      return symbol.kind === "alias" && symbol.name === decl.name ? decl.documentation : undefined;
+    case "VarDecl":
+      return ["field", "global", "local"].includes(symbol.kind) && symbol.name === decl.name
+        ? decl.documentation
+        : undefined;
+    case "FunctionDecl":
+      return ["function", "method"].includes(symbol.kind) && symbol.name === decl.name
+        ? decl.documentation
+        : undefined;
+    case "ClassDecl":
+      return symbol.kind === "class" && symbol.name === decl.name ? decl.documentation : undefined;
+    case "TypeDecl":
+      return symbol.kind === "type" && symbol.name === decl.name ? decl.documentation : undefined;
+    case "ParamDecl":
+      return symbol.kind === "param" && symbol.name === decl.name ? decl.documentation : undefined;
+    case "ImportDecl":
+      return undefined;
   }
 }
 
@@ -2218,7 +2810,7 @@ function declKindDescription(node: AliasDeclNode | VarDeclNode | FunctionDeclNod
 }
 
 function sameIncludedEntry(left: IncludedEntry, right: IncludedEntry): boolean {
-  return left.moduleKey === right.moduleKey && left.description === right.description;
+  return left.declarationKey === right.declarationKey;
 }
 
 function formatImport(imp: ImportDeclNode): string {
@@ -2239,6 +2831,7 @@ function pascal(prefix: string, fieldName: string): string {
 function makeGeneratedGetter(field: VarDeclNode, name: string): FunctionDeclNode {
   return {
     kind: "FunctionDecl",
+    documentation: field.documentation,
     returnType: field.typeExpr,
     name,
     nameRange: field.nameRange,
@@ -2250,7 +2843,7 @@ function makeGeneratedGetter(field: VarDeclNode, name: string): FunctionDeclNode
           kind: "FieldAccessExpr",
           obj: {
             kind: "IdentifierExpr",
-            name: "this",
+            name: "self",
             nameRange: field.nameRange,
             range: field.nameRange,
           },
@@ -2270,6 +2863,7 @@ function makeGeneratedGetter(field: VarDeclNode, name: string): FunctionDeclNode
 function makeGeneratedSetter(field: VarDeclNode, name: string): FunctionDeclNode {
   return {
     kind: "FunctionDecl",
+    documentation: field.documentation,
     returnType: { kind: "NamedType", name: "U0", nameRange: field.nameRange, range: field.nameRange },
     name,
     nameRange: field.nameRange,
@@ -2289,7 +2883,7 @@ function makeGeneratedSetter(field: VarDeclNode, name: string): FunctionDeclNode
           kind: "FieldAccessExpr",
           obj: {
             kind: "IdentifierExpr",
-            name: "this",
+            name: "self",
             nameRange: field.nameRange,
             range: field.nameRange,
           },
@@ -2318,7 +2912,7 @@ function isLvalue(expr: ExprNode): boolean {
 }
 
 function primitiveBoxedSuggestion(type: VelaType): string | undefined {
-  if (type.kind === "int" || type.kind === "float" || type.kind === "bool") {
+  if (type.kind === "int" || type.kind === "float") {
     return PRIMITIVE_TO_BOXED[typeToString(type)];
   }
   return undefined;

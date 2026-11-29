@@ -20,8 +20,9 @@ source characters
   -> semantic analysis
   -> intermediate representation
   -> optimized intermediate representation
-  -> .de1 assembly
+  -> current-CPU .de1 assembly with owned target symbols
   -> peephole-optimized .de1 assembly
+  -> slash-comment-free .de1 for the current CPU assembler
 ```
 
 ### Description
@@ -32,6 +33,11 @@ assembly for the CPU assembler and simulator.
 
 Imported modules that are required for code generation are inserted into the
 compilation unit before IR generation.
+
+`codegen/cpu_target.py` defines the target symbol namespace and lowers inline
+assembly source spellings. The emitter, data layout and runtime share one
+compilation-owned symbol context. There is one output path; the compiler does
+not select an older backend or retry an older assembler API.
 
 ## 2. Target Machine
 
@@ -55,8 +61,26 @@ The generated assembly uses the CPU's ARM-like instruction set. Common
 instructions include `MOV`, `ADD`, `SUB`, `CMP`, `B`, `BL`, `MOVM`, `SAVEM`,
 `SAVE`, `ABS`, `MAX`, `MIN`, and binary16 floating point operations.
 
-The CPU encoding has a 12-bit immediate operand field. The code generator emits
-small immediates directly and stores larger constants in the data section.
+The CPU encoding has a 12-bit ordinary immediate operand field and 20-bit
+direct branch targets. The code generator uses native wide loads for data
+addresses and fixed-size instruction sequences for code pointers. Code-pointer
+loads reject addresses outside the 16-bit pointer range. Wide integer constants
+use native wide immediate loads. Binary16 constants retain their pooled byte
+representation and can be addressed beyond the first 4096 bytes.
+
+Vela inline assembly and its assembly editor accept `//` line comments and
+non-nested `/* ... */` block comments. Here `#` is not a comment delimiter;
+it is valid only as an optional shift-amount prefix (`LSL R0, R1, #5` or
+`ADD R0, R1, R2 LSL #V3`).
+
+The external CPU assembler requires no patches. Vela removes slash comments
+and normalizes supported shift amounts to native `V<decimal>` operands.
+Quoted hashes remain literal hashes in the output. Existing S-suffixed shift
+spellings are lowered to native instructions with the same condition and
+special-register destination behavior; they do not acquire ARM-style flag
+semantics. The CLI and editor compile, preview and run commands use this same
+output. Handwritten CPU assembly follows the CPU project's syntax, including
+its `#` comments.
 
 ## 3. Program Image
 
@@ -65,6 +89,7 @@ small immediates directly and stores larger constants in the data section.
 ```text
 space:
     runtime variables
+    static initialization control words and object storage, if needed
     user globals
     vtables
     string literals
@@ -74,16 +99,18 @@ space:
 main:
     optional heap setup
     optional vtable setup
-    BL __entry_main
-    B __program_end
+    optional static object headers and reference-global bindings
+    optional source static OnAlloc calls, one object at a time
+    BL _vela_f0
+    B _vela_end
 
-__entry_main:
+_vela_f0:
     compiled Vela `main` function
 
 other compiled functions
 runtime helpers
 
-__program_end:
+_vela_end:
 ```
 
 ### Semantics
@@ -91,6 +118,22 @@ __program_end:
 Runtime helpers are emitted only if referenced. For example, a program that
 does not call `Print` does not include `__syscall`, and a program that does not
 allocate does not include `__malloc`.
+
+Static objects occupy the data image, not heap blocks. Startup writes their
+vtable headers and binds ordinary globals that reference them before invoking
+their source constructors. Each static object's `OnAlloc` runs once before
+Vela `main`, with write permission restricted to that object. Reading a static
+truth value or selecting a predicate result does not allocate heap storage.
+
+Names such as `__malloc`, `__vtable_Class` and `Class_method` in this reference
+identify internal compiler entities. Emitted symbols use separate numbered
+function, data, runtime, control-label and inline-label families. User names
+are mapped too, so register-like or Unicode Vela identifiers remain usable
+without colliding with CPU operands. Only the boot entry is named `main`;
+calls to the Vela `main` function target its body, `_vela_f0`.
+
+The CPU assembler supplies the bootstrap and final halt word. `_vela_end`
+points to that halt word, and heap storage starts four bytes after it.
 
 ## 4. Calling Convention
 
@@ -139,6 +182,10 @@ frame.
 
 Multi-byte scalar values are stored little-endian in CPU memory.
 
+A source-visible `Bool` value is a 2-byte object reference, not its 1-byte
+payload. Comparisons and logical operators select the canonical static object
+reference; raw CPU predicate bits are used only internally for control flow.
+
 ### Strings
 
 String literals are emitted as labels in `space:` and are terminated by a zero
@@ -156,6 +203,23 @@ offset n: following fields
 
 Inherited fields are laid out before fields declared by a child class.
 
+### Static Objects
+
+Module-level `[[static]]` object declarations reserve complete object storage
+outside the heap. The canonical `true` and `false` declarations live in
+`stdlib/types/bool.vl`; each `Bool` has a 2-byte vtable pointer and a 1-byte `I8`
+payload. Their source `Init<Bool>` arguments and `OnAlloc` hook initialize those
+objects once at startup, after the required bindings and vtables are ready.
+There is no heap allocation when an expression selects a truth object.
+
+Static bindings and initialized object bytes are read-only. The initialization
+guard permits writes only within the object currently being constructed, not
+within earlier static objects. Ordinary generated writes through aliases or
+casts, including overlapping word stores and header writes, trap before
+corrupting static storage. The static-write trap terminates the program with
+`R0 = 65535` (`0xffff`); it leaves the protected bytes unchanged. Inline assembly
+remains explicitly unsafe.
+
 ### Vtable Layout
 
 ```text
@@ -169,7 +233,8 @@ offset 6: method slot 1
 ### Virtual Calls
 
 A virtual call loads the object's vtable pointer, reads the selected method
-slot, places the target address in `R12`, and branches through `__vdispatch`.
+slot, places the target address in `R12`, and branches through the runtime
+helper identified internally as `__vdispatch`.
 
 When devirtualization proves the concrete class, the call may be emitted as a
 direct `CALL` instead.
@@ -193,7 +258,13 @@ free blocks. `__free` reinserts blocks and coalesces adjacent free blocks.
 
 ### Object Free
 
-For class pointers, `Free(p)` first calls the resolved `OnFree` path. If that
+For static storage, `Free(p)` is a safe no-op, including aliases and interior
+addresses; it skips both `OnFree` and allocator deallocation. The raw `__free`
+path also protects static storage. Static truth results therefore need no
+cleanup. An explicit `Init<Bool>(val: ...)` remains an ordinary owned, mutable
+heap object.
+
+For heap class pointers, `Free(p)` first calls the resolved `OnFree` path. If that
 path is `Storeable_OnFree`, it already performs raw deallocation. Otherwise the
 compiler emits a following call to `__free`.
 
@@ -206,7 +277,7 @@ compiler emits a following call to `__free`.
 ```text
 R0 = parameter
 R1 = syscall id
-BL __syscall
+BL <emitted symbol for __syscall>
 ```
 
 ### Description
@@ -220,6 +291,17 @@ runtime variables that the CPU runner can inspect.
 
 Inline assembly blocks are emitted into the instruction stream after input
 bindings and before output bindings.
+
+Inline assembly uses `//` and non-nested `/* ... */` comments. The only valid
+code use of `#` is the optional shift-amount prefix described above; it never
+starts a comment. The compiler normalizes this source syntax when it emits
+the final `.de1` for the external CPU assembler.
+
+Labels are local to an inline block when that block defines them. A reference
+outside the defining block can bind a uniquely named inline label; multiple
+nonlocal definitions are an ambiguity error. Function, global and runtime
+references bind to the same target symbols as generated code. Literal text
+and register operands are not renamed.
 
 The register allocator reserves physical registers that inline assembly uses.
 If an inline assembly block mentions callee-saved registers, the function frame
@@ -249,8 +331,10 @@ removes arithmetic identities such as addition by zero.
 ### Devirtualization
 
 The devirtualizer recognizes objects allocated by `__malloc` and initialized
-with a known vtable. A virtual call on such an object can become a direct call
-to the method label from the vtable slot.
+with a known vtable. A virtual call can become a direct call only when the
+receiver's class is known on every reachable incoming path. Conflicting class
+facts at branches or loops keep the virtual call. Calls and memory writes that
+can change a vtable invalidate those facts.
 
 ### Inlining
 
@@ -263,10 +347,13 @@ The inliner can inline functions that:
 
 ### Escape Analysis and SROA
 
-Escape analysis identifies heap allocations whose pointer value does not
-escape the current function. Such objects can be replaced with scalar virtual
-registers for their fields. The pass can remove matching allocation,
-constructor, vtable store, and free operations.
+Escape analysis identifies heap allocations whose pointer value and derived
+field addresses do not escape the current function. Proven local objects can
+be replaced with scalar virtual registers for their fields. The pass must
+account for aliases, control-flow joins, field widths and object lifetimes
+before removing allocation, vtable store and free operations. Constructor
+effects must be visible through inlining; a constructor name alone does not
+justify removing a call.
 
 ### Dead Code Elimination
 
@@ -282,7 +369,8 @@ The peephole pass operates on emitted assembly text. It:
 - folds immediates into following instructions where safe;
 - collapses simple move chains;
 - predicates small branch-over patterns using condition suffixes;
-- recognizes selected `CMP` plus conditional move patterns as `MAX` or `MIN`;
+- replaces selected conditional move pairs with `MAX` or `MIN`, retaining the
+  comparison flags;
 - removes unreferenced compiler-generated labels.
 
 ## 11. Diagnostics and Reserved Names
@@ -290,7 +378,9 @@ The peephole pass operates on emitted assembly text. It:
 ### Reserved Labels
 
 The labels `main` and `space` are reserved by the generated program layout.
-Names beginning with `__` are reserved for compiler and runtime use.
+Vela reserves source names beginning with `__` for internal compiler and runtime
+identities. The current CPU rejects that prefix in emitted symbols, so the
+backend maps those identities to its owned target namespace.
 
 ### Common Rejections
 
@@ -319,6 +409,8 @@ python run.py ../Vela/examples/factorial.de1
 ### Description
 
 The CPU runner reads textual `.de1` assembly, runs the simulation, and prints
-register values and logs. The Vela test suite includes end-to-end checks for
-the bundled examples when the CPU runner and simulator dependencies are
-available.
+register values and logs. Vela's automated tests call the current public
+`assemble_program_image` and `run_snapshot` APIs in isolated subprocesses.
+The end-to-end checks run the real RTL with Icarus and verify registers and
+memory. Missing dependencies, cycle exhaustion and wall-clock timeouts fail
+these checks; they do not turn into successful skips.

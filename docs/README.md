@@ -7,8 +7,9 @@ This directory documents the Vela language and its implementation.
 | Document | Contents |
 | --- | --- |
 | [language.md](language.md) | Lexical rules, declarations, types, expressions, statements, classes, built-ins, and inline assembly. |
-| [stdlib.md](stdlib.md) | Standard library modules, class interfaces, function prototypes, ownership rules, and examples. |
+| [stdlib.md](stdlib.md) | Standard library imports, module index, and the source-docblock reference policy. |
 | [compiler-runtime.md](compiler-runtime.md) | Translation pipeline, ABI, object layout, heap runtime, vtables, optimizer behavior, and CPU target notes. |
+| [current-cpu-contract.md](current-cpu-contract.md) | Verified external assembler contract, refactor design, and feature-parity acceptance criteria. |
 
 ## Invocation
 

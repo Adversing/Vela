@@ -1,9 +1,74 @@
+/*@docs
+# Matrix module
+
+Provides `Matrix`, an owned, heap-backed, row-major matrix of `I16` values.
+
+Import the module with `import stdlib::types::{matrix};`.
+*/
 module matrix {
+    import stdlib::types::{bool};
+
+    /*@docs
+    # Matrix
+
+    Stores `rows * cols` values in contiguous row-major order. Matrix methods do
+    not change the dimensions established at construction, and element-wise
+    operations mutate the owned buffer in place unless documented otherwise.
+
+    Accessors do not perform bounds checks. Release an instance with `Free`
+    when it is no longer needed.
+
+    ```vela
+    module example {
+        import stdlib::types::{matrix};
+
+        I16 main() {
+            Matrix values = Init<Matrix>(r: 2, c: 2);
+            values.Fill(0);
+            values.Set(0, 0, 5);
+            values.Set(1, 1, 7);
+            I16 diagonal = values.Trace();
+            Free(values);
+            ret diagonal;
+        }
+    }
+    ```
+    */
     class Matrix {
+        /*@docs
+        Pointer to the owned row-major backing storage allocated by `OnAlloc`.
+
+        This is an implementation field; element access should normally use
+        `Get` and `Set`.
+        */
         Ptr<I16> data;
+
+        /*@docs
+        Number of matrix rows.
+
+        The value is fixed by `OnAlloc`. The `get` tag exposes it through
+        `GetRows()`.
+        */
         [[get, visible]] I16 rows;
+
+        /*@docs
+        Number of matrix columns.
+
+        The value is fixed by `OnAlloc`. The `get` tag exposes it through
+        `GetCols()`.
+        */
         [[get, visible]] I16 cols;
 
+        /*@docs
+        Creates a matrix with `r` rows and `c` columns.
+
+        - `r`: non-negative row count.
+        - `c`: non-negative column count.
+
+        The products `r * c` and `r * c * 2` must be representable as `I16`.
+        This method allocates storage but does not initialize the elements; call
+        `Fill` when an initial value is required.
+        */
         OnAlloc(I16 r, I16 c) {
             rows = r;
             cols = c;
@@ -12,33 +77,72 @@ module matrix {
             data = Cast<Ptr<I16>>(Malloc(bytes));
         }
 
+        /*@docs
+        Releases the row-major backing storage owned by the matrix.
+
+        `Free(matrixValue)` invokes this lifecycle method before releasing the
+        object itself.
+        */
         OnFree {
             Free(data);
         }
 
+        /*@docs
+        Returns the element at `row`, `col`.
+
+        - `row`: zero-based row index; it must satisfy `0 <= row < rows`.
+        - `col`: zero-based column index; it must satisfy `0 <= col < cols`.
+
+        Storage is addressed as `row * cols + col`. No bounds check is
+        performed.
+        */
         I16 Get(I16 row, I16 col) {
             I16 offset = row * cols;
             I16 index = offset + col;
             ret data[index];
         }
 
+        /*@docs
+        Replaces the element at `row`, `col` with `value`.
+
+        - `row`: zero-based row index; it must satisfy `0 <= row < rows`.
+        - `col`: zero-based column index; it must satisfy `0 <= col < cols`.
+        - `value`: replacement `I16` value.
+
+        Storage is addressed as `row * cols + col`. No bounds check is
+        performed.
+        */
         U0 Set(I16 row, I16 col, I16 value) {
             I16 offset = row * cols;
             I16 index = offset + col;
             data[index] = value;
         }
 
+        /*@docs
+        Returns the number of elements in the matrix, `rows * cols`, as `I16`.
+        */
         I16 Size() {
             ret rows * cols;
         }
 
-        I8 IsSquare() {
+        /*@docs
+        Returns a shared static `Bool` with payload `1` when `rows == cols`,
+        or payload `0` otherwise.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsSquare() {
             if (rows == cols) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
+        /*@docs
+        Assigns `value` to every matrix element.
+
+        - `value`: `I16` value written to all `rows * cols` positions.
+        */
         U0 Fill(I16 value) {
             I16 total = rows * cols;
             I16 i = 0;
@@ -48,6 +152,12 @@ module matrix {
             }
         }
 
+        /*@docs
+        Returns the `I16` sum of all matrix elements.
+
+        A matrix with no elements returns `0`. Accumulation uses an `I16`
+        accumulator rather than a wider intermediate type.
+        */
         I16 Sum() {
             I16 total = rows * cols;
             I16 result = 0;
@@ -60,9 +170,28 @@ module matrix {
             ret result;
         }
 
-        // Software multiply for heap I16 matrices. The DE1 MMUL accelerator
-        // currently targets assembler-known U8 matrices with immediate
-        // descriptors, so this dynamic layout cannot use it safely yet.
+        /*@docs
+        Multiplies this matrix by a row-major matrix stored at `otherData`.
+
+        - `otherData`: address of the right-hand `I16` buffer, encoded as
+          `I16`. The buffer must contain at least `cols * otherCols` elements.
+        - `otherRows`: declared row count of the right-hand matrix. It must equal
+          `cols`; the current implementation does not validate or otherwise use
+          this argument.
+        - `otherCols`: non-negative column count of the right-hand matrix.
+
+        Returns the address of a newly allocated row-major `I16` buffer, encoded
+        as `I16`, with dimensions `rows` by `otherCols`. The returned buffer is
+        not a `Matrix` object; cast it to `Ptr<I16>` and release it with `Free`
+        when finished.
+
+        Neither dimension compatibility nor buffer bounds are checked.
+        Allocation sizes, offsets, and index calculations must be representable
+        as `I16`. Element products and accumulation use wrapping `I16`
+        arithmetic and do not report overflow. The calculation runs in software
+        because the DE1 `MMUL` accelerator accepts assembler-known `U8`
+        matrices, not this dynamic `I16` layout.
+        */
         I16 MulWith(I16 otherData, I16 otherRows, I16 otherCols) {
             Ptr<I16> other = Cast<Ptr<I16>>(otherData);
             I16 rC = rows;
@@ -98,6 +227,12 @@ module matrix {
             ret Cast<I16>(result);
         }
 
+        /*@docs
+        Returns the `I16` sum of the main diagonal.
+
+        For a rectangular matrix, exactly `min(rows, cols)` elements contribute.
+        A matrix with no diagonal elements returns `0`.
+        */
         I16 Trace() {
             I16 result = 0;
             I16 i = 0;
@@ -113,6 +248,11 @@ module matrix {
             ret result;
         }
 
+        /*@docs
+        Adds `value` to every matrix element in place.
+
+        - `value`: `I16` addend applied to all `rows * cols` positions.
+        */
         U0 AddScalar(I16 value) {
             I16 total = rows * cols;
             I16 i = 0;
@@ -123,6 +263,11 @@ module matrix {
             }
         }
 
+        /*@docs
+        Multiplies every matrix element by `factor` in place.
+
+        - `factor`: `I16` multiplier applied to all `rows * cols` positions.
+        */
         U0 Scale(I16 factor) {
             I16 total = rows * cols;
             I16 i = 0;

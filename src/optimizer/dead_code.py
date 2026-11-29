@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 
 from src.ir.instructions import IROp, IRInstr
+from src.optimizer.asm_comments import comment_free_lines
 
 # instructions that have side effects and should never be removed
 _SIDE_EFFECTS = {
@@ -25,7 +26,7 @@ def eliminate_dead_code(instrs: list[IRInstr]) -> list[IRInstr]:
         if instr.src2:
             used.add(instr.src2)
         if instr.op == IROp.ASM_INLINE:
-            for line in instr.asm_lines:
+            for line in comment_free_lines(instr.asm_lines):
                 used.update(_asm_read_regs(line))
 
     result: list[IRInstr] = []
@@ -58,7 +59,9 @@ def eliminate_dead_code(instrs: list[IRInstr]) -> list[IRInstr]:
 
 def _asm_read_regs(line: str) -> set[str]:
     """Best-effort source register extraction for inline CPU assembly."""
-    stripped = line.split("#", 1)[0].strip()
+    from src.codegen.cpu_target import normalize_asm_line
+
+    stripped = normalize_asm_line(comment_free_lines([line])[0].strip())
     match = re.match(r"^(\w+)\s*(.*)$", stripped)
     if not match:
         return set()

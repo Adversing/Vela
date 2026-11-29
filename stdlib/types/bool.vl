@@ -1,94 +1,242 @@
+/*@docs
+Provides the boxed truth-value type `Bool` and the canonical `true` and `false`
+objects.
+
+Import it with `import stdlib::types::{bool};`.
+*/
 module bool {
+    /*@docs
+    Wraps an `I8` payload and provides non-mutating truth operations.
+
+    Unless a method states otherwise, zero is false and every nonzero payload
+    is true. Logical methods return the shared static `true` or `false` object
+    without allocating. These read-only objects live for the program lifetime;
+    no `Free` is required, and freeing them is a safe no-op. Combinators borrow
+    their `Bool` operands without changing or freeing them.
+
+    An explicit `Init<Bool>(val: ...)` still creates an independent, mutable
+    heap object. Its owner must call `Free` when finished. Payloads need not be
+    normalized; `Xor` and `Equals` compare their raw values.
+
+    ```vela
+    module app {
+        import stdlib::types::{bool};
+
+        I16 main() {
+            Bool flag = true;
+            Bool inverted = flag.Not();
+            I16 result = inverted.ToInt();
+            ret result;
+        }
+    }
+    ```
+    */
     class Bool {
+        /*@docs
+        Stores the wrapped `I8` payload.
+
+        The `get` tag provides the generated `I8 GetValue()` accessor. The
+        stored value is not required to be normalized to `0` or `1`. An explicit
+        heap object's payload is mutable. The canonical static objects are
+        read-only: direct writes are rejected and writes through aliases trap.
+        */
         [[get, visible]] I8 value;
 
+        /*@docs
+        Initializes the wrapper with `val` exactly as supplied.
+
+        - `val`: the `I8` payload to store in `value`.
+
+        Mutates `value` and returns no value; it does not normalize `val`.
+        Static initialization invokes this hook once. Calling it later on a
+        canonical object or another static object attempts a read-only write
+        and traps; use `Init<Bool>` to create a mutable object instead.
+        */
         OnAlloc(I8 val) {
             value = val;
         }
 
-        I8 Not() {
+        /*@docs
+        Returns logical negation as a shared static `Bool`: true when
+        `value` is zero, otherwise false.
+
+        Does not modify `value`.
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool Not() {
             if (value == 0) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 IsTrue() {
+        /*@docs
+        Returns a shared static `Bool` that is true when `value` is nonzero,
+        otherwise false.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsTrue() {
             if (value != 0) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 IsFalse() {
+        /*@docs
+        Returns a shared static `Bool` that is true when `value` is zero,
+        otherwise false.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsFalse() {
             if (value == 0) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 Normalize() {
+        /*@docs
+        Converts the wrapped payload to canonical truth representation.
+
+        Returns a shared static `Bool` with payload `1` for any nonzero
+        `value`, or payload `0` for zero. Does not modify the stored payload.
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool Normalize() {
             if (value != 0) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 And(I8 other) {
+        /*@docs
+        Computes logical conjunction using nonzero truth semantics.
+
+        - `other`: the borrowed second `Bool` operand; this method neither
+          mutates nor frees it.
+        - Returns: a shared static `Bool` that is true when both payloads are
+          nonzero, otherwise false.
+
+        Does not modify `value`.
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool And(Bool other) {
             if (value != 0) {
-                if (other != 0) {
-                    ret 1;
+                if (other.GetValue() != 0) {
+                    ret true;
                 }
             }
-            ret 0;
+            ret false;
         }
 
-        I8 Or(I8 other) {
+        /*@docs
+        Computes logical disjunction using nonzero truth semantics.
+
+        - `other`: the borrowed second `Bool` operand; this method neither
+          mutates nor frees it.
+        - Returns: a shared static `Bool` that is true when either payload is
+          nonzero, otherwise false.
+
+        Does not modify `value`.
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool Or(Bool other) {
             if (value != 0) {
-                ret 1;
+                ret true;
             }
-            if (other != 0) {
-                ret 1;
+            if (other.GetValue() != 0) {
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 Xor(I8 other) {
-            if (value != other) {
-                ret 1;
+        /*@docs
+        Compares the raw payloads and returns a shared static `Bool` that is
+        true when they differ, otherwise false.
+
+        - `other`: the borrowed `Bool` whose `I8` payload is compared; this
+          method neither mutates nor frees it.
+
+        This is logical exclusive-or for normalized `0` and `1` inputs. Two
+        different nonzero payloads also produce true. Does not mutate `value`.
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool Xor(Bool other) {
+            if (value != other.GetValue()) {
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 Nand(I8 other) {
+        /*@docs
+        Computes negated conjunction using nonzero truth semantics.
+
+        - `other`: the borrowed second `Bool` operand; this method neither
+          mutates nor frees it.
+        - Returns: a shared static `Bool` that is false when both payloads
+          are nonzero, otherwise true.
+
+        Does not modify `value`.
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool Nand(Bool other) {
             if (value != 0) {
-                if (other != 0) {
-                    ret 0;
+                if (other.GetValue() != 0) {
+                    ret false;
                 }
             }
-            ret 1;
+            ret true;
         }
 
-        I8 Nor(I8 other) {
+        /*@docs
+        Computes negated disjunction using nonzero truth semantics.
+
+        - `other`: the borrowed second `Bool` operand; this method neither
+          mutates nor frees it.
+        - Returns: a shared static `Bool` that is true only when both
+          payloads are zero, otherwise false.
+
+        Does not modify `value`.
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool Nor(Bool other) {
             if (value != 0) {
-                ret 0;
+                ret false;
             }
-            if (other != 0) {
-                ret 0;
+            if (other.GetValue() != 0) {
+                ret false;
             }
-            ret 1;
+            ret true;
         }
 
-        I8 Implies(I8 other) {
+        /*@docs
+        Computes material implication using nonzero truth semantics.
+
+        - `other`: the borrowed consequent `Bool`; this method neither mutates
+          nor frees it.
+        - Returns: a shared static `Bool` that is false only when `value` is
+          nonzero and the consequent payload is zero, otherwise true.
+
+        Does not modify `value`.
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool Implies(Bool other) {
             if (value == 0) {
-                ret 1;
+                ret true;
             }
-            if (other != 0) {
-                ret 1;
+            if (other.GetValue() != 0) {
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
+        /*@docs
+        Converts the wrapped truth value to canonical `I16`.
+
+        Returns `1` for any nonzero `value`, or `0` for zero. Does not modify
+        the stored payload.
+        */
         I16 ToInt() {
             if (value != 0) {
                 ret 1;
@@ -96,11 +244,41 @@ module bool {
             ret 0;
         }
 
-        I8 Equals(I8 other) {
-            if (value == other) {
-                ret 1;
+        /*@docs
+        Tests the raw `I8` payload for equality with `other`.
+
+        - `other`: the borrowed `Bool` whose payload is compared with `value`;
+          this method neither mutates nor frees it.
+        - Returns: a shared static `Bool` that is true when the payloads are
+          identical, otherwise false.
+
+        Distinct nonzero payloads compare unequal even though both are truthy.
+        Does not mutate `value`.
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool Equals(Bool other) {
+            if (value == other.GetValue()) {
+                ret true;
             }
-            ret 0;
+            ret false;
         }
     }
+
+    /*@docs
+    The canonical true `Bool`, initialized once with payload `1`.
+
+    This shared static object lives for the program lifetime. Reading, passing,
+    or returning it does not allocate. Its binding and object bytes are
+    read-only; writes through an alias trap. `Free` is a safe no-op for this object.
+    */
+    [[static]] Bool true = Init<Bool>(val: 1);
+
+    /*@docs
+    The canonical false `Bool`, initialized once with payload `0`.
+
+    This shared static object lives for the program lifetime. Reading, passing,
+    or returning it does not allocate. Its binding and object bytes are
+    read-only; writes through an alias trap. `Free` is a safe no-op for this object.
+    */
+    [[static]] Bool false = Init<Bool>(val: 0);
 }

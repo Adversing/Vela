@@ -33,6 +33,7 @@ class RegisterAllocator:
         self._next_spill = 0
         self.callee_saved_used: set[str] = set()
         self._reserved_regs: set[str] = set()
+        self._incoming_arg_last_use: dict[str, int] = {}
 
     def allocate(self, instrs: list[IRInstr], is_leaf: bool = False) -> dict[str, str]:
         """Compute virtual-to-physical register mapping."""
@@ -43,6 +44,15 @@ class RegisterAllocator:
         self._is_leaf = is_leaf
         self._reserved_regs = self._reserved_physical_regs(instrs)
         self.callee_saved_used.update(self._reserved_regs & ABI_CALLEE_SAVED)
+        # Incoming register arguments exist before virtual-register intervals
+        # start. Parameter coercion can create temporaries before a later
+        # parameter is captured; those temporaries must not overwrite its Rn.
+        self._incoming_arg_last_use = {
+            f"R{value[5:]}": index
+            for index, instr in enumerate(instrs)
+            for value in (instr.src1, instr.src2)
+            if value in {"__arg0", "__arg1", "__arg2", "__arg3"}
+        }
         intervals = self._compute_intervals(instrs)
         intervals.sort(key=lambda iv: iv.start)
         self._linear_scan(intervals)
@@ -141,9 +151,15 @@ class RegisterAllocator:
             for e in expired:
                 active.remove(e)
 
+            # The final read may share its destination register: instruction
+            # sources are consumed before the result is written. Afterwards
+            # the register is available normally, not reserved for the frame.
+            usable_free = [reg for reg in free_regs
+                           if self._incoming_arg_last_use.get(reg, -1) <= iv.start]
+
             if iv.crosses_call:
                 # must use a callee-saved register to survive the call
-                callee_free = [r for r in free_regs if r in CALLEE_SAVED]
+                callee_free = [r for r in usable_free if r in CALLEE_SAVED]
                 if callee_free:
                     reg = callee_free[0]
                     free_regs.remove(reg)
@@ -176,15 +192,16 @@ class RegisterAllocator:
                             break
                     if not evicted:
                         self._spill(iv)
-            elif free_regs:
+            elif usable_free:
                 # always prefer caller-saved registers for intervals that
                 # don't cross a call: it avoids callee-saved save/restore cost.
-                caller = [r for r in free_regs if r in CALLER_SAVED]
+                caller = [r for r in usable_free if r in CALLER_SAVED]
                 if caller:
                     reg = caller[0]
                     free_regs.remove(reg)
                 else:
-                    reg = free_regs.pop(0)
+                    reg = usable_free[0]
+                    free_regs.remove(reg)
                 iv.phys_reg = reg
                 self.allocation[iv.vreg] = reg
                 if reg in CALLEE_SAVED:

@@ -155,12 +155,14 @@ class AsmBlock(Stmt):
     inputs: list[AsmBinding] = field(default_factory=list)
     outputs: list[AsmBinding] = field(default_factory=list)
     body: list[str] = field(default_factory=list)
+    bindings: list[AsmBinding] = field(default_factory=list)
 
 
 @dataclass
 class AsmBinding(ASTNode):
     register: str = ""
     variable: str = ""
+    tags: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -186,11 +188,6 @@ class StringLiteral(Expr):
 @dataclass
 class CharLiteral(Expr):
     value: str = ""
-
-
-@dataclass
-class BoolLiteral(Expr):
-    value: bool = False
 
 
 @dataclass

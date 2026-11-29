@@ -2,6 +2,34 @@ from src.codegen.register_allocator import RegisterAllocator
 from src.ir.instructions import IROp, IRInstr
 
 
+def test_incoming_argument_registers_remain_live_until_their_last_capture():
+    instrs = [
+        IRInstr(op=IROp.MOV, dest="%a", src1="__arg0"),
+        IRInstr(op=IROp.CONST, dest="%byte_mask", imm=255),
+        IRInstr(op=IROp.AND, dest="%narrow_a", src1="%a", src2="%byte_mask"),
+        IRInstr(op=IROp.MOV, dest="%b", src1="__arg1"),
+        IRInstr(op=IROp.AND, dest="%narrow_b", src1="%b", src2="%byte_mask"),
+        IRInstr(op=IROp.MOV, dest="%c", src1="__arg2"),
+        IRInstr(op=IROp.MOV, dest="%d", src1="__arg3"),
+        IRInstr(op=IROp.ADD, dest="%ab", src1="%narrow_a", src2="%narrow_b"),
+        IRInstr(op=IROp.ADD, dest="%cd", src1="%c", src2="%d"),
+        IRInstr(op=IROp.ADD, dest="%result", src1="%ab", src2="%cd"),
+        IRInstr(op=IROp.RET, src1="%result"),
+    ]
+    alloc = RegisterAllocator().allocate(instrs, is_leaf=True)
+    last_capture = {"R0": 0, "R1": 3, "R2": 5, "R3": 6}
+    for index, instr in enumerate(instrs):
+        if instr.dest and alloc[instr.dest] in last_capture:
+            assert index >= last_capture[alloc[instr.dest]], (instr, alloc)
+    assert alloc["%byte_mask"] not in {"R1", "R2", "R3"}
+
+
+def test_incoming_register_can_be_reused_when_its_final_read_captures_the_value():
+    instrs = [IRInstr(op=IROp.MOV, dest="%value", src1="__arg0"),
+              IRInstr(op=IROp.RET, src1="%value")]
+    assert RegisterAllocator().allocate(instrs, is_leaf=True) == {"%value": "R0"}
+
+
 def test_active_callee_interval_is_spilled_not_remapped_to_overlapping_caller_reg():
     instrs = [
         IRInstr(op=IROp.CONST, dest="%p0", imm=0),

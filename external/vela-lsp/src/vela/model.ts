@@ -25,11 +25,7 @@ export function makePosition(line: number, column: number, offset: number): Vela
 }
 
 export function makeRange(uri: string, start: VelaPosition, end: VelaPosition): VelaRange {
-  const normalizedEnd =
-    end.line === start.line && end.column <= start.column
-      ? { ...end, column: start.column + 1, offset: Math.max(end.offset, start.offset + 1) }
-      : end;
-  return { uri, start, end: normalizedEnd };
+  return { uri, start, end: end.offset < start.offset ? start : end };
 }
 
 export function lspPosition(position: VelaPosition): Position {
@@ -48,6 +44,15 @@ export function locationFromRange(range: VelaRange): Location {
 }
 
 export function containsOffset(range: VelaRange | undefined, offset: number): boolean {
+  return !!range && range.start.offset <= offset && offset < range.end.offset;
+}
+
+/**
+ * Caret-oriented containment for editor navigation. Syntax and semantic ranges
+ * remain half-open through `containsOffset`; navigation may additionally probe
+ * the right edge after disambiguating adjacent tokens.
+ */
+export function containsOffsetAtCaret(range: VelaRange | undefined, offset: number): boolean {
   return !!range && range.start.offset <= offset && offset <= range.end.offset;
 }
 
@@ -57,41 +62,59 @@ export function rangeLength(range: VelaRange | undefined): number {
 
 export function offsetToVelaPosition(text: string, offset: number): VelaPosition {
   const target = Math.max(0, Math.min(text.length, offset));
-  let line = 1;
-  let column = 1;
-  for (let i = 0; i < target; i++) {
-    const ch = text[i];
-    if (ch === "\n") {
-      line += 1;
-      column = 1;
+  const offsets = lineOffsets(text);
+  let low = 0;
+  let high = offsets.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (offsets[middle]! > target) {
+      high = middle;
     } else {
-      column += 1;
+      low = middle + 1;
     }
   }
-  return { line, column, offset: target };
+  const line = Math.max(0, low - 1);
+  const lineStart = offsets[line] ?? 0;
+  const characterOffset = ensureBeforeEol(text, target, lineStart);
+  return { line: line + 1, column: characterOffset - lineStart + 1, offset: target };
 }
 
 export function lspPositionToOffset(text: string, position: Position): number {
+  const offsets = lineOffsets(text);
   const targetLine = Math.max(0, position.line);
-  const targetColumn = Math.max(0, position.character);
-  let line = 0;
-  let column = 0;
-  for (let i = 0; i < text.length; i++) {
-    if (line === targetLine && column === targetColumn) {
-      return i;
-    }
-    const ch = text[i];
-    if (ch === "\n") {
-      if (line === targetLine) {
-        return i;
-      }
-      line += 1;
-      column = 0;
-    } else {
-      column += 1;
+  if (targetLine >= offsets.length) {
+    return text.length;
+  }
+  const lineStart = offsets[targetLine] ?? 0;
+  const nextLineStart = offsets[targetLine + 1] ?? text.length;
+  const requested = Math.min(lineStart + Math.max(0, position.character), nextLineStart);
+  return ensureBeforeEol(text, requested, lineStart);
+}
+
+function lineOffsets(text: string): number[] {
+  const offsets = [0];
+  for (let index = 0; index < text.length; index++) {
+    const ch = text.charCodeAt(index);
+    if (ch === 13 && text.charCodeAt(index + 1) === 10) {
+      index += 1;
+      offsets.push(index + 1);
+    } else if (ch === 13 || ch === 10) {
+      offsets.push(index + 1);
     }
   }
-  return text.length;
+  return offsets;
+}
+
+function ensureBeforeEol(text: string, offset: number, lineStart: number): number {
+  let result = offset;
+  while (result > lineStart) {
+    const ch = text.charCodeAt(result - 1);
+    if (ch !== 13 && ch !== 10) {
+      break;
+    }
+    result -= 1;
+  }
+  return result;
 }
 
 export enum TokenKind {
@@ -99,8 +122,7 @@ export enum TokenKind {
   FloatLiteral = "FLOAT_LITERAL",
   StringLiteral = "STRING_LITERAL",
   CharLiteral = "CHAR_LITERAL",
-  BoolTrue = "BOOL_TRUE",
-  BoolFalse = "BOOL_FALSE",
+  AsmImmediate = "ASM_IMMEDIATE",
   NullLiteral = "NULL_LITERAL",
   KwClass = "KW_CLASS",
   KwType = "KW_TYPE",
@@ -198,8 +220,6 @@ export const KEYWORDS: Record<string, TokenKind> = {
   SizeOf: TokenKind.BiSizeOf,
   Cast: TokenKind.BiCast,
   Print: TokenKind.BiPrint,
-  true: TokenKind.BoolTrue,
-  false: TokenKind.BoolFalse,
   null: TokenKind.NullLiteral,
 };
 
@@ -231,6 +251,7 @@ export const KEYWORD_NAMES = [
 ] as const;
 export const PRIMITIVE_NAMES = ["U0", "U8", "I8", "U16", "I16", "F16", "Ptr"] as const;
 export const TAG_NAMES = ["get", "set", "visible"] as const;
+export const MODULE_TAG_NAMES = ["static"] as const;
 export const ASM_TAG_NAMES = ["in", "out"] as const;
 export const ASM_REGISTER_NAMES = ["R0", "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9"] as const;
 
@@ -239,6 +260,7 @@ export interface Token {
   value: string;
   lexeme: string;
   range: VelaRange;
+  commentKind?: "ordinary" | "documentation";
 }
 
 export interface VelaDiagnostic {
@@ -267,6 +289,7 @@ export function toLspDiagnostic(diagnostic: VelaDiagnostic): Diagnostic {
 export interface BaseNode {
   kind: string;
   range: VelaRange;
+  documentation?: string;
 }
 
 export interface ProgramNode extends BaseNode {
@@ -467,6 +490,7 @@ export interface AsmBindingNode extends BaseNode {
 
 export interface BaseExprNode extends BaseNode {
   inferredType?: VelaType;
+  declaredType?: TypeExprNode;
 }
 
 export type ExprNode =
@@ -474,7 +498,6 @@ export type ExprNode =
   | FloatLiteralNode
   | StringLiteralNode
   | CharLiteralNode
-  | BoolLiteralNode
   | NullLiteralNode
   | IdentifierExprNode
   | BinaryExprNode
@@ -510,11 +533,6 @@ export interface StringLiteralNode extends BaseExprNode {
 export interface CharLiteralNode extends BaseExprNode {
   kind: "CharLiteral";
   value: string;
-}
-
-export interface BoolLiteralNode extends BaseExprNode {
-  kind: "BoolLiteral";
-  value: boolean;
 }
 
 export interface NullLiteralNode extends BaseExprNode {
@@ -620,15 +638,15 @@ export type VelaType =
   | { kind: "void" }
   | { kind: "int"; bits: 8 | 16; signed: boolean }
   | { kind: "float"; bits: 16 }
-  | { kind: "bool" }
-  | { kind: "ptr"; inner: VelaType }
-  | { kind: "class"; name: string; parent?: string; fields: ClassFieldInfo[]; methods: string[]; size: number; vtable: Record<string, number> }
+  | { kind: "ptr"; inner: VelaType; implicitClassReference?: boolean }
+  | { kind: "class"; name: string; parent?: string; fields: ClassFieldInfo[]; methods: string[]; size: number; vtable: Record<string, number>; canonicalBool?: boolean }
   | { kind: "interface"; name: string; methods: string[] }
   | { kind: "unknown"; name: string };
 
 export interface ClassFieldInfo {
   name: string;
   type: VelaType;
+  declaredType?: TypeExprNode;
   range: VelaRange;
   offset?: number;
 }
@@ -639,7 +657,6 @@ export const I8: VelaType = { kind: "int", bits: 8, signed: true };
 export const U16: VelaType = { kind: "int", bits: 16, signed: false };
 export const I16: VelaType = { kind: "int", bits: 16, signed: true };
 export const F16: VelaType = { kind: "float", bits: 16 };
-export const BOOL: VelaType = { kind: "bool" };
 export const NULL_PTR: VelaType = { kind: "ptr", inner: U0 };
 export const UNKNOWN: VelaType = { kind: "unknown", name: "<unknown>" };
 
@@ -663,8 +680,6 @@ export function typeToString(type: VelaType | undefined): string {
       return `${type.signed ? "I" : "U"}${type.bits}`;
     case "float":
       return `F${type.bits}`;
-    case "bool":
-      return "Bool";
     case "ptr":
       return `Ptr<${typeToString(type.inner)}>`;
     case "class":
@@ -676,6 +691,17 @@ export function typeToString(type: VelaType | undefined): string {
   }
 }
 
+/** Render a declaration without confusing its source spelling with its ABI type. */
+export function sourceTypeToString(type: VelaType | undefined, declaredType?: TypeExprNode): string {
+  if (declaredType?.kind === "NamedType") {
+    return declaredType.name;
+  }
+  if (declaredType?.kind === "PtrType") {
+    return `Ptr<${sourceTypeToString(undefined, declaredType.inner)}>`;
+  }
+  return typeToString(type);
+}
+
 export function typeSize(type: VelaType): number {
   switch (type.kind) {
     case "void":
@@ -684,8 +710,6 @@ export function typeSize(type: VelaType): number {
       return type.bits / 8;
     case "float":
       return 2;
-    case "bool":
-      return 1;
     case "ptr":
       return 2;
     case "class":
@@ -710,13 +734,8 @@ export function isInteger(type: VelaType): boolean {
 }
 
 export function isBoolLike(type: VelaType): boolean {
-  if (type.kind === "bool") {
-    return true;
-  }
-  if (type.kind === "class" && type.name === "Bool") {
-    return true;
-  }
-  return type.kind === "ptr" && type.inner.kind === "class" && type.inner.name === "Bool";
+  return type.kind === "class" ? type.canonicalBool === true
+    : type.kind === "ptr" && type.inner.kind === "class" && type.inner.canonicalBool === true;
 }
 
 export function typeEquals(left: VelaType, right: VelaType): boolean {
@@ -725,7 +744,6 @@ export function typeEquals(left: VelaType, right: VelaType): boolean {
   }
   switch (left.kind) {
     case "void":
-    case "bool":
       return true;
     case "int":
       return right.kind === "int" && left.bits === right.bits && left.signed === right.signed;
@@ -796,17 +814,19 @@ export interface VelaSymbol {
   name: string;
   kind: SymbolKindName;
   type: VelaType;
+  declaredType?: TypeExprNode;
   uri: string;
   range: VelaRange;
   selectionRange: VelaRange;
   moduleName?: string;
   className?: string;
-  params?: { name: string; type: VelaType; range: VelaRange }[];
+  params?: { name: string; type: VelaType; declaredType?: TypeExprNode; range: VelaRange }[];
   returnType?: VelaType;
   defaultLibrary?: boolean;
   generated?: boolean;
+  staticObject?: boolean;
   documentation?: string;
-  decl?: DeclNode | ParamDeclNode | VarDeclNode | FunctionDeclNode | ClassDeclNode | TypeDeclNode;
+  decl?: DeclNode | ModuleDeclNode | ParamDeclNode;
 }
 
 export interface VelaReference {

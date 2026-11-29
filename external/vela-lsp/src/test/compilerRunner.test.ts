@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { runCompiler } from "../compilerRunner.js";
+import { expectCurrentCpuAssembly } from "./cpuAssemblyAssertions.js";
 
 describe("compiler runner", () => {
   it("compiles supplied in-memory source instead of stale disk contents", async () => {
@@ -19,7 +20,7 @@ describe("compiler runner", () => {
       const memory = await runCompiler(sourcePath, memoryOutput, tempRoot, resolve("..", ".."), "module app { U0 main() { ret; } }");
       expect(memory.ok).toBe(true);
       expect(existsSync(memoryOutput)).toBe(true);
-      expect(readFileSync(memoryOutput, "utf8")).toContain("__entry_main");
+      expectCurrentCpuAssembly(readFileSync(memoryOutput, "utf8"));
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }

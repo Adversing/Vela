@@ -12,8 +12,7 @@ class TokenKind(Enum):
     FLOAT_LITERAL = auto()
     STRING_LITERAL = auto()
     CHAR_LITERAL = auto()
-    BOOL_TRUE = auto()
-    BOOL_FALSE = auto()
+    ASM_IMMEDIATE = auto()
     NULL_LITERAL = auto()
 
     # keywords
@@ -114,8 +113,6 @@ KEYWORDS: dict[str, TokenKind] = {
     "ASM": TokenKind.KW_ASM,
     "OnAlloc": TokenKind.KW_ONALLOC,
     "OnFree": TokenKind.KW_ONFREE,
-    "true": TokenKind.BOOL_TRUE,
-    "false": TokenKind.BOOL_FALSE,
     "null": TokenKind.NULL_LITERAL,
     "U0": TokenKind.TY_U0,
     "U8": TokenKind.TY_U8,

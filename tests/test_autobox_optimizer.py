@@ -1,9 +1,34 @@
 import unittest
+from dataclasses import replace
 from src.ir.instructions import IROp, IRInstr
 from src.semantic.inheritance import VtableInfo, VtableEntry
 from src.optimizer.devirtualizer import devirtualize
 from src.optimizer.inliner import inline_functions
 from src.optimizer.escape_analysis import escape_analyze
+
+
+def _inline_known_constructors(instrs):
+    """Materialize this fixture's explicit one-word constructor before SROA.
+
+    These synthetic four-byte wrappers have a two-byte vtable followed by one
+    word. A constructor is not a purity annotation: provide and inline its
+    STORE instead of asking escape analysis to erase an unknown method call.
+    Constructors return void, just as the real builder's OnAlloc calls do.
+    """
+    constructors = {
+        instr.label: [
+            IRInstr(op=IROp.LABEL, label=instr.label),
+            IRInstr(op=IROp.CONST, dest="%off", imm=2),
+            IRInstr(op=IROp.ADD, dest="%field", src1="__arg0", src2="%off"),
+            IRInstr(op=IROp.STORE_16, src1="__arg1", src2="%field"),
+            IRInstr(op=IROp.RET),
+        ]
+        for instr in instrs
+        if instr.op == IROp.CALL and instr.label and instr.label.endswith("_OnAlloc")
+    }
+    calls = [replace(instr, dest=None) if instr.op == IROp.CALL and instr.label in constructors
+             else instr for instr in instrs]
+    return inline_functions(calls, constructors)
 
 
 class TestDevirtualizer(unittest.TestCase):
@@ -225,7 +250,7 @@ class TestEscapeAnalysis(unittest.TestCase):
             IRInstr(op=IROp.CALL, dest="%_", label="__free", arg_count=1),
         ]
 
-        result = escape_analyze(instrs)
+        result = escape_analyze(_inline_known_constructors(instrs))
         # malloc and free should be removed
         malloc_calls = [i for i in result if i.op == IROp.CALL and i.label == "__malloc"]
         self.assertEqual(len(malloc_calls), 0, "malloc should be elided")
@@ -250,7 +275,7 @@ class TestEscapeAnalysis(unittest.TestCase):
             IRInstr(op=IROp.PARAM, src1="%obj", imm=0),
             IRInstr(op=IROp.CALL, dest="%r", label="some_other_func", arg_count=1),
         ]
-        result = escape_analyze(instrs)
+        result = escape_analyze(_inline_known_constructors(instrs))
         malloc_calls = [i for i in result if i.op == IROp.CALL and i.label == "__malloc"]
         self.assertEqual(len(malloc_calls), 1, "malloc should NOT be elided")
 
@@ -276,7 +301,9 @@ class TestFullAutoboxElimination(unittest.TestCase):
         func_ir[f"{cls_name}_{method_name}"] = callee_body
 
         # Pass 1: Devirtualize
-        ir = devirtualize(caller, vtables)
+        # Prove the constructor's effects from its body before resolving the
+        # call; an opaque OnAlloc name does not guarantee vtable immutability.
+        ir = devirtualize(_inline_known_constructors(caller), vtables)
         vcalls = [i for i in ir if i.op == IROp.VCALL]
         self.assertEqual(len(vcalls), 0,
                          f"VCALL should be devirtualized for {cls_name}")
@@ -290,7 +317,7 @@ class TestFullAutoboxElimination(unittest.TestCase):
                          f"{cls_name}_{method_name} should be inlined")
 
         # Pass 3: Escape analysis + SROA
-        ir = escape_analyze(ir)
+        ir = escape_analyze(_inline_known_constructors(ir))
         malloc_calls = [i for i in ir
                         if i.op == IROp.CALL and i.label == "__malloc"]
         free_calls = [i for i in ir
@@ -447,9 +474,9 @@ class TestFullAutoboxElimination(unittest.TestCase):
         ]
         func_ir["main"] = caller
 
-        ir = devirtualize(caller, vtables)
+        ir = devirtualize(_inline_known_constructors(caller), vtables)
         ir = inline_functions(ir, func_ir)
-        ir = escape_analyze(ir)
+        ir = escape_analyze(_inline_known_constructors(ir))
 
         vcalls = [i for i in ir if i.op == IROp.VCALL]
         malloc_calls = [i for i in ir
@@ -599,7 +626,7 @@ class TestEscapeAnalysisMultiType(unittest.TestCase):
             IRInstr(op=IROp.PARAM, src1="%obj", imm=0),
             IRInstr(op=IROp.CALL, dest="%_", label="__free", arg_count=1),
         ]
-        result = escape_analyze(instrs)
+        result = escape_analyze(_inline_known_constructors(instrs))
         malloc_calls = [i for i in result
                         if i.op == IROp.CALL and i.label == "__malloc"]
         self.assertEqual(len(malloc_calls), 0,
@@ -626,7 +653,7 @@ class TestEscapeAnalysisMultiType(unittest.TestCase):
             IRInstr(op=IROp.RET, src1="%signed"),
         ]
 
-        result = escape_analyze(instrs)
+        result = escape_analyze(_inline_known_constructors(instrs))
 
         malloc_calls = [i for i in result
                         if i.op == IROp.CALL and i.label == "__malloc"]
@@ -665,7 +692,7 @@ class TestEscapeAnalysisMultiType(unittest.TestCase):
             IRInstr(op=IROp.CALL, dest="%_", label="__free", arg_count=1),
         ]
 
-        result = escape_analyze(instrs)
+        result = escape_analyze(_inline_known_constructors(instrs))
 
         self.assertTrue(any(i.op == IROp.ADD and i.dest == "%alias" for i in result))
         self.assertTrue(any(i.op == IROp.STORE_16 and i.src2 == "%alias" for i in result))
@@ -685,7 +712,7 @@ class TestEscapeAnalysisMultiType(unittest.TestCase):
             IRInstr(op=IROp.CALL, dest="%_", label="__free", arg_count=1),
         ]
 
-        result = escape_analyze(instrs)
+        result = escape_analyze(_inline_known_constructors(instrs))
 
         self.assertTrue(any(i.op == IROp.ADD and i.dest == "%addr" for i in result))
         self.assertTrue(any(i.op == IROp.STORE_16 and i.src2 == "%addr" for i in result))
@@ -705,7 +732,7 @@ class TestEscapeAnalysisMultiType(unittest.TestCase):
             IRInstr(op=IROp.CALL, dest="%_", label="__free", arg_count=1),
         ]
 
-        result = escape_analyze(instrs)
+        result = escape_analyze(_inline_known_constructors(instrs))
 
         self.assertTrue(any(i.op == IROp.ADD and i.dest == "%addr" for i in result))
         self.assertTrue(any(i.op == IROp.STORE_16 and i.src2 == "%addr" for i in result))
@@ -726,7 +753,7 @@ class TestEscapeAnalysisMultiType(unittest.TestCase):
             IRInstr(op=IROp.PARAM, src1="%obj", imm=0),
             IRInstr(op=IROp.CALL, dest="%_", label="__free", arg_count=1),
         ]
-        result = escape_analyze(instrs)
+        result = escape_analyze(_inline_known_constructors(instrs))
         malloc_calls = [i for i in result
                         if i.op == IROp.CALL and i.label == "__malloc"]
         self.assertEqual(len(malloc_calls), 0,

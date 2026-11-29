@@ -35,15 +35,14 @@ def test_small_negative_const_does_not_need_late_constant_pool_entry():
     assert "RSB" in asm
 
 
-def test_large_encoded_const_is_declared_before_use():
+def test_large_encoded_const_uses_native_wide_load_without_late_pool():
     asm = emit_main([
         IRInstr(op=IROp.CONST, dest="%x", imm=0xFFFF),
         IRInstr(op=IROp.RET, src1="%x"),
     ])
 
-    const_line = next(line for line in asm.splitlines() if "__const_" in line and "=" in line)
-    load_line = next(line for line in asm.splitlines() if "MOVM" in line and "__const_" in line)
-    assert asm.index(const_line) < asm.index(load_line)
+    assert "MOV R0, =65535" in asm
+    assert "MOVM" not in asm
 
 
 def test_unsigned_division_uses_native_cpu_div_without_signed_wrapper():
@@ -78,8 +77,8 @@ def test_signed_modulo_by_zero_emits_zero_result_path():
         IRInstr(op=IROp.RET, src1="%r"),
     ])
 
-    assert re.search(r"BEQ __smod_zero_\d+", asm)
-    assert re.search(r"__smod_zero_\d+:\n\s+MOV R\d+, V0", asm)
+    zero = re.search(r"BEQ (_vela_l\d+)", asm).group(1)
+    assert re.search(rf"{zero}:\n\s+MOV R\d+, V0", asm)
 
 
 def test_unsigned_modulo_by_zero_emits_zero_result_path():
@@ -91,10 +90,28 @@ def test_unsigned_modulo_by_zero_emits_zero_result_path():
     ])
 
     assert (
-        re.search(r"BEQ __umod_zero_\d+", asm)
+        re.search(r"BEQ _vela_l\d+", asm)
         or re.search(r"MOVEQ R\d+, V0", asm)
     )
-    assert "DIVNE" in asm or "__umod_zero_" in asm
+    assert "DIVNE" in asm or re.search(r"BEQ _vela_l\d+", asm)
+
+
+def test_emitted_de1_is_comment_free_for_the_external_cpu():
+    asm = emit_main([
+        IRInstr(op=IROp.CONST, dest="%a", imm=7),
+        IRInstr(op=IROp.CONST, dest="%b", imm=3),
+        IRInstr(op=IROp.MOD, dest="%r", src1="%a", src2="%b"),
+        IRInstr(op=IROp.CONST, dest="%size", imm=8),
+        IRInstr(op=IROp.PARAM, src1="%size", imm=0),
+        IRInstr(op=IROp.CALL, dest="%ptr", label="__malloc", arg_count=1),
+        IRInstr(op=IROp.RET, src1="%r"),
+    ])
+
+    assert re.search(r"BEQ _vela_l\d+", asm)
+    assert "_vela_r2:" in asm
+    assert "//" not in asm
+    assert "/*" not in asm
+    assert "#" not in asm
 
 
 def test_emitter_saves_r10_when_unsigned_modulo_uses_scratch_product_register():

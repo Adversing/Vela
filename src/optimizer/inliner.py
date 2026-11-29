@@ -1,9 +1,18 @@
 from __future__ import annotations
 
-from copy import copy
+import re
+
 from src.ir.instructions import IROp, IRInstr
 
 INLINE_THRESHOLD = 32
+SINGLE_USE_INLINE_THRESHOLD = 70
+
+_RUNTIME_FUNCTIONS = frozenset({
+    "__malloc",
+    "__free",
+    "__syscall",
+    "__vdispatch",
+})
 
 
 def inline_functions(
@@ -19,32 +28,54 @@ def inline_functions(
 
     Returns a new instruction list.
     """
+    eligible = _compute_eligible(all_funcs, instrs)
+    names = _InlineNames(instrs)
+    multi_round_eligible = {
+        name for name in eligible if len(all_funcs[name]) <= INLINE_THRESHOLD
+    }
     result = instrs
-    for _ in range(max_rounds):
-        new_result, changed = _inline_one_pass(result, all_funcs)
+    for round_index in range(max_rounds):
+        # A large call known to be single-use in the original snapshot may
+        # be cloned when a small caller is inlined.  Admit the extended size
+        # band only before any such cloning can occur.
+        round_eligible = eligible if round_index == 0 else multi_round_eligible
+        new_result, changed = _inline_one_pass(
+            result,
+            all_funcs,
+            round_eligible,
+            names,
+        )
         if not changed:
             break  # fixpoint
         result = new_result
     return result
 
 
-_UID = 0
+class _InlineNames:
+    """Invocation-local IDs, reserved against pre-existing virtual/local names."""
 
+    def __init__(self, instrs: list[IRInstr]) -> None:
+        self.uid = 0
+        self.reserved: set[int] = set()
+        for instr in instrs:
+            for name in (instr.dest, instr.src1, instr.src2, instr.label):
+                if name and (match := re.match(r"__inl(\d+)_", name)):
+                    self.reserved.add(int(match.group(1)))
 
-def _next_inline_uid() -> int:
-    global _UID
-    _UID += 1
-    return _UID
+    def next(self) -> int:
+        self.uid += 1
+        while self.uid in self.reserved:
+            self.uid += 1
+        return self.uid
 
 
 def _inline_one_pass(
     instrs: list[IRInstr],
     all_funcs: dict[str, list[IRInstr]],
+    eligible: set[str],
+    names: _InlineNames,
 ) -> tuple[list[IRInstr], bool]:
     """One pass of inlining over instrs."""
-    # pre-compute eligibility
-    eligible = _compute_eligible(all_funcs)
-
     result: list[IRInstr] = []
     changed = False
     # PARAM nodes are pseudo-instructions and are not always contiguous:
@@ -78,6 +109,7 @@ def _inline_one_pass(
                 param_buffer,
                 instr.dest,
                 instr.arg_count,
+                names,
             )
             if inlined is not None:
                 result.extend(i for i in setup_window if i.op != IROp.PARAM)
@@ -116,12 +148,13 @@ def _do_inline(
     params: list[IRInstr],
     call_dest: str | None,
     arg_count: int,
+    names: _InlineNames,
 ) -> list[IRInstr] | None:
     """Inline callee_body at the call site.
 
     Returns the inlined instructions, or None if inlining is not possible.
     """
-    uid = _next_inline_uid()
+    uid = names.next()
     prefix = f"__inl{uid}_"
     end_label = f"{prefix}end"
     # a shared register that every return path writes to, ensuring that
@@ -152,7 +185,10 @@ def _do_inline(
         new.dest = _rename_reg(new.dest, prefix, arg_map)
         new.src1 = _rename_reg(new.src1, prefix, arg_map)
         new.src2 = _rename_reg(new.src2, prefix, arg_map)
-        new.label = _rename_label(new.label, prefix)
+        # Labels on address loads and calls are global symbol identities,
+        # regardless of spelling. Only local control-flow labels are renamed.
+        if new.op not in (IROp.LOAD_GLOBAL_ADDR, IROp.CALL, IROp.VCALL):
+            new.label = _rename_label(new.label, prefix)
 
         # handle returns: collect the return value (if any) into the
         # shared collector register, then branch to the end label.
@@ -234,17 +270,103 @@ def _clone_instr(instr: IRInstr) -> IRInstr:
     )
 
 
-def _compute_eligible(all_funcs: dict[str, list[IRInstr]]) -> set[str]:
-    """Return the set of function names eligible for inlining."""
+def _compute_eligible(
+    all_funcs: dict[str, list[IRInstr]],
+    current_instrs: list[IRInstr] | None = None,
+) -> set[str]:
+    """Return functions whose size and static use count make inlining safe.
+
+    The historical threshold remains in force for functions with multiple
+    call sites.  A modestly larger body is eligible only when the complete IR
+    snapshot contains at most one direct call to it, avoiding code
+    duplication while exposing short-lived wrapper objects to SROA.
+    """
+    call_counts = {name: 0 for name in all_funcs}
+    for body in all_funcs.values():
+        _accumulate_static_calls(body, call_counts)
+
+    # Some unit-level callers pass only callee bodies.  Account for their
+    # current instruction stream without double-counting a body already in
+    # the complete snapshot used by the compiler pipeline.
+    if current_instrs is not None and not any(
+        current_instrs is body or current_instrs == body
+        for body in all_funcs.values()
+    ):
+        _accumulate_static_calls(current_instrs, call_counts)
+
+    recursive = _recursive_functions(all_funcs)
+    virtual_targets = _possible_virtual_targets(all_funcs, current_instrs)
     eligible: set[str] = set()
     for name, body in all_funcs.items():
-        if len(body) > INLINE_THRESHOLD:
+        if name in _RUNTIME_FUNCTIONS or name in recursive:
             continue
-        # check for recursion (direct self-call)
-        if any(i.op == IROp.CALL and i.label == name for i in body):
+        if len(body) > SINGLE_USE_INLINE_THRESHOLD:
             continue
-        # skip functions with inline ASM (cannot safely relocate)
         if any(i.op == IROp.ASM_INLINE for i in body):
             continue
+        if len(body) > INLINE_THRESHOLD:
+            if call_counts[name] > 1 or name in virtual_targets:
+                continue
         eligible.add(name)
     return eligible
+
+
+def _accumulate_static_calls(
+    instrs: list[IRInstr],
+    call_counts: dict[str, int],
+) -> None:
+    for instr in instrs:
+        if instr.op == IROp.CALL and instr.label in call_counts:
+            call_counts[instr.label] += 1
+
+
+def _recursive_functions(
+    all_funcs: dict[str, list[IRInstr]],
+) -> set[str]:
+    """Find direct and indirect recursion in the static call graph."""
+    graph = {
+        name: {
+            instr.label
+            for instr in body
+            if instr.op == IROp.CALL and instr.label in all_funcs
+        }
+        for name, body in all_funcs.items()
+    }
+    recursive: set[str] = set()
+    for start in graph:
+        pending = list(graph[start])
+        visited: set[str] = set()
+        while pending:
+            current = pending.pop()
+            if current == start:
+                recursive.add(start)
+                break
+            if current in visited:
+                continue
+            visited.add(current)
+            pending.extend(graph[current] - visited)
+    return recursive
+
+
+def _possible_virtual_targets(
+    all_funcs: dict[str, list[IRInstr]],
+    current_instrs: list[IRInstr] | None,
+) -> set[str]:
+    """Conservatively map unresolved method labels to mangled functions."""
+    method_labels = {
+        instr.label
+        for body in all_funcs.values()
+        for instr in body
+        if instr.op == IROp.VCALL and instr.label
+    }
+    if current_instrs is not None:
+        method_labels.update(
+            instr.label
+            for instr in current_instrs
+            if instr.op == IROp.VCALL and instr.label
+        )
+    return {
+        name
+        for name in all_funcs
+        if any(name.endswith(f"_{method}") for method in method_labels)
+    }

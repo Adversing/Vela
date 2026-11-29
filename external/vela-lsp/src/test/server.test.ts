@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
+import { LSPErrorCodes } from "vscode-languageserver/node";
+import { expectCurrentCpuAssembly } from "./cpuAssemblyAssertions.js";
 
 type JsonRpcId = number | string;
 type JsonRpcMessage = { jsonrpc?: "2.0"; id?: JsonRpcId; method?: string; params?: any; result?: any; error?: any };
@@ -28,8 +30,12 @@ describe("language server process", () => {
     try {
       const initialized = await server.initialize();
       const capabilities = initialized.result?.capabilities ?? {};
-      expect(capabilities.textDocumentSync).toBe(2);
-      expect(capabilities.completionProvider?.triggerCharacters).toEqual(expect.arrayContaining([".", "(", ","]));
+      expect(capabilities.textDocumentSync).toMatchObject({
+        openClose: true,
+        change: 2,
+        save: { includeText: false },
+      });
+      expect(capabilities.completionProvider?.triggerCharacters).toEqual([".", ":", "{", "[", "<", "(", ","]);
       expect(capabilities.executeCommandProvider?.commands).toEqual(expect.arrayContaining([
         "vela.compileCurrentFile",
         "vela.compileWorkspaceEntry",
@@ -59,18 +65,95 @@ describe("language server process", () => {
     }
   });
 
+  it("exits with status 1 when exit arrives before shutdown", async () => {
+    const server = new ServerProcess(root);
+    await server.initialize();
+    server.notify("exit", null);
+    expect(await server.waitForExit()).toBe(1);
+  });
+
   it("does not advertise optional workspace capabilities when the client omits support", async () => {
     const server = new ServerProcess(root);
     try {
       const initialized = await server.initialize(undefined, {
         fileOperations: false,
         textDocumentContent: false,
+        pullDiagnostics: false,
       });
       const workspace = initialized.result?.capabilities?.workspace ?? {};
       expect(workspace.fileOperations).toBeUndefined();
       expect(workspace.textDocumentContent).toBeUndefined();
+      expect(initialized.result?.capabilities?.diagnosticProvider).toBeUndefined();
     } finally {
       await server.shutdown();
+    }
+  });
+
+  it("adapts snippets, symbols, code actions, and file operations to legacy client capabilities", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-legacy-client-"));
+    const sourcePath = join(tempRoot, "main.vl");
+    const sourceUri = pathToFileURL(sourcePath).toString();
+    const source = `module app {
+    I16 main() {
+        ret 0;
+    }
+}`;
+    const server = new ServerProcess(root);
+    try {
+      writeFileSync(sourcePath, source);
+      const initialized = await server.initialize(tempRoot, {
+        completionSnippets: false,
+        completionCommitCharacters: false,
+        hierarchicalDocumentSymbols: false,
+        codeActionLiterals: false,
+        fileOperationKinds: {
+          didCreate: false,
+          willRename: true,
+          didRename: false,
+          willDelete: false,
+          didDelete: false,
+        },
+      });
+      expect(initialized.result?.capabilities?.codeActionProvider).toBe(true);
+      expect(Object.keys(initialized.result?.capabilities?.workspace?.fileOperations ?? {})).toEqual(["willRename"]);
+      server.notify("initialized", {});
+      await server.waitForConfigurationRequest();
+      server.notify("textDocument/didOpen", {
+        textDocument: { uri: sourceUri, languageId: "vela", version: 1, text: source },
+      });
+
+      const completion = await server.request("textDocument/completion", {
+        textDocument: { uri: sourceUri },
+        position: positionIn(source, "ret 0"),
+      });
+      const completionItems = Array.isArray(completion.result) ? completion.result : completion.result?.items ?? [];
+      const ifItem = completionItems.find((item: any) => item.label === "if");
+      expect(ifItem?.insertTextFormat).toBe(1);
+      expect(ifItem?.insertText).not.toMatch(/\$/);
+      expect(completionItems.find((item: any) => item.label === "I16")?.commitCharacters).toBeUndefined();
+
+      const symbols = await server.request("textDocument/documentSymbol", { textDocument: { uri: sourceUri } });
+      expect(documentSymbolNames(symbols.result)).toEqual(expect.arrayContaining(["app", "main"]));
+      expect(symbols.result.every((item: any) => item.location?.uri === sourceUri && item.children === undefined)).toBe(true);
+
+      const diagnosticRange = { start: positionIn(source, "ret 0"), end: positionIn(source, "ret 0", 3) };
+      const actions = await server.request("textDocument/codeAction", {
+        textDocument: { uri: sourceUri },
+        range: diagnosticRange,
+        context: {
+          diagnostics: [{
+            range: diagnosticRange,
+            severity: 1,
+            source: "vela",
+            code: "vela.sem.missingReturn",
+            message: "not all control-flow paths return a value",
+          }],
+        },
+      });
+      expect(actions.result.some((action: any) => action.command === "vela.applyWorkspaceEdit" && action.arguments?.[0]?.changes)).toBe(true);
+    } finally {
+      await server.shutdown();
+      rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 
@@ -92,9 +175,10 @@ describe("language server process", () => {
       ].join("\n"));
       writeFileSync(sourcePath, "module app { U0 main() { ret } }");
       server.setConfiguration({ workspaceEntry: "main.vl", cpuSimulatorPath: "fake-cpu" });
-      await server.initialize(tempRoot);
+      await server.initialize(tempRoot, { diagnosticRefresh: true, pullDiagnostics: true });
       server.notify("initialized", {});
       await server.waitForConfigurationRequest();
+      const openedRefresh = server.waitForNotification("workspace/diagnostic/refresh");
       server.notify("textDocument/didOpen", {
         textDocument: {
           uri: sourceUri,
@@ -103,6 +187,7 @@ describe("language server process", () => {
           text: "module app { U0 main() { ret; } }",
         },
       });
+      await openedRefresh;
 
       const workspaceEntry = await server.request("workspace/executeCommand", { command: "vela.compileWorkspaceEntry", arguments: [] }, 10000);
       expect(workspaceEntry.result).toMatchObject({ ok: true });
@@ -119,7 +204,7 @@ describe("language server process", () => {
       const assemblyRefresh = server.waitForNotification("workspace/textDocumentContent/refresh");
       const assembly = await server.request("workspace/executeCommand", { command: "vela.showAssembly", arguments: [sourceUri] }, 10000);
       expect(assembly.result?.uri).toMatch(/^vela-asm:/);
-      expect(assembly.result?.content).toContain("__entry_main");
+      expectCurrentCpuAssembly(assembly.result?.content);
       expect(assembly.result?.opened).toBe(true);
       expect((await assemblyRefresh).params?.uri).toBe(assembly.result.uri);
 
@@ -130,10 +215,57 @@ describe("language server process", () => {
       const virtual = await server.request("workspace/textDocumentContent", { uri: assembly.result.uri });
       expect(virtual.result?.text).toBe(assembly.result.content);
 
+      // Cursor/VS Code parses and reserializes opaque URIs before asking the
+      // provider for content. In particular, encoded slashes become literal
+      // slashes, so the server must compare the decoded file identity instead
+      // of relying on the original URI string.
+      const cursorNormalizedUri = assembly.result.uri
+        .replace(/%2F/giu, "/")
+        .replace(/^(vela-asm:file%3A\/\/\/)([A-Z])(?=%3A)/u, (_match: string, prefix: string, drive: string) => `${prefix}${drive.toLowerCase()}`);
+      expect(cursorNormalizedUri).not.toBe(assembly.result.uri);
+      const cursorVirtual = await server.request("workspace/textDocumentContent", { uri: cursorNormalizedUri });
+      expect(cursorVirtual.result?.text).toBe(assembly.result.content);
+
       const run = await server.request("workspace/executeCommand", { command: "vela.runCurrentProgram", arguments: [sourceUri] }, 10000);
       expect(run.result).toMatchObject({ ok: true });
       expect(run.result?.assembly).toMatch(/main\.de1$/);
       expect(run.result?.stdout).toContain("fake simulator ran main.de1");
+    } finally {
+      await server.shutdown();
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("honours command-scoped project, stdlib, and Python runtime options", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-command-options-"));
+    const projectRoot = join(tempRoot, "project");
+    const sdkRoot = join(tempRoot, "sdk");
+    const stdlibTypes = join(sdkRoot, "stdlib", "types");
+    const sourcePath = join(projectRoot, "main.vl");
+    const sourceUri = pathToFileURL(sourcePath).toString();
+    const source = "module app { import stdlib::types::{custom}; I16 main() { ret CustomValue(); } }";
+    const server = new ServerProcess(root);
+    try {
+      mkdirSync(projectRoot, { recursive: true });
+      mkdirSync(stdlibTypes, { recursive: true });
+      writeFileSync(sourcePath, source);
+      writeFileSync(join(stdlibTypes, "custom.vl"), "module custom { I16 CustomValue() { ret 7; } }");
+      await server.initialize(projectRoot);
+      server.notify("initialized", {});
+      await server.waitForConfigurationRequest();
+
+      const compiled = await server.request("workspace/executeCommand", {
+        command: "vela.compileCurrentFile",
+        arguments: [{ uri: sourceUri, projectRoot, stdlibPath: sdkRoot }],
+      }, 10_000);
+      expect(compiled.result).toMatchObject({ ok: true });
+
+      const missingPython = await server.request("workspace/executeCommand", {
+        command: "vela.compileCurrentFile",
+        arguments: [{ uri: sourceUri, projectRoot, stdlibPath: sdkRoot, pythonCommand: join(tempRoot, "missing-python") }],
+      });
+      expect(missingPython.result).toMatchObject({ ok: false });
+      expect(missingPython.result?.error).toContain("vela.pythonPath");
     } finally {
       await server.shutdown();
       rmSync(tempRoot, { recursive: true, force: true });
@@ -241,9 +373,42 @@ describe("language server process", () => {
       }
 
       const evicted = await server.request("workspace/textDocumentContent", { uri: generatedUris[0] });
-      expect(evicted.result).toBeNull();
+      expect(evicted.error).toMatchObject({ code: LSPErrorCodes.RequestFailed });
+      expect(evicted.error?.message).toContain("virtual document content is unavailable");
       const newest = await server.request("workspace/textDocumentContent", { uri: generatedUris.at(-1) });
-      expect(newest.result?.text).toContain("__entry_main");
+      expectCurrentCpuAssembly(newest.result?.text);
+    } finally {
+      await server.shutdown();
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  }, 30_000); // Seventeen sequential compiler subprocess launches on Windows.
+
+  it("uses encoded assembly virtual document URIs for paths with reserved characters", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-virtual-uri-"));
+    const projectRoot = join(tempRoot, "project #1");
+    const sourcePath = join(projectRoot, "main.vl");
+    const sourceUri = pathToFileURL(sourcePath).toString();
+    const server = new ServerProcess(root);
+
+    try {
+      mkdirSync(projectRoot, { recursive: true });
+      writeFileSync(sourcePath, "module app { U0 main() { ret; } }");
+      await server.initialize(projectRoot);
+      server.notify("initialized", {});
+      await server.waitForConfigurationRequest();
+
+      const assembly = await server.request("workspace/executeCommand", {
+        command: "vela.showAssembly",
+        arguments: [sourceUri],
+      }, 10000);
+
+      expect(assembly.result?.uri).toMatch(/^vela-asm:/);
+      expect(assembly.result.uri).not.toContain(" ");
+      expect(assembly.result.uri).not.toContain("#");
+      expect(decodeURIComponent(assembly.result.uri.slice("vela-asm:".length))).toBe(pathToFileURL(join(projectRoot, "main.de1")).toString());
+
+      const virtual = await server.request("workspace/textDocumentContent", { uri: assembly.result.uri });
+      expectCurrentCpuAssembly(virtual.result?.text);
     } finally {
       await server.shutdown();
       rmSync(tempRoot, { recursive: true, force: true });
@@ -323,15 +488,42 @@ describe("language server process", () => {
       expect(intStdlib.result?.text).toContain("class Int");
 
       const invalid = await server.request("workspace/textDocumentContent", { uri: "vela-stdlib:/../types/int.vl" });
-      expect(invalid.result).toBeNull();
+      expect(invalid.error).toMatchObject({ code: LSPErrorCodes.RequestFailed });
+      expect(invalid.error?.message).toContain("virtual document content is unavailable");
 
       const missingUri = await server.request("workspace/textDocumentContent", {});
-      expect(missingUri.result).toBeNull();
+      expect(missingUri.error).toMatchObject({ code: LSPErrorCodes.RequestFailed });
+      expect(missingUri.error?.message).toContain("virtual document content is unavailable");
 
       const forgedAssembly = await server.request("workspace/textDocumentContent", {
-        uri: `vela-asm:${forgedAssemblyPath.replaceAll("\\", "/")}`,
+        uri: `vela-asm:${encodeURIComponent(pathToFileURL(forgedAssemblyPath).toString())}`,
       });
-      expect(forgedAssembly.result).toBeNull();
+      expect(forgedAssembly.error).toMatchObject({ code: LSPErrorCodes.RequestFailed });
+      expect(forgedAssembly.error?.message).toContain("virtual document content is unavailable");
+    } finally {
+      await server.shutdown();
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("returns null for stdlib virtual document URIs that resolve to directories", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-virtual-directory-"));
+    const stdlibRoot = join(tempRoot, "stdlib");
+    const server = new ServerProcess(root);
+
+    try {
+      mkdirSync(join(stdlibRoot, "types", "directory.vl"), { recursive: true });
+      server.setConfiguration({ stdlibPath: stdlibRoot });
+      await server.initialize(tempRoot);
+      server.notify("initialized", {});
+      await server.waitForConfigurationRequest();
+
+      const directory = await server.request("workspace/textDocumentContent", { uri: "vela-stdlib:/types/directory.vl" });
+      expect(directory.error).toMatchObject({ code: LSPErrorCodes.RequestFailed });
+      expect(directory.error?.message).toContain("virtual document content is unavailable");
+
+      const builtins = await server.request("workspace/textDocumentContent", { uri: "vela-builtin:/builtins.vl" });
+      expect(builtins.result?.text).toContain("Print");
     } finally {
       await server.shutdown();
       rmSync(tempRoot, { recursive: true, force: true });
@@ -359,6 +551,56 @@ describe("language server process", () => {
 
       const symbols = await server.request("workspace/executeCommand", { command: "vela.dumpSymbolIndex", arguments: [] });
       expect(JSON.stringify(symbols.result)).not.toContain("InjectedVirtual");
+    } finally {
+      await server.shutdown();
+    }
+  });
+
+  it("serves read-only language features for stdlib virtual documents", async () => {
+    const server = new ServerProcess(root);
+    const stdlibUri = "vela-stdlib:/types/int.vl";
+    try {
+      await server.initialize();
+      server.notify("initialized", {});
+      await server.waitForConfigurationRequest();
+
+      const content = await server.request("workspace/textDocumentContent", { uri: stdlibUri });
+      const text = String(content.result?.text ?? "");
+      expect(text).toContain("class Int");
+
+      const hover = await server.request("textDocument/hover", {
+        textDocument: { uri: stdlibUri },
+        position: positionIn(text, "Int {"),
+      });
+      expect(markupText(hover.result?.contents)).toContain("class Int");
+
+      const definition = await server.request("textDocument/definition", {
+        textDocument: { uri: stdlibUri },
+        position: positionIn(text, "value + other"),
+      });
+      expect(locationUris(definition.result)).toContain(stdlibUri);
+
+      const highlights = await server.request("textDocument/documentHighlight", {
+        textDocument: { uri: stdlibUri },
+        position: positionIn(text, "value + other"),
+      });
+      expect(Array.isArray(highlights.result) ? highlights.result.length : 0).toBeGreaterThan(1);
+
+      const tokens = await server.request("textDocument/semanticTokens/full", { textDocument: { uri: stdlibUri } });
+      expect(tokens.result?.data?.length).toBeGreaterThan(0);
+
+      const formatting = await server.request("textDocument/formatting", {
+        textDocument: { uri: stdlibUri },
+        options: { tabSize: 4, insertSpaces: true },
+      });
+      expect(formatting.result).toEqual([]);
+
+      const actions = await server.request("textDocument/codeAction", {
+        textDocument: { uri: stdlibUri },
+        range: fullRange(text),
+        context: { diagnostics: [] },
+      });
+      expect(actions.result).toEqual([]);
     } finally {
       await server.shutdown();
     }
@@ -404,7 +646,7 @@ describe("language server process", () => {
 
     try {
       writeFileSync(sourcePath, source);
-      await server.initialize(tempRoot, { configuration: false });
+      await server.initialize(tempRoot, { configuration: false, diagnosticRefresh: true, pullDiagnostics: true });
       server.notify("initialized", {});
       server.notify("textDocument/didOpen", {
         textDocument: {
@@ -418,6 +660,7 @@ describe("language server process", () => {
       const before = await server.request("textDocument/diagnostic", { textDocument: { uri: sourceUri } });
       expect(diagnosticCodes(before.result)).not.toContain("vela.sem.missingMain");
 
+      const refreshed = server.waitForNotification("workspace/diagnostic/refresh");
       server.notify("workspace/didChangeConfiguration", {
         settings: {
           vela: {
@@ -425,9 +668,9 @@ describe("language server process", () => {
           },
         },
       });
-      const published = await server.waitForNotification("textDocument/publishDiagnostics", (message) =>
-        message.params?.uri === sourceUri && diagnosticCodes(message.params).includes("vela.sem.missingMain"));
-      expect(diagnosticCodes(published.params)).toContain("vela.sem.missingMain");
+      await refreshed;
+      const after = await server.request("textDocument/diagnostic", { textDocument: { uri: sourceUri }, previousResultId: before.result?.resultId });
+      expect(diagnosticCodes(after.result)).toContain("vela.sem.missingMain");
       expect(server.configurationRequests()).toBe(0);
     } finally {
       await server.shutdown();
@@ -444,6 +687,7 @@ describe("language server process", () => {
       await supported.initialize(tempRoot, {
         configuration: false,
         diagnosticRefresh: true,
+        pullDiagnostics: true,
         inlayHintRefresh: true,
         semanticTokensRefresh: true,
         foldingRangeRefresh: true,
@@ -543,6 +787,29 @@ describe("language server process", () => {
     }
   });
 
+  it("publishes a warning when client configuration cannot be read", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-config-error-"));
+    const server = new ServerProcess(root);
+
+    try {
+      server.setConfigurationError("configuration unavailable");
+      const warning = server.waitForNotification("window/showMessageRequest", (message) =>
+        message.params?.type === 2
+        && typeof message.params?.message === "string"
+        && message.params.message.includes("could not read Vela configuration")
+        && message.params.message.includes("configuration unavailable"));
+
+      await server.initialize(tempRoot);
+      server.notify("initialized", {});
+      await server.waitForConfigurationRequest();
+
+      expect((await warning).params?.message).toContain("using defaults");
+    } finally {
+      await server.shutdown();
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
   it("indexes a rootUri-only workspace when workspaceFolders are absent", async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-rooturi-"));
     const sourcePath = join(tempRoot, "root_only.vl");
@@ -593,7 +860,7 @@ describe("language server process", () => {
 }`);
       writeFileSync(appPath, appSource);
 
-      await server.initialize(leftRoot, { workspaceFolderRoots: [leftRoot, rightRoot] });
+      await server.initialize(leftRoot, { workspaceFolderRoots: [leftRoot, rightRoot], pullDiagnostics: true });
       server.notify("initialized", {});
       await server.waitForConfigurationRequest();
       server.notify("textDocument/didOpen", {
@@ -609,6 +876,11 @@ describe("language server process", () => {
       expect(symbolUris(symbols.result)).toContain(libraryUri);
       const diagnostics = await server.request("textDocument/diagnostic", { textDocument: { uri: appUri } });
       expect(diagnosticCodes(diagnostics.result)).not.toContain("vela.sem.unknownIdentifier");
+      const compiled = await server.request("workspace/executeCommand", {
+        command: "vela.compileCurrentFile",
+        arguments: [{ uri: appUri, projectRoot: rightRoot }],
+      }, 10_000);
+      expect(compiled.result).toMatchObject({ ok: true });
     } finally {
       await server.shutdown();
       rmSync(leftRoot, { recursive: true, force: true });
@@ -822,7 +1094,7 @@ describe("language server process", () => {
 
     try {
       writeFileSync(sourcePath, source);
-      await server.initialize(tempRoot);
+      await server.initialize(tempRoot, { pullDiagnostics: true });
       server.notify("initialized", {});
       await server.waitForConfigurationRequest();
       server.notify("textDocument/didOpen", {
@@ -850,7 +1122,7 @@ describe("language server process", () => {
         textDocument: { uri: sourceUri },
         position: positionIn(source, "Malloc(2", "Malloc(".length),
       });
-      expect(signatureLabel(mallocSignature.result)).toBe("Ptr<U0> Malloc(I16 size)");
+      expect(signatureLabel(mallocSignature.result)).toBe("Ptr<U0> Malloc(integer-size)");
 
       const printSignature = await server.request("textDocument/signatureHelp", {
         textDocument: { uri: sourceUri },
@@ -1066,7 +1338,7 @@ describe("language server process", () => {
     try {
       writeFileSync(formatPath, unformatted);
       writeFileSync(actionPath, missingReturn);
-      await server.initialize(tempRoot);
+      await server.initialize(tempRoot, { pullDiagnostics: true });
       server.notify("initialized", {});
       await server.waitForConfigurationRequest();
       server.notify("textDocument/didOpen", {
@@ -1399,7 +1671,7 @@ describe("language server process", () => {
       const renameEdit = await server.request("workspace/willRenameFiles", { files: [{ oldUri, newUri }] });
       const edits = renameEdit.result?.changes?.[appUri] ?? [];
       expect(edits).toHaveLength(1);
-      expect(edits[0].newText).toBe("arith");
+      expect(edits[0].newText).toBe("import lib::{arith, extra};");
       const renamedFileEdits = renameEdit.result?.changes?.[oldUri] ?? [];
       expect(renamedFileEdits).toHaveLength(1);
       expect(renamedFileEdits[0].newText).toBe("arith");
@@ -1489,9 +1761,10 @@ describe("language server process", () => {
       writeFileSync(appPath, source);
       writeFileSync(mathPath, "module math { }");
 
-      await server.initialize(tempRoot);
+      await server.initialize(tempRoot, { diagnosticRefresh: true, pullDiagnostics: true });
       server.notify("initialized", {});
       await server.waitForConfigurationRequest();
+      const openedDependencyRefresh = server.waitForNotification("workspace/diagnostic/refresh");
       server.notify("textDocument/didOpen", {
         textDocument: {
           uri: appUri,
@@ -1500,6 +1773,7 @@ describe("language server process", () => {
           text: source,
         },
       });
+      await openedDependencyRefresh;
 
       const invalidPull = await server.request("textDocument/diagnostic", { textDocument: { uri: appUri } });
       expect(diagnosticCodes(invalidPull.result)).toContain("vela.sem.unknownIdentifier");
@@ -1509,13 +1783,12 @@ describe("language server process", () => {
         ret 7;
     }
 }`);
-      const clearedPublish = server.waitForNotification("textDocument/publishDiagnostics", (message) =>
-        message.params?.uri === appUri && diagnosticCodes(message.params).length === 0);
+      const dependencyRefresh = server.waitForNotification("workspace/diagnostic/refresh");
       server.notify("workspace/didChangeWatchedFiles", { changes: [{ uri: mathUri, type: 2 }] });
 
       const validPull = await server.request("textDocument/diagnostic", { textDocument: { uri: appUri }, previousResultId: invalidPull.result?.resultId });
       expect(diagnosticCodes(validPull.result)).not.toContain("vela.sem.unknownIdentifier");
-      expect((await clearedPublish).params?.diagnostics).toEqual([]);
+      await dependencyRefresh;
     } finally {
       await server.shutdown();
       rmSync(tempRoot, { recursive: true, force: true });
@@ -1542,7 +1815,7 @@ describe("language server process", () => {
       mkdirSync(libDir, { recursive: true });
       writeFileSync(appPath, source);
 
-      await server.initialize(tempRoot);
+      await server.initialize(tempRoot, { pullDiagnostics: true });
       server.notify("initialized", {});
       await server.waitForConfigurationRequest();
       server.notify("textDocument/didOpen", {
@@ -1563,14 +1836,11 @@ describe("language server process", () => {
         ret 7;
     }
 }`);
-      const clearedPublish = server.waitForNotification("textDocument/publishDiagnostics", (message) =>
-        message.params?.uri === appUri && diagnosticCodes(message.params).length === 0);
       server.notify("workspace/didChangeWatchedFiles", { changes: [{ uri: helperUri, type: 1 }] });
 
       const validPull = await server.request("textDocument/diagnostic", { textDocument: { uri: appUri }, previousResultId: invalidPull.result?.resultId });
       expect(diagnosticCodes(validPull.result)).not.toContain("vela.import.unresolved");
       expect(diagnosticCodes(validPull.result)).not.toContain("vela.sem.unknownIdentifier");
-      expect((await clearedPublish).params?.diagnostics).toEqual([]);
     } finally {
       await server.shutdown();
       rmSync(tempRoot, { recursive: true, force: true });
@@ -1586,7 +1856,7 @@ describe("language server process", () => {
 
     try {
       writeFileSync(sourcePath, source);
-      await server.initialize(tempRoot);
+      await server.initialize(tempRoot, { pullDiagnostics: true });
       server.notify("initialized", {});
       await server.waitForConfigurationRequest();
       server.notify("textDocument/didOpen", {
@@ -1617,7 +1887,7 @@ describe("language server process", () => {
     }
   });
 
-  it("updates pull and published diagnostics after incremental document changes", async () => {
+  it("updates pull diagnostics after incremental document changes", async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-diagnostics-"));
     const sourcePath = join(tempRoot, "main.vl");
     const sourceUri = pathToFileURL(sourcePath).toString();
@@ -1627,7 +1897,7 @@ describe("language server process", () => {
 
     try {
       writeFileSync(sourcePath, invalidSource);
-      await server.initialize(tempRoot);
+      await server.initialize(tempRoot, { pullDiagnostics: true });
       server.notify("initialized", {});
       await server.waitForConfigurationRequest();
       server.notify("textDocument/didOpen", {
@@ -1645,10 +1915,6 @@ describe("language server process", () => {
       expect(diagnosticCodes(invalidPull.result)).toContain("vela.sem.unknownIdentifier");
       const unchangedPull = await server.request("textDocument/diagnostic", { textDocument: { uri: sourceUri }, previousResultId: invalidPull.result?.resultId });
       expect(unchangedPull.result).toMatchObject({ kind: "unchanged", resultId: invalidPull.result?.resultId });
-      const invalidPublish = await server.waitForNotification("textDocument/publishDiagnostics", (message) =>
-        message.params?.uri === sourceUri && diagnosticCodes(message.params).includes("vela.sem.unknownIdentifier"));
-      expect(diagnosticCodes(invalidPublish.params)).toContain("vela.sem.unknownIdentifier");
-
       server.notify("textDocument/didChange", {
         textDocument: { uri: sourceUri, version: 2 },
         contentChanges: [{
@@ -1666,9 +1932,6 @@ describe("language server process", () => {
       expect(validPull.result?.resultId).toBeDefined();
       expect(validPull.result?.resultId).not.toBe(invalidPull.result?.resultId);
       expect(diagnosticCodes(validPull.result)).not.toContain("vela.sem.unknownIdentifier");
-      const validPublish = await server.waitForNotification("textDocument/publishDiagnostics", (message) =>
-        message.params?.uri === sourceUri && diagnosticCodes(message.params).length === 0);
-      expect(validPublish.params?.diagnostics).toEqual([]);
     } finally {
       await server.shutdown();
       rmSync(tempRoot, { recursive: true, force: true });
@@ -1685,7 +1948,7 @@ describe("language server process", () => {
 
     try {
       writeFileSync(sourcePath, invalidSource);
-      await server.initialize(tempRoot);
+      await server.initialize(tempRoot, { pullDiagnostics: true });
       server.notify("initialized", {});
       await server.waitForConfigurationRequest();
       server.notify("textDocument/didOpen", {
@@ -1708,9 +1971,6 @@ describe("language server process", () => {
       const validPull = await server.request("textDocument/diagnostic", { textDocument: { uri: sourceUri }, previousResultId: invalidPull.result?.resultId });
       expect(validPull.result?.kind).toBe("full");
       expect(diagnosticCodes(validPull.result)).not.toContain("vela.sem.unknownIdentifier");
-      const validPublish = await server.waitForNotification("textDocument/publishDiagnostics", (message) =>
-        message.params?.uri === sourceUri && diagnosticCodes(message.params).length === 0);
-      expect(validPublish.params?.diagnostics).toEqual([]);
     } finally {
       await server.shutdown();
       rmSync(tempRoot, { recursive: true, force: true });
@@ -1779,6 +2039,8 @@ describe("language server process", () => {
       await server.initialize(tempRoot);
       server.notify("initialized", {});
       await server.waitForConfigurationRequest();
+      const initialPublish = server.waitForNotification("textDocument/publishDiagnostics", (message) =>
+        message.params?.uri === sourceUri && diagnosticCodes(message.params).includes("vela.sem.unknownIdentifier"));
       server.notify("textDocument/didOpen", {
         textDocument: {
           uri: sourceUri,
@@ -1786,6 +2048,12 @@ describe("language server process", () => {
           version: 1,
           text: source,
         },
+      });
+      await initialPublish;
+
+      server.notify("textDocument/didChange", {
+        textDocument: { uri: sourceUri, version: 2 },
+        contentChanges: [{ text: source.replace("missing", "missingPending") }],
       });
 
       const stalePublish = server.waitForNotification("textDocument/publishDiagnostics", (message) =>
@@ -1815,7 +2083,7 @@ describe("language server process", () => {
       writeFileSync(openPath, "module open { I16 main() { ret missingOpen; } }");
       writeFileSync(closedPath, "module closed { I16 helper() { ret missingClosed; } }");
       server.setConfiguration({ diagnostics: { mode: "openFiles" } });
-      await server.initialize(tempRoot);
+      await server.initialize(tempRoot, { pullDiagnostics: true });
       server.notify("initialized", {});
       await server.waitForConfigurationRequest();
       server.notify("textDocument/didOpen", {
@@ -1867,7 +2135,7 @@ describe("language server process", () => {
     try {
       writeFileSync(sourcePath, "module diagnostics { I16 main() { ret missingDiagnostic; } }");
       server.setConfiguration({ diagnostics: { mode: "workspace" } });
-      await server.initialize(tempRoot);
+      await server.initialize(tempRoot, { pullDiagnostics: true });
       server.notify("initialized", {});
       await server.waitForConfigurationRequest();
 
@@ -1967,7 +2235,7 @@ describe("language server process", () => {
     try {
       writeFileSync(sourcePath, source);
       server.setConfiguration({ diagnostics: { mode: "workspace" } });
-      await server.initialize(tempRoot);
+      await server.initialize(tempRoot, { pullDiagnostics: true });
       server.notify("initialized", {});
       await server.waitForConfigurationRequest();
       server.notify("textDocument/didOpen", {
@@ -2007,6 +2275,24 @@ describe("language server process", () => {
       expect(itemNames(spriteHierarchy.result)).toContain("Sprite");
       const supertypesResult = await server.requestAndCancel("typeHierarchy/supertypes", { item: spriteHierarchy.result[0] });
       expect(supertypesResult.result).toEqual([]);
+    } finally {
+      await server.shutdown();
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("yields during large workspace-symbol scans so in-flight cancellation is observed", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-symbol-cancel-"));
+    const declarations = Array.from({ length: 900 }, (_, index) => `    I16 CancellationProbe${index}() { ret ${index % 8}; }`).join("\n");
+    const server = new ServerProcess(root);
+    try {
+      writeFileSync(join(tempRoot, "symbols.vl"), `module symbols {\n${declarations}\n}`);
+      await server.initialize(tempRoot);
+      server.notify("initialized", {});
+      await server.waitForConfigurationRequest();
+
+      const symbols = await server.requestAndCancelOnImmediate("workspace/symbol", { query: "CancellationProbe" });
+      expect(symbols.result).toEqual([]);
     } finally {
       await server.shutdown();
       rmSync(tempRoot, { recursive: true, force: true });
@@ -2245,6 +2531,7 @@ class ServerProcess {
   }[] = [];
   private readonly exitPromise: Promise<number | null>;
   private configuration: unknown = {};
+  private configurationError: string | undefined;
   private workspaceFolderResponse: { uri: string; name: string }[] | null = null;
   private configurationRequestCount = 0;
   private configurationWaiters: { target: number; resolve: () => void }[] = [];
@@ -2284,12 +2571,18 @@ class ServerProcess {
       workspaceFolderRoots?: string[];
       configuration?: boolean;
       diagnosticRefresh?: boolean;
+      pullDiagnostics?: boolean;
       inlayHintRefresh?: boolean;
       semanticTokensRefresh?: boolean;
       foldingRangeRefresh?: boolean;
       workspaceSymbolResolve?: boolean;
       fileOperations?: boolean;
+      fileOperationKinds?: Partial<Record<"didCreate" | "willRename" | "didRename" | "willDelete" | "didDelete", boolean>>;
       textDocumentContent?: boolean;
+      completionSnippets?: boolean;
+      completionCommitCharacters?: boolean;
+      hierarchicalDocumentSymbols?: boolean;
+      codeActionLiterals?: boolean;
     } = {},
   ): Promise<JsonRpcMessage> {
     const rootUri = workspaceRoot ? pathToFileURL(workspaceRoot).toString() : null;
@@ -2314,17 +2607,34 @@ class ServerProcess {
           textDocumentContent: options.textDocumentContent === false ? undefined : {},
           workspaceFolders: true,
           fileOperations: options.fileOperations === false ? undefined : {
-            didCreate: true,
-            willRename: true,
-            didRename: true,
-            willDelete: true,
-            didDelete: true,
+            didCreate: options.fileOperationKinds?.didCreate ?? true,
+            willRename: options.fileOperationKinds?.willRename ?? true,
+            didRename: options.fileOperationKinds?.didRename ?? true,
+            willDelete: options.fileOperationKinds?.willDelete ?? true,
+            didDelete: options.fileOperationKinds?.didDelete ?? true,
           },
         },
         textDocument: {
+          diagnostic: options.pullDiagnostics ? {} : undefined,
           synchronization: {
             dynamicRegistration: false,
             didSave: true,
+          },
+          completion: {
+            completionItem: {
+              snippetSupport: options.completionSnippets !== false,
+              commitCharactersSupport: options.completionCommitCharacters !== false,
+            },
+          },
+          documentSymbol: {
+            hierarchicalDocumentSymbolSupport: options.hierarchicalDocumentSymbols !== false,
+          },
+          codeAction: options.codeActionLiterals === false ? {} : {
+            codeActionLiteralSupport: {
+              codeActionKind: {
+                valueSet: ["quickfix", "source.organizeImports", "refactor.rewrite"],
+              },
+            },
           },
         },
       },
@@ -2333,6 +2643,10 @@ class ServerProcess {
 
   setConfiguration(configuration: unknown): void {
     this.configuration = configuration;
+  }
+
+  setConfigurationError(message: string | undefined): void {
+    this.configurationError = message;
   }
 
   setWorkspaceFolders(folders: { uri: string; name: string }[] | null): void {
@@ -2414,6 +2728,22 @@ class ServerProcess {
     return promise;
   }
 
+  requestAndCancelOnImmediate(method: string, params: unknown, timeoutMs = 5000): Promise<JsonRpcMessage> {
+    const id = this.nextId++;
+    const message = { jsonrpc: "2.0", id, method, params };
+    const promise = new Promise<JsonRpcMessage>((resolvePromise, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        this.child.kill();
+        reject(new Error(`${method} immediate cancellation timeout${this.stderr.trim() ? ` stderr=${this.stderr.trim()}` : ""}`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve: resolvePromise, reject, timer });
+    });
+    this.send(message);
+    setImmediate(() => this.send({ jsonrpc: "2.0", method: "$/cancelRequest", params: { id } }));
+    return promise;
+  }
+
   notify(method: string, params: unknown): void {
     this.send({ jsonrpc: "2.0", method, params });
   }
@@ -2441,6 +2771,10 @@ class ServerProcess {
       this.child.kill();
       throw error;
     }
+  }
+
+  waitForExit(): Promise<number | null> {
+    return this.exitPromise;
   }
 
   private send(message: unknown): void {
@@ -2496,7 +2830,11 @@ class ServerProcess {
     if (message.method === "workspace/configuration") {
       const items = Array.isArray(message.params?.items) ? message.params.items : [{}];
       this.configurationRequestCount++;
-      this.send({ jsonrpc: "2.0", id: message.id, result: items.map(() => this.configuration) });
+      if (this.configurationError) {
+        this.send({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: this.configurationError } });
+      } else {
+        this.send({ jsonrpc: "2.0", id: message.id, result: items.map(() => this.configuration) });
+      }
       const pending = this.configurationWaiters.splice(0);
       for (const waiter of pending) {
         if (this.configurationRequestCount >= waiter.target) {

@@ -57,7 +57,7 @@ def _make_getter(fld: VarDecl, name: str) -> FunctionDecl:
         body=[
             ReturnStmt(
                 value=FieldAccessExpr(
-                    obj=IdentifierExpr(name="this"),
+                    obj=IdentifierExpr(name="self"),
                     field_name=fld.name,
                 ),
             ),
@@ -75,7 +75,7 @@ def _make_setter(fld: VarDecl, name: str) -> FunctionDecl:
         body=[
             Assignment(
                 target=FieldAccessExpr(
-                    obj=IdentifierExpr(name="this"),
+                    obj=IdentifierExpr(name="self"),
                     field_name=fld.name,
                 ),
                 value=IdentifierExpr(name="value"),

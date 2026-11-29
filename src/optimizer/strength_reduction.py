@@ -47,20 +47,16 @@ def strength_reduce(instrs: list[IRInstr]) -> list[IRInstr]:
             val = known.get(instr.src2)
             if val is not None and val > 0 and (val & (val - 1)) == 0:
                 shift = val.bit_length() - 1
-                shift_r = f"__sr_{id(instr)}"
-                result.append(IRInstr(op=IROp.CONST, dest=shift_r, imm=shift))
                 result.append(IRInstr(op=IROp.SHL, dest=instr.dest,
-                                      src1=instr.src1, src2=shift_r))
+                                      src1=instr.src1, imm=shift))
                 forget_dest()
                 continue
             # try src1
             val = known.get(instr.src1)
             if val is not None and val > 0 and (val & (val - 1)) == 0:
                 shift = val.bit_length() - 1
-                shift_r = f"__sr_{id(instr)}"
-                result.append(IRInstr(op=IROp.CONST, dest=shift_r, imm=shift))
                 result.append(IRInstr(op=IROp.SHL, dest=instr.dest,
-                                      src1=instr.src2, src2=shift_r))
+                                      src1=instr.src2, imm=shift))
                 forget_dest()
                 continue
 

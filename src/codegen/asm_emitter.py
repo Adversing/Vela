@@ -5,6 +5,10 @@ from src.codegen.register_allocator import RegisterAllocator
 from src.codegen.calling_convention import emit_prologue, emit_epilogue, ARG_REGS
 from src.codegen.memory_layout import MemoryLayout
 from src.codegen.runtime import emit_runtime
+from src.codegen.cpu_target import (
+    CpuSymbols, RUNTIME_DATA, asm_control_flow,
+    bind_inline_asm, code_pointer, strip_source_comments,
+)
 from src.semantic.type_checker import TypeChecker
 from src.optimizer.peephole import peephole_optimize
 from src.errors import CodeGenError
@@ -13,7 +17,8 @@ from src.errors import CodeGenError
 class AsmEmitter:
     def __init__(self, checker: TypeChecker) -> None:
         self._tc = checker
-        self._layout = MemoryLayout(checker)
+        self.symbols = CpuSymbols()
+        self._layout = MemoryLayout(checker, self.symbols)
         self._output: list[str] = []
         self._uid = 0
 
@@ -26,16 +31,25 @@ class AsmEmitter:
         if "main" not in func_ir:
             raise CodeGenError("program entry point 'main' is not defined")
         entry = "main"
+        for name in func_ir:
+            self.symbols.function(name)
+        self._asm_blocks: dict[tuple[str, int], tuple[str, int]] = {}
+        for name, instrs in func_ir.items():
+            for index, instr in enumerate(instrs):
+                if instr.op == IROp.ASM_INLINE:
+                    block = (name, index)
+                    self._asm_blocks[(name, id(instr))] = block
+                    self.symbols.register_inline(block, name, instr.asm_lines)
         func_ir = self._prune_unreachable_functions(func_ir, entry)
         self._func_ir = func_ir  # store for OnFree resolution
+        runtime_usage = self._compute_runtime_usage(func_ir)
         self._full_vtables = any(
             instr.op == IROp.VCALL
             for instrs in func_ir.values()
             for instr in instrs
-        )
+        ) or runtime_usage["uses_vdispatch"]
 
         self._scan_pools(func_ir)
-        runtime_usage = self._compute_runtime_usage(func_ir)
         self._layout.configure_runtime_usage(
             uses_heap=(runtime_usage["uses_malloc"] or runtime_usage["uses_free"]),
             uses_syscall=runtime_usage["uses_syscall"],
@@ -47,25 +61,26 @@ class AsmEmitter:
 
         vtable_init = self._build_vtable_init()
 
-        self._output.append("main:")
+        self._output.append(f"{self.symbols.entry()}:")
 
         # Heap bootstrap is needed only when allocation can happen.
         if runtime_usage["uses_malloc"] or runtime_usage["uses_free"]:
-            self._output.append("    MOV R0, __program_end")
-            self._output.append("    ADD R0, R0, V4")
-            self._output.append("    SAVEM R0, [__heap_start]")
+            self._output.extend(code_pointer("R0", f"({self.symbols.end()} + 4)"))
+            self._output.append(f"    MOV R12, ={self.symbols.data('__heap_start')}")
+            self._output.append("    SAVEM R0, [R12]")
 
         if vtable_init:
             self._output.extend(vtable_init)
+        self._output.extend(self._build_static_init())
 
         # call entry function via BL so that R14 (LR) is set correctly.
         # Without this, R14 = 0 at boot and main's MOV PC, R14 would
         # jump to address 0, causing an infinite loop.
         if entry in func_ir:
-            self._output.append("    BL __entry_main")
-            self._output.append("    B __program_end")
+            self._output.append(f"    BL {self.symbols.function(entry)}")
+            self._output.append(f"    B {self.symbols.end()}")
             self._output.append("")
-            self._output.append("__entry_main:")
+            self._output.append(f"{self.symbols.function(entry)}:")
             self._emit_function_body(entry, func_ir[entry])
         self._output.append("")
 
@@ -79,19 +94,30 @@ class AsmEmitter:
         # emit only runtime helpers that are actually referenced by IR
         self._output.extend(
             emit_runtime(
+                symbols=self.symbols,
                 include_syscall=runtime_usage["uses_syscall"],
                 include_vdispatch=runtime_usage["uses_vdispatch"],
                 include_malloc=runtime_usage["uses_malloc"],
                 include_free=runtime_usage["uses_free"],
+                protect_statics=bool(self._tc.static_objects),
             )
         )
 
+        if self._tc.static_objects:
+            self._output.extend([
+                f"{self.symbols.runtime('__static_write_trap')}:",
+                "    MOV R0, =65535",
+                f"    B {self.symbols.end()}",
+            ])
         self._output.append("")
-        self._output.append("__program_end:") # this will be filled in by the linker with the actual end address of the program
+        self._output.append(f"{self.symbols.end()}:")
 
-        self._output = peephole_optimize(self._output)
+        self._output = peephole_optimize(
+            self._output, generated_labels=self.symbols.generated_locals,
+            protected_labels=self.symbols.protected,
+        )
 
-        return "\n".join(self._output)
+        return strip_source_comments("\n".join(self._output))
 
     def _prune_unreachable_functions(
         self,
@@ -101,7 +127,7 @@ class AsmEmitter:
         """Drop unused function bodies when static calls fully describe reachability.
 
         Imported stdlib modules can define many methods, and the target CPU can
-        only encode 12-bit immediate branch/label operands.  Once devirtualizing
+        benefits from small code and data images. Once devirtualizing
         and inlining have removed dynamic dispatch, keeping unrelated method
         bodies only increases addresses and can make otherwise valid programs
         unencodable.  If a reachable VCALL remains, keep everything because the
@@ -111,11 +137,13 @@ class AsmEmitter:
             return func_ir
 
         roots = {entry}
+        roots.update(f"__static_init_{name}" for name in self._tc.static_objects)
         roots.update(name for name in func_ir if name.endswith("_OnFree"))
 
         reachable: set[str] = set()
         stack = list(roots)
         has_vcall = False
+        has_dynamic_asm_control = False
         while stack:
             name = stack.pop()
             if name in reachable or name not in func_ir:
@@ -126,8 +154,18 @@ class AsmEmitter:
                     has_vcall = True
                 if instr.op == IROp.CALL and instr.label in func_ir:
                     stack.append(instr.label)
+                if instr.op == IROp.ASM_INLINE:
+                    targets, dynamic, _ = asm_control_flow(instr.asm_lines)
+                    for target in tuple(targets):
+                        inline = self.symbols.inline_definition(None, target)
+                        if inline:
+                            stack.append(inline[0])
+                            targets.remove(target)
+                    has_dynamic_asm_control |= dynamic
+                    has_vcall |= "__vdispatch" in targets
+                    stack.extend(target for target in targets if target in func_ir)
 
-        if has_vcall:
+        if has_vcall or has_dynamic_asm_control:
             return func_ir
 
         return {name: body for name, body in func_ir.items() if name in reachable}
@@ -150,6 +188,21 @@ class AsmEmitter:
                         uses_malloc = True
                     elif instr.label == "__free":
                         uses_free = True
+                elif instr.op == IROp.ASM_INLINE:
+                    targets, dynamic, _ = asm_control_flow(instr.asm_lines)
+                    targets = {target for target in targets
+                               if not self.symbols.inline_definition(None, target)}
+                    targets.update(RUNTIME_DATA[name] for name in tuple(targets)
+                                   if name in RUNTIME_DATA)
+                    if dynamic:
+                        uses_syscall = True
+                        uses_vdispatch = True
+                        uses_malloc = True
+                        uses_free = True
+                    uses_syscall |= "__syscall" in targets
+                    uses_vdispatch |= "__vdispatch" in targets
+                    uses_malloc |= "__malloc" in targets
+                    uses_free |= "__free" in targets
 
         return {
             "uses_syscall": uses_syscall,
@@ -159,21 +212,11 @@ class AsmEmitter:
         }
 
     def _scan_pools(self, func_ir: dict[str, list[IRInstr]]) -> None:
-        """Pre-scan IR for constants > 4095, string labels, and float constants."""
+        """Reserve FP16 pool entries before emitting the data section."""
         for instrs in func_ir.values():
             for instr in instrs:
-                if instr.op == IROp.CONST and isinstance(instr.imm, int):
-                    raw = int(instr.imm)
-                    encoded = raw & 0xFFFF
-                    if raw < 0 and abs(raw) <= 4095:
-                        continue
-                    if encoded > 4095:
-                        self._layout.get_constant_label(encoded)
                 if instr.op == IROp.FCONST and isinstance(instr.imm, float):
                     self._layout.get_float_label(instr.imm)
-                if instr.op == IROp.LOAD_GLOBAL_ADDR and instr.label and instr.label.startswith("__str_"):
-                    # already in pool via type checker
-                    pass
 
     def _resolve_onfree_label(self, cls_name: str) -> str:
         """Walk parent chain to find nearest class with its own OnFree."""
@@ -191,37 +234,112 @@ class AsmEmitter:
         """
         lines: list[str] = []
         for cls_name, vt in self._tc.vtables.items():
-            vtable_label = f"__vtable_{cls_name}"
+            vtable_label = self.symbols.data(f"__vtable_{cls_name}")
             # use R0 as base addr, R1 as value scratch
-            lines.append(f"    MOV R0, {vtable_label}")
+            lines.append(f"    MOV R0, ={vtable_label}")
             # slot 0: class size
             lines.append(f"    MOV R1, V{vt.class_size}")
             lines.append(f"    SAVEM R1, [R0]")
             lines.append(f"    ADD R0, R0, V2")
             # slot 1: OnFree pointer - walk parent chain if needed
             onfree_label = self._resolve_onfree_label(cls_name)
-            lines.append(f"    MOV R1, {onfree_label}")
+            lines.extend(code_pointer("R1", self.symbols.function(onfree_label)))
             lines.append(f"    SAVEM R1, [R0]")
             lines.append(f"    ADD R0, R0, V2")
             if not getattr(self, "_full_vtables", True):
                 continue
             # method slots
             for entry in vt.entries:
-                lines.append(f"    MOV R1, {entry.mangled_name}")
+                lines.extend(code_pointer("R1", self.symbols.function(entry.mangled_name)))
                 lines.append(f"    SAVEM R1, [R0]")
                 if entry != vt.entries[-1]:
                     lines.append(f"    ADD R0, R0, V2")
         return lines
 
+    def _build_static_init(self) -> list[str]:
+        """Initialize source objects without allocating, granting only self writes."""
+        lines: list[str] = []
+        for name, declaration in self._tc.static_objects.items():
+            cls_name = declaration.initializer.class_name
+            lines.extend([
+                f"    MOV R0, ={self.symbols.data(name)}",
+                f"    MOV R1, ={self.symbols.data('__vtable_' + cls_name)}",
+                "    SAVEM R1, [R0]",
+            ])
+        # Initialize ordinary reference globals before invoking constructors.
+        from src.parser.ast_nodes import IdentifierExpr
+        for name, _, initializer in self._tc.globals:
+            if name not in self._tc.static_objects and isinstance(initializer, IdentifierExpr):
+                lines.extend([
+                    f"    MOV R0, ={self.symbols.data(initializer.name)}",
+                    f"    MOV R1, ={self.symbols.data(name)}",
+                    "    SAVEM R0, [R1]",
+                ])
+        for name, declaration in self._tc.static_objects.items():
+            size = self._tc.vtables[declaration.initializer.class_name].class_size
+            lines.extend([
+                f"    MOV R0, ={self.symbols.data(name)}",
+                f"    MOV R1, ={self.symbols.data('__static_region_begin')}",
+                "    SAVEM R0, [R1]",
+                f"    ADD R0, R0, V{size}",
+                f"    MOV R1, ={self.symbols.data('__static_init_end')}",
+                "    SAVEM R0, [R1]",
+                f"    BL {self.symbols.function('__static_init_' + name)}",
+                "    MOV R0, V0",
+                f"    MOV R1, ={self.symbols.data('__static_region_begin')}",
+                "    SAVEM R0, [R1]",
+                f"    MOV R1, ={self.symbols.data('__static_init_end')}",
+                "    SAVEM R0, [R1]",
+            ])
+        return lines
+
+    def _guard_static_store(self, lines: list[str], source: str, address: str, size: int) -> None:
+        if not self._tc.static_objects:
+            return
+        first, second = [reg for reg in ("R9", "R8", "R7", "R6")
+                         if reg not in {source, address}][:2]
+        allowed = self.symbols.local("static_store", self._next_uid())
+        trap = self.symbols.runtime("__static_write_trap")
+        lines.extend([
+            f"    PUSH {first}", f"    PUSH {second}",
+            f"    MOV {first}, ={self.symbols.data('__static_region_begin')}",
+        ])
+        if size == 2:
+            lines.append(f"    SUB {first}, {first}, V1")
+        lines.extend([
+            f"    CMP {address}, {first}", f"    BCC {allowed}",
+            f"    MOV {first}, ={self.symbols.data('__static_region_end')}",
+            f"    CMP {address}, {first}", f"    BCS {allowed}",
+            f"    MOV {first}, ={self.symbols.data('__static_region_begin')}",
+            f"    MOVM {second}, [{first}]",
+            f"    CMP {second}, V0", f"    BEQ {trap}",
+            f"    CMP {address}, {second}", f"    BCC {trap}",
+            f"    MOV {first}, ={self.symbols.data('__static_init_end')}",
+            f"    MOVM {second}, [{first}]",
+        ])
+        if size == 2:
+            lines.append(f"    SUB {second}, {second}, V1")
+        lines.extend([
+            f"    CMP {address}, {second}", f"    BCS {trap}",
+            f"{allowed}:", f"    POP {second}", f"    POP {first}",
+        ])
+
     def _emit_function(self, name: str, instrs: list[IRInstr]) -> None:
         """Emit a labelled function (label + body)."""
-        self._output.append(f"{name}:")
+        self._output.append(f"{self.symbols.function(name)}:")
         self._emit_function_body(name, instrs)
 
     def _emit_function_body(self, name: str, instrs: list[IRInstr]) -> None:
         """Emit function body (prologue + instructions + epilogue), no label."""
-        # determine if leaf function (no CALL/VCALL/PRINT_SYSCALL instructions)
-        is_leaf = not any(i.op in (IROp.CALL, IROp.VCALL, IROp.PRINT_SYSCALL) for i in instrs)
+        # A BL emitted from inline assembly clobbers LR just like an IR call.
+        is_leaf = not any(
+            i.op in (IROp.CALL, IROp.VCALL, IROp.PRINT_SYSCALL)
+            or (
+                i.op == IROp.ASM_INLINE
+                and asm_control_flow(i.asm_lines)[2]
+            )
+            for i in instrs
+        )
         uses_stack_args = self._uses_stack_args(instrs)
         frame_is_leaf = is_leaf and not uses_stack_args
 
@@ -241,7 +359,7 @@ class AsmEmitter:
         self._output.extend(prologue)
 
         # track whether we already emitted the epilogue label
-        epilogue_label = f"{name}_epilogue"
+        epilogue_label = self.symbols.local(name, ("epilogue",))
         #needs_epilogue_label = False
 
         pending_params: list[IRInstr] = []
@@ -253,7 +371,7 @@ class AsmEmitter:
                     pending_params.clear()
                 if instr.label == name:
                     continue  # skip function label (already emitted)
-                self._output.append(f"{instr.label}:")
+                self._output.append(f"{self.symbols.local(name, instr.label)}:")
                 continue
 
             if instr.op == IROp.PARAM:
@@ -411,17 +529,6 @@ class AsmEmitter:
         if vreg and not self._is_physical_reg(vreg) and alloc.get(vreg) == "__spill":
             self._store_spill(lines, allocator, vreg, value_reg)
 
-    def _fmt_imm(self, val: int | float) -> str:
-        if isinstance(val, float):
-            return f"F{val}"
-        val = int(val)
-        if val < 0:
-            return f"V{val}"
-        if val > 4095:
-            label = self._layout.get_constant_label(val)
-            return f"[{label}]"
-        return f"V{val}"
-
     def _emit_arg_setup(self, params: list[IRInstr], arg_count: int,
                         alloc: dict[str, str],
                         allocator: RegisterAllocator) -> list[str]:
@@ -463,7 +570,7 @@ class AsmEmitter:
         lines = self._emit_arg_setup(params, instr.arg_count, alloc, allocator)
 
         if instr.op == IROp.CALL:
-            lines.append(f"    BL {instr.label}")
+            lines.append(f"    BL {self.symbols.call(instr.label)}")
             if instr.dest:
                 d = self._write_reg(instr.dest, alloc, "R12")
                 if d != "R0":
@@ -477,7 +584,7 @@ class AsmEmitter:
                 lines.append(f"    ADD R12, R12, V{offset}")
             lines.append("    MOVM R12, [R12]")
             self._separate_self_addressed_load(lines, "R12")
-            lines.append("    BL __vdispatch")
+            lines.append(f"    BL {self.symbols.runtime('__vdispatch')}")
             if instr.dest:
                 d = self._write_reg(instr.dest, alloc, "R12")
                 if d != "R0":
@@ -503,12 +610,6 @@ class AsmEmitter:
         def store(vreg: str | None, value_reg: str) -> None:
             self._store_dest(lines, vreg, value_reg, alloc, allocator)
 
-        def v(val: int) -> str:
-            """Format an immediate value, using constant pool if needed."""
-            if isinstance(val, float):
-                return f"F{val}"
-            return self._fmt_imm(val)
-
         op = instr.op
 
         if op == IROp.CONST:
@@ -519,16 +620,17 @@ class AsmEmitter:
                 lines.append(f"    MOV {d}, V{abs(raw)}")
                 lines.append(f"    RSB {d}, {d}, V0")
             elif val > 4095:
-                label = self._layout.get_constant_label(val)
-                lines.append(f"    MOVM {d}, [{label}]")
+                lines.append(f"    MOV {d}, ={val}")
             else:
                 lines.append(f"    MOV {d}, V{val}")
             store(instr.dest, d)
 
         elif op == IROp.FCONST:
             d = dreg(instr.dest)
-            label = self._layout.get_float_label(instr.imm)
-            lines.append(f"    MOVM {d}, [{label}]")
+            label = self.symbols.data(self._layout.get_float_label(instr.imm))
+            lines.append(f"    MOV {d}, ={label}")
+            lines.append(f"    MOVM {d}, [{d}]")
+            self._separate_self_addressed_load(lines, d)
             store(instr.dest, d)
 
         elif op == IROp.MOV:
@@ -540,7 +642,7 @@ class AsmEmitter:
 
         elif op == IROp.LOAD_GLOBAL_ADDR:
             d = dreg(instr.dest)
-            lines.append(f"    MOV {d}, {instr.label}")
+            lines.append(f"    MOV {d}, ={self.symbols.data(instr.label)}")
             store(instr.dest, d)
 
         elif op == IROp.LOAD_8:
@@ -560,11 +662,13 @@ class AsmEmitter:
         elif op == IROp.STORE_8:
             s = reg(instr.src1)
             addr = reg(instr.src2, "R10")
+            self._guard_static_store(lines, s, addr, 1)
             lines.append(f"    SAVE {s}, [{addr}]")
 
         elif op == IROp.STORE_16:
             s = reg(instr.src1)
             addr = reg(instr.src2, "R10")
+            self._guard_static_store(lines, s, addr, 2)
             lines.append(f"    SAVEM {s}, [{addr}]")
 
         elif op == IROp.SIGN_EXTEND_8:
@@ -604,26 +708,26 @@ class AsmEmitter:
             s2 = reg(instr.src2, "R10")
             # signed division wrapper
             uid = self._next_uid()
-            lines.append(f"    # Signed division")
+            lines.append("    // Signed division")
             lines.append(f"    CMP {s1}, V0")
-            lines.append(f"    BMI __sdiv_lhs_neg_{uid}")
+            lines.append(f"    BMI {self.symbols.local(func_name, ('sdiv_lhs_neg', uid))}")
             lines.append(f"    CMP {s2}, V0")
-            lines.append(f"    BMI __sdiv_neg_{uid}")
-            lines.append(f"    B __sdiv_pos_{uid}")
-            lines.append(f"__sdiv_lhs_neg_{uid}:")
+            lines.append(f"    BMI {self.symbols.local(func_name, ('sdiv_neg', uid))}")
+            lines.append(f"    B {self.symbols.local(func_name, ('sdiv_pos', uid))}")
+            lines.append(f"{self.symbols.local(func_name, ('sdiv_lhs_neg', uid))}:")
             lines.append(f"    CMP {s2}, V0")
-            lines.append(f"    BPL __sdiv_neg_{uid}")
-            lines.append(f"__sdiv_pos_{uid}:")
+            lines.append(f"    BPL {self.symbols.local(func_name, ('sdiv_neg', uid))}")
+            lines.append(f"{self.symbols.local(func_name, ('sdiv_pos', uid))}:")
             lines.append(f"    ABS R12, {s1}")
             lines.append(f"    ABS {d}, {s2}")
             lines.append(f"    DIV {d}, R12, {d}")
-            lines.append(f"    B __sdiv_done_{uid}")
-            lines.append(f"__sdiv_neg_{uid}:")
+            lines.append(f"    B {self.symbols.local(func_name, ('sdiv_done', uid))}")
+            lines.append(f"{self.symbols.local(func_name, ('sdiv_neg', uid))}:")
             lines.append(f"    ABS R12, {s1}")
             lines.append(f"    ABS {d}, {s2}")
             lines.append(f"    DIV {d}, R12, {d}")
             lines.append(f"    RSB {d}, {d}, V0")
-            lines.append(f"__sdiv_done_{uid}:")
+            lines.append(f"{self.symbols.local(func_name, ('sdiv_done', uid))}:")
             store(instr.dest, d)
 
         elif op == IROp.UDIV:
@@ -638,37 +742,37 @@ class AsmEmitter:
             s1 = reg(instr.src1)
             s2 = reg(instr.src2, "R10")
             uid = self._next_uid()
-            lines.append(f"    # Signed modulo")
+            lines.append("    // Signed modulo")
             lines.append(f"    CMP {s2}, V0")
-            lines.append(f"    BEQ __smod_zero_{uid}")
+            lines.append(f"    BEQ {self.symbols.local(func_name, ('smod_zero', uid))}")
             lines.append(f"    CMP {s1}, V0")
-            lines.append(f"    BMI __smod_lhs_neg_{uid}")
+            lines.append(f"    BMI {self.symbols.local(func_name, ('smod_lhs_neg', uid))}")
             lines.append(f"    CMP {s2}, V0")
-            lines.append(f"    BMI __smod_neg_{uid}")
-            lines.append(f"    B __smod_pos_{uid}")
-            lines.append(f"__smod_lhs_neg_{uid}:")
+            lines.append(f"    BMI {self.symbols.local(func_name, ('smod_neg', uid))}")
+            lines.append(f"    B {self.symbols.local(func_name, ('smod_pos', uid))}")
+            lines.append(f"{self.symbols.local(func_name, ('smod_lhs_neg', uid))}:")
             lines.append(f"    CMP {s2}, V0")
-            lines.append(f"    BPL __smod_neg_{uid}")
-            lines.append(f"__smod_pos_{uid}:")
+            lines.append(f"    BPL {self.symbols.local(func_name, ('smod_neg', uid))}")
+            lines.append(f"{self.symbols.local(func_name, ('smod_pos', uid))}:")
             lines.append(f"    ABS R12, {s1}")
             lines.append(f"    ABS {d}, {s2}")
             lines.append(f"    DIV {d}, R12, {d}")
-            lines.append(f"    B __smod_quotient_done_{uid}")
-            lines.append(f"__smod_neg_{uid}:")
+            lines.append(f"    B {self.symbols.local(func_name, ('smod_quotient_done', uid))}")
+            lines.append(f"{self.symbols.local(func_name, ('smod_neg', uid))}:")
             lines.append(f"    ABS R12, {s1}")
             lines.append(f"    ABS {d}, {s2}")
             lines.append(f"    DIV {d}, R12, {d}")
             lines.append(f"    RSB {d}, {d}, V0")
-            lines.append(f"__smod_quotient_done_{uid}:")
+            lines.append(f"{self.symbols.local(func_name, ('smod_quotient_done', uid))}:")
             s1 = reg(instr.src1)
             s2 = reg(instr.src2, "R10")
             product = "R10" if s1 == "R12" else "R12"
             lines.append(f"    MUL {product}, {d}, {s2}")
             lines.append(f"    SUB {d}, {s1}, {product}")
-            lines.append(f"    B __smod_done_{uid}")
-            lines.append(f"__smod_zero_{uid}:")
+            lines.append(f"    B {self.symbols.local(func_name, ('smod_done', uid))}")
+            lines.append(f"{self.symbols.local(func_name, ('smod_zero', uid))}:")
             lines.append(f"    MOV {d}, V0")
-            lines.append(f"__smod_done_{uid}:")
+            lines.append(f"{self.symbols.local(func_name, ('smod_done', uid))}:")
             store(instr.dest, d)
 
         elif op == IROp.UMOD:
@@ -677,38 +781,38 @@ class AsmEmitter:
             s2 = reg(instr.src2, "R10")
             uid = self._next_uid()
             lines.append(f"    CMP {s2}, V0")
-            lines.append(f"    BEQ __umod_zero_{uid}")
+            lines.append(f"    BEQ {self.symbols.local(func_name, ('umod_zero', uid))}")
             lines.append(f"    DIV {d}, {s1}, {s2}")
             s1 = reg(instr.src1)
             s2 = reg(instr.src2, "R10")
             product = "R10" if s1 == "R12" else "R12"
             lines.append(f"    MUL {product}, {d}, {s2}")
             lines.append(f"    SUB {d}, {s1}, {product}")
-            lines.append(f"    B __umod_done_{uid}")
-            lines.append(f"__umod_zero_{uid}:")
+            lines.append(f"    B {self.symbols.local(func_name, ('umod_done', uid))}")
+            lines.append(f"{self.symbols.local(func_name, ('umod_zero', uid))}:")
             lines.append(f"    MOV {d}, V0")
-            lines.append(f"__umod_done_{uid}:")
+            lines.append(f"{self.symbols.local(func_name, ('umod_done', uid))}:")
             store(instr.dest, d)
 
-        elif op == IROp.SHL:
+        elif op in (IROp.SHL, IROp.SHR, IROp.ASR):
             d = dreg(instr.dest)
             s1 = reg(instr.src1)
-            s2 = reg(instr.src2, "R10")
-            lines.append(f"    LSL {d}, {s1}, {s2}")
-            store(instr.dest, d)
-
-        elif op == IROp.SHR:
-            d = dreg(instr.dest)
-            s1 = reg(instr.src1)
-            s2 = reg(instr.src2, "R10")
-            lines.append(f"    LSR {d}, {s1}, {s2}")
-            store(instr.dest, d)
-
-        elif op == IROp.ASR:
-            d = dreg(instr.dest)
-            s1 = reg(instr.src1)
-            s2 = reg(instr.src2, "R10")
-            lines.append(f"    ASR {d}, {s1}, {s2}")
+            mnemonic = {IROp.SHL: "LSL", IROp.SHR: "LSR", IROp.ASR: "ASR"}[op]
+            if instr.imm is not None:
+                amount = int(instr.imm)
+                if amount < 0:
+                    raise CodeGenError("negative IR shift amount")
+                # The 16-bit result saturates at a whole word, not modulo32.
+                if amount >= 16:
+                    if op == IROp.ASR:
+                        lines.append(f"    ASR {d}, {s1}, V15")
+                    else:
+                        lines.append(f"    MOV {d}, V0")
+                else:
+                    lines.append(f"    {mnemonic} {d}, {s1}, V{amount}")
+            else:
+                s2 = reg(instr.src2, "R10")
+                lines.extend(self._variable_shift(mnemonic, d, s1, s2))
             store(instr.dest, d)
 
         elif op == IROp.NEG:
@@ -746,7 +850,7 @@ class AsmEmitter:
 
         # branches
         elif op == IROp.BRANCH:
-            lines.append(f"    B {instr.label}")
+            lines.append(f"    B {self.symbols.local(func_name, instr.label)}")
 
         elif op in (IROp.BRANCH_EQ, IROp.BRANCH_NE, IROp.BRANCH_LT,
                     IROp.BRANCH_GT, IROp.BRANCH_LE, IROp.BRANCH_GE,
@@ -761,7 +865,7 @@ class AsmEmitter:
                 IROp.BRANCH_LO: "BCC", IROp.BRANCH_HI: "BHI",
                 IROp.BRANCH_LS: "BLS", IROp.BRANCH_HS: "BCS",
             }
-            lines.append(f"    {br_map[op]} {instr.label}")
+            lines.append(f"    {br_map[op]} {self.symbols.local(func_name, instr.label)}")
 
         # function calls
         elif op == IROp.PARAM:
@@ -776,7 +880,7 @@ class AsmEmitter:
                 lines.append(f"    SAVEM {s}, [SP]")
 
         elif op == IROp.CALL:
-            lines.append(f"    BL {instr.label}")
+            lines.append(f"    BL {self.symbols.call(instr.label)}")
             if instr.dest:
                 d = reg(instr.dest)
                 if d != "R0":
@@ -801,7 +905,7 @@ class AsmEmitter:
                 lines.append(f"    ADD R12, R12, V{offset}")
             lines.append(f"    MOVM R12, [R12]")
             self._separate_self_addressed_load(lines, "R12")
-            lines.append(f"    BL __vdispatch")
+            lines.append(f"    BL {self.symbols.runtime('__vdispatch')}")
             if instr.dest:
                 d = reg(instr.dest)
                 if d != "R0":
@@ -820,11 +924,13 @@ class AsmEmitter:
             if s != "R0":
                 lines.append(f"    MOV R0, {s}")
             lines.append(f"    MOV R1, V1")
-            lines.append(f"    BL __syscall")
+            lines.append(f"    BL {self.symbols.runtime('__syscall')}")
 
         elif op == IROp.ASM_INLINE:
-            for line in instr.asm_lines:
-                lines.append(f"    {line}")
+            block = self._asm_blocks.get((func_name, id(instr)))
+            if block is None:
+                block = (func_name, self._next_uid())
+            lines.extend(bind_inline_asm(instr.asm_lines, self.symbols, block))
 
         elif op == IROp.PTR_ADD:
             d = dreg(instr.dest, "R8")
@@ -865,4 +971,43 @@ class AsmEmitter:
         else:
             raise CodeGenError(f"unsupported IR op {op.name}")
 
+        return lines
+
+    @staticmethod
+    def _variable_shift(mnemonic: str, dest: str, value: str, count: str) -> list[str]:
+        """A bounded 16-bit barrel shift built from native immediate shifts.
+
+        Mask selects use arithmetic only: unlike a CMP/branch loop this leaves
+        CPSR intact. Save all working GP registers and capture BOTH inputs
+        before assigning scratch roles, including input/destination aliases.
+        R12 is the emitter's caller-saved result scratch.
+        """
+        lines = [f"    PUSH R{reg}" for reg in (4, 5, 6, 7)]
+        lines.extend([f"    PUSH {value}", f"    PUSH {count}",
+                      "    POP R5", "    POP R4"])
+        # Any set count bit above bit3 means >=16.  Convert that predicate to
+        # an all-ones mask using x|-x, avoiding flag-setting comparisons.
+        lines.extend([
+            "    LSR R6, R5, V4", "    RSB R7, R6, V0",
+            "    ORR R6, R6, R7", "    ASR R6, R6, V15",
+        ])
+        if mnemonic == "ASR":
+            lines.extend(["    ASR R7, R4, V15", "    EOR R7, R7, R4",
+                          "    AND R7, R7, R6", "    EOR R4, R4, R7"])
+        else:
+            lines.append("    BIC R4, R4, R6")
+        for index in range(4):
+            bit = 1 << index
+            lines.append(f"    AND R6, R5, V{bit}")
+            if index:
+                lines.append(f"    LSR R6, R6, V{index}")
+            lines.extend([
+                "    RSB R6, R6, V0", f"    {mnemonic} R7, R4, V{bit}",
+                "    EOR R7, R7, R4", "    AND R7, R7, R6",
+                "    EOR R4, R4, R7",
+            ])
+        lines.append("    MOV R12, R4")
+        lines.extend(f"    POP R{reg}" for reg in (7, 6, 5, 4))
+        if dest != "R12":
+            lines.append(f"    MOV {dest}, R12")
         return lines

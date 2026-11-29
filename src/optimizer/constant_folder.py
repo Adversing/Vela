@@ -43,9 +43,10 @@ def constant_fold(instrs: list[IRInstr]) -> list[IRInstr]:
             result.append(instr)
             continue
 
-        if instr.op in _FOLDABLE and instr.src1 in known and instr.src2 in known:
+        immediate_shift = instr.op in {IROp.SHL, IROp.SHR, IROp.ASR} and instr.imm is not None
+        if instr.op in _FOLDABLE and instr.src1 in known and (instr.src2 in known or immediate_shift):
             v1 = known[instr.src1]
-            v2 = known[instr.src2]
+            v2 = instr.imm if immediate_shift else known[instr.src2]
             if isinstance(v1, (int, float)) and isinstance(v2, (int, float)):
                 try:
                     val = _eval_op(instr.op, v1, v2)

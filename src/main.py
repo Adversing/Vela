@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-import sys
-import os
+import argparse
 from pathlib import Path
 
 from src.lexer.lexer import Lexer
@@ -9,6 +8,7 @@ from src.parser.parser import Parser
 from src.semantic.type_checker import TypeChecker
 from src.semantic.module_resolver import ModuleResolver
 from src.ir.builder import IRBuilder
+from src.ir.instructions import IROp, IRInstr
 from src.optimizer.constant_folder import constant_fold
 from src.optimizer.dead_code import eliminate_dead_code
 from src.optimizer.strength_reduction import strength_reduce
@@ -18,6 +18,7 @@ from src.optimizer.escape_analysis import escape_analyze
 from src.codegen.asm_emitter import AsmEmitter
 from src.errors import SemanticError, VelaError
 from src.parser.ast_nodes import FunctionDecl, Program
+from src.semantic.inheritance import VtableInfo
 
 
 def _require_main_function(ast: Program) -> None:
@@ -39,16 +40,58 @@ def _require_main_function(ast: Program) -> None:
     )
 
 
-def compile_source(source: str, filename: str = "<stdin>",
-                   project_root: str | Path | None = None) -> str:
+def _devirtualize_unique_vcalls(
+    instrs: list[IRInstr],
+    vtables: dict[str, VtableInfo],
+) -> list[IRInstr]:
+    """Resolve a VCALL only when its method and slot have one implementation."""
+    targets: dict[tuple[str, int], set[str]] = {}
+    for vtable in vtables.values():
+        for entry in vtable.entries:
+            key = (entry.method_name, entry.slot_index)
+            targets.setdefault(key, set()).add(entry.mangled_name)
+
+    result: list[IRInstr] = []
+    for instr in instrs:
+        candidates = (
+            targets.get((instr.label, instr.imm), set())
+            if instr.op == IROp.VCALL
+            and instr.label is not None
+            and isinstance(instr.imm, int)
+            else set()
+        )
+        if len(candidates) == 1:
+            result.append(IRInstr(
+                op=IROp.CALL,
+                dest=instr.dest,
+                label=next(iter(candidates)),
+                arg_count=instr.arg_count,
+            ))
+        else:
+            result.append(instr)
+    return result
+
+
+def compile_source(
+    source: str,
+    filename: str = "<stdin>",
+    project_root: str | Path | None = None,
+    stdlib_root: str | Path | None = None,
+    project_roots: list[str | Path] | None = None,
+) -> str:
     """Compile Vela source code to .de1 assembly text.
 
     *project_root* is the directory used to resolve ``import pkg::{mod}``
     statements.  Defaults to the parent directory of *filename*.
+
+    *stdlib_root* is the directory containing the ``stdlib/`` hierarchy used
+    to resolve ``import stdlib::...`` declarations.  When omitted, the
+    compiler's bundled standard library is used.
     """
     if project_root is None:
         project_root = Path(filename).resolve().parent
     project_root = Path(project_root)
+    configured_stdlib_root = Path(stdlib_root) if stdlib_root is not None else None
 
     # lex
     lexer = Lexer(source, filename)
@@ -59,7 +102,11 @@ def compile_source(source: str, filename: str = "<stdin>",
     ast = parser.parse()
 
     # semantic analysis with import resolution
-    resolver = ModuleResolver(project_root)
+    resolver = ModuleResolver(
+        project_root,
+        stdlib_root=configured_stdlib_root,
+        project_roots=[Path(root) for root in project_roots or []],
+    )
     checker = TypeChecker(module_resolver=resolver)
     checker.check(ast)
     _require_main_function(ast)
@@ -84,6 +131,9 @@ def compile_source(source: str, filename: str = "<stdin>",
         ir = constant_fold(ir)
         ir = strength_reduce(ir)
         ir = devirtualize(ir, checker.vtables)
+        # Resolve receiver-independent virtual calls before taking the
+        # snapshot used for call-count-aware inlining.
+        ir = _devirtualize_unique_vcalls(ir, checker.vtables)
         func_ir[name] = ir
 
     inline_bodies = {n: list(body) for n, body in func_ir.items()}
@@ -92,6 +142,12 @@ def compile_source(source: str, filename: str = "<stdin>",
         ir = func_ir[name]
         ir = inline_functions(ir, inline_bodies)
         ir = constant_fold(ir) # re-fold after inlining
+        # Inlining can expose an allocation and vtable store that make a
+        # previously unresolved receiver's concrete class visible.
+        ir = devirtualize(ir, checker.vtables)
+        # A receiver-independent proof is also possible when every known
+        # vtable maps this exact method/slot pair to the same implementation.
+        ir = _devirtualize_unique_vcalls(ir, checker.vtables)
         ir = escape_analyze(ir)
         ir = eliminate_dead_code(ir)
         func_ir[name] = ir
@@ -103,39 +159,59 @@ def compile_source(source: str, filename: str = "<stdin>",
     return asm_text
 
 
-def main() -> None:
-    if len(sys.argv) < 2:
-        print("Usage: velac <input.vl> [-o output.de1]")
-        sys.exit(1)
+def _argument_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="velac",
+        description="Compile a Vela source file to .de1 assembly.",
+    )
+    parser.add_argument("input", type=Path, metavar="INPUT", help="input .vl source file")
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        metavar="OUTPUT",
+        help="output .de1 file (default: INPUT stem in the current directory)",
+    )
+    parser.add_argument(
+        "--project-root",
+        type=Path,
+        metavar="DIR",
+        help="root used to resolve non-stdlib imports (default: input directory)",
+    )
+    parser.add_argument(
+        "--stdlib-root",
+        type=Path,
+        metavar="DIR",
+        help="root containing the stdlib/ directory (default: bundled stdlib)",
+    )
+    return parser
 
-    input_file = sys.argv[1]
-    output_file = None
 
-    if "-o" in sys.argv:
-        idx = sys.argv.index("-o")
-        if idx + 1 < len(sys.argv):
-            output_file = sys.argv[idx + 1]
-
-    if output_file is None:
-        output_file = Path(input_file).stem + ".de1"
+def main(argv: list[str] | None = None) -> None:
+    args = _argument_parser().parse_args(argv)
+    input_file: Path = args.input
+    output_file: Path = args.output or Path(f"{input_file.stem}.de1")
 
     try:
-        with open(input_file, "r", encoding="utf-8") as f:
-            source = f.read()
+        source = input_file.read_text(encoding="utf-8")
     except FileNotFoundError:
         print(f"error: file not found: {input_file}")
-        sys.exit(1)
+        raise SystemExit(1)
 
     try:
-        asm = compile_source(source, input_file)
+        asm = compile_source(
+            source,
+            str(input_file),
+            project_root=args.project_root,
+            stdlib_root=args.stdlib_root,
+        )
     except VelaError as e:
         print(str(e))
-        sys.exit(1)
+        raise SystemExit(1)
 
-    with open(output_file, "w", encoding="utf-8") as f:
-        f.write(asm)
+    output_file.write_text(asm, encoding="utf-8")
 
-    print(f"[velac] Compiled {input_file} → {output_file}")
+    print(f"[velac] Compiled {input_file} -> {output_file}")
 
 
 if __name__ == "__main__":

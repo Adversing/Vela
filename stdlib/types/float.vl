@@ -1,32 +1,105 @@
+/*@docs
+Provides the boxed binary16 floating-point type `Float`.
+
+Import it with `import stdlib::types::{float};`.
+*/
 module float {
+    import stdlib::types::{bool};
+
+    /*@docs
+    Wraps one `F16` value and provides non-mutating arithmetic, comparison, and
+    range helpers.
+
+    Operations use the target CPU's binary16 behavior, including rounding and
+    its handling of zero, infinities, NaNs, overflow, and underflow.
+    Predicate methods return shared static `Bool` objects. Results live for the
+    program lifetime; no allocation or `Free` is required.
+
+    ```vela
+    module app {
+        import stdlib::types::{float, bool};
+
+        I16 main() {
+            Float number = Init<Float>(val: 3.5);
+            F16 limited = number.Clamp(0.0, 2.0);
+            Bool aboveLimit = number.GreaterThan(limited);
+            I16 result = aboveLimit.ToInt();
+            Free(number);
+            ret result;
+        }
+    }
+    ```
+    */
     class Float {
+        /*@docs
+        Stores the wrapped binary16 value.
+
+        The `get` tag provides the generated `F16 GetValue()` accessor.
+        */
         [[get, visible]] F16 value;
 
+        /*@docs
+        Initializes the wrapper with `val`.
+
+        - `val`: the `F16` value to store in `value`.
+
+        Mutates `value` and returns no value.
+        */
         OnAlloc(F16 val) {
             value = val;
         }
 
-        I8 IsPositive() {
+        /*@docs
+        Returns a shared static `Bool` that is true when `value > 0.0`,
+        otherwise false.
+
+        The comparison follows the target's `F16` comparison semantics and
+        does not modify `value`.
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsPositive() {
             if (value > 0.0) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 IsNegative() {
+        /*@docs
+        Returns a shared static `Bool` that is true when `value < 0.0`,
+        otherwise false.
+
+        The comparison follows the target's `F16` comparison semantics and
+        does not modify `value`.
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsNegative() {
             if (value < 0.0) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 IsZero() {
+        /*@docs
+        Returns a shared static `Bool` that is true when `value == 0.0`,
+        otherwise false.
+
+        The target comparison treats both signed zeros, and binary16
+        subnormals that it flushes to zero, as zero. Does not modify `value`.
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsZero() {
             if (value == 0.0) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
+        /*@docs
+        Returns `0.0 - value` when `value < 0.0`; otherwise returns `value`.
+
+        Negative zero is returned unchanged because it is not less than zero.
+        The result is `F16`, and `value` is not modified.
+        */
         F16 Abs() {
             if (value < 0.0) {
                 ret 0.0 - value;
@@ -34,61 +107,150 @@ module float {
             ret value;
         }
 
+        /*@docs
+        Returns `0.0 - value` as `F16` without modifying `value`.
+
+        Special values and rounding follow the target's binary16 subtraction.
+        */
         F16 Negate() {
             ret 0.0 - value;
         }
 
+        /*@docs
+        Adds `other` to the wrapped value and returns the binary16 result.
+
+        - `other`: the `F16` right-hand addend.
+
+        Rounding and special values follow target `F16` arithmetic. Does not
+        mutate `value`.
+        */
         F16 Add(F16 other) {
             ret value + other;
         }
 
+        /*@docs
+        Subtracts `other` from the wrapped value and returns the binary16
+        result.
+
+        - `other`: the `F16` value to subtract.
+
+        Rounding and special values follow target `F16` arithmetic. Does not
+        mutate `value`.
+        */
         F16 Sub(F16 other) {
             ret value - other;
         }
 
+        /*@docs
+        Multiplies the wrapped value by `other` and returns the binary16 result.
+
+        - `other`: the `F16` right-hand factor.
+
+        Rounding and special values follow target `F16` arithmetic. Does not
+        mutate `value`.
+        */
         F16 Mul(F16 other) {
             ret value * other;
         }
 
+        /*@docs
+        Divides the wrapped value by `other` and returns the binary16 result.
+
+        - `other`: the `F16` divisor.
+
+        The target treats subnormal operands as zero. A nonzero normal finite
+        numerator divided by zero produces a signed infinity, while zero
+        divided by zero produces NaN. Does not mutate `value`.
+        */
         F16 Div(F16 other) {
             ret value / other;
         }
 
-        I8 Equals(F16 other) {
+        /*@docs
+        Compares the wrapped value with `other` for binary16 equality.
+
+        - `other`: the `F16` comparison operand.
+        - Returns: a shared static `Bool` that is true when `value == other`,
+          otherwise false.
+
+        A comparison involving NaN is not equal.
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool Equals(F16 other) {
             if (value == other) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 GreaterThan(F16 other) {
+        /*@docs
+        Compares the wrapped value with `other` using `value > other`.
+
+        - `other`: the `F16` comparison operand.
+        - Returns: the comparison result as a shared static `Bool`.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool GreaterThan(F16 other) {
             if (value > other) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 LessThan(F16 other) {
+        /*@docs
+        Compares the wrapped value with `other` using `value < other`.
+
+        - `other`: the `F16` comparison operand.
+        - Returns: the comparison result as a shared static `Bool`.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool LessThan(F16 other) {
             if (value < other) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 GreaterOrEqual(F16 other) {
+        /*@docs
+        Compares the wrapped value with `other` using `value >= other`.
+
+        - `other`: the `F16` comparison operand.
+        - Returns: the comparison result as a shared static `Bool`.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool GreaterOrEqual(F16 other) {
             if (value >= other) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 LessOrEqual(F16 other) {
+        /*@docs
+        Compares the wrapped value with `other` using `value <= other`.
+
+        - `other`: the `F16` comparison operand.
+        - Returns: the comparison result as a shared static `Bool`.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool LessOrEqual(F16 other) {
             if (value <= other) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
+        /*@docs
+        Returns `value` when `value < other`; otherwise returns `other`.
+
+        - `other`: the second `F16` candidate.
+
+        Equal operands select `other`. Comparison behavior for special values
+        follows the target's `F16` comparison. Does not mutate `value`.
+        */
         F16 MinWith(F16 other) {
             if (value < other) {
                 ret value;
@@ -96,6 +258,14 @@ module float {
             ret other;
         }
 
+        /*@docs
+        Returns `value` when `value > other`; otherwise returns `other`.
+
+        - `other`: the second `F16` candidate.
+
+        Equal operands select `other`. Comparison behavior for special values
+        follows the target's `F16` comparison. Does not mutate `value`.
+        */
         F16 MaxWith(F16 other) {
             if (value > other) {
                 ret value;
@@ -103,6 +273,17 @@ module float {
             ret other;
         }
 
+        /*@docs
+        Constrains `value` using the inclusive `F16` bounds `lo` and `hi`.
+
+        - `lo`: value returned when `value < lo`.
+        - `hi`: value returned when `value > hi`.
+        - Returns: `lo`, `hi`, or the unchanged wrapped `F16` according to
+          those comparisons.
+
+        Bounds are not reordered or validated; the lower-bound comparison runs
+        first when `lo > hi`. Does not mutate `value`.
+        */
         F16 Clamp(F16 lo, F16 hi) {
             if (value < lo) {
                 ret lo;

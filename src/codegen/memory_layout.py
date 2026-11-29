@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from src.codegen.cpu_target import CpuSymbols
 from src.semantic.type_checker import TypeChecker
 from src.semantic.types import FloatType, IntType, PtrType_, VelaType, I16, U16, U8, I8, F16
 
@@ -18,8 +19,9 @@ class DataEntry:
 class MemoryLayout:
     """Builds the `space:` data section for the output .de1 file."""
 
-    def __init__(self, checker: TypeChecker) -> None:
+    def __init__(self, checker: TypeChecker, symbols: CpuSymbols | None = None) -> None:
         self._tc = checker
+        self.symbols = symbols if symbols is not None else CpuSymbols()
         self._entries: list[DataEntry] = []
         self._constant_pool: dict[int, str] = {}  # value -> label
         self._string_pool: dict[str, str] = {}     # text -> label
@@ -39,6 +41,7 @@ class MemoryLayout:
     def build(self) -> list[str]:
         """Return assembly lines for the space: section."""
         self._emit_runtime_vars()
+        self._emit_static_objects()
         self._emit_globals()
         self._emit_vtables()
         self._emit_string_literals()
@@ -82,6 +85,8 @@ class MemoryLayout:
 
     def _emit_globals(self) -> None:
         for name, ty, init_expr in self._tc.globals:
+            if name in self._tc.static_objects:
+                continue
             size = max(ty.size(), 1)
             if isinstance(ty, FloatType) and init_expr:
                 init_val = self._float_initializer_value(init_expr)
@@ -102,6 +107,19 @@ class MemoryLayout:
                     if value is not None:
                         init_val = self._int_bytes_initializer(value, size)
                 self._entries.append(DataEntry(name, 2, f"= {init_val}"))
+
+    def _emit_static_objects(self) -> None:
+        if not self._tc.static_objects:
+            return
+        # The leading word keeps the protected region away from address zero,
+        # including for word writes overlapping its first byte.
+        self._entries.append(DataEntry("__static_guard_padding", 2, ": 2"))
+        self._entries.append(DataEntry("__static_region_begin", 2, ": 2"))
+        self._entries.append(DataEntry("__static_init_end", 2, ": 2"))
+        for name, declaration in self._tc.static_objects.items():
+            size = self._tc.vtables[declaration.initializer.class_name].class_size
+            self._entries.append(DataEntry(name, size, f": {size}"))
+        self._entries.append(DataEntry("__static_region_end", 1, ": 1"))
 
     def _int_bytes_initializer(self, value: int, size: int) -> str:
         mask = (1 << (size * 8)) - 1
@@ -155,6 +173,7 @@ class MemoryLayout:
                 .replace("\\", "\\\\")
                 .replace("\0", "\\0")
                 .replace("\n", "\\n")
+                .replace("\r", "\\r")
                 .replace("\t", "\\t")
                 .replace('"', '\\"')
             )
@@ -173,5 +192,5 @@ class MemoryLayout:
     def _render(self) -> list[str]:
         lines = ["space:"]
         for entry in self._entries:
-            lines.append(f"    {entry.label} {entry.init_value}")
+            lines.append(f"    {self.symbols.data(entry.label)} {entry.init_value}")
         return lines

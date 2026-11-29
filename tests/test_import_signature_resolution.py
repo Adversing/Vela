@@ -1,0 +1,131 @@
+from pathlib import Path
+
+import pytest
+
+from src.errors import SemanticError
+from src.lexer.lexer import Lexer
+from src.parser.parser import Parser
+from src.semantic.module_resolver import ModuleResolver
+from src.semantic.type_checker import TypeChecker
+
+
+def _write_module(root: Path, name: str, source: str) -> None:
+    package = root / "lib"
+    package.mkdir(exist_ok=True)
+    (package / f"{name}.vl").write_text(source, encoding="utf-8")
+
+
+def _check(root: Path, source: str, filename: str = "app.vl") -> TypeChecker:
+    source_path = root / filename
+    program = Parser(
+        Lexer(source, str(source_path)).tokenize(),
+        str(source_path),
+    ).parse()
+    checker = TypeChecker(ModuleResolver(root))
+    checker.check(program)
+    return checker
+
+
+def test_dependency_type_resolves_in_exporter_without_leaking_to_consumer(tmp_path):
+    _write_module(tmp_path, "hidden", "module hidden { alias PrivateWord <- I16; }")
+    _write_module(
+        tmp_path,
+        "api",
+        """
+        module api {
+            import lib::{hidden};
+            PrivateWord Echo(PrivateWord value) { ret value; }
+            I16 Public() { ret Echo(7); }
+        }
+        """,
+    )
+
+    _check(
+        tmp_path,
+        "module app { import lib::{api}; I16 main() { ret Public(); } }",
+    )
+
+    with pytest.raises(SemanticError, match="unknown type 'PrivateWord'"):
+        _check(
+            tmp_path,
+            """
+            module app {
+                import lib::{api};
+                I16 main() { PrivateWord leaked = 1; ret Public(); }
+            }
+            """,
+        )
+
+
+def test_duplicate_import_of_same_module_is_idempotent(tmp_path):
+    _write_module(tmp_path, "value", "module value { I16 Value() { ret 7; } }")
+
+    _check(
+        tmp_path,
+        """
+        module app {
+            import lib::{value, value};
+            I16 main() { ret Value(); }
+        }
+        """,
+    )
+
+
+def test_diamond_import_reuses_resolved_dependency_signatures(tmp_path):
+    _write_module(tmp_path, "common", "module common { alias Shared <- I16; }")
+    _write_module(
+        tmp_path,
+        "left",
+        "module left { import lib::{common}; Shared Left(Shared value) { ret value; } }",
+    )
+    _write_module(
+        tmp_path,
+        "right",
+        "module right { import lib::{common}; Shared Right(Shared value) { ret value; } }",
+    )
+
+    _check(
+        tmp_path,
+        """
+        module app {
+            import lib::{left, right};
+            I16 main() { ret Left(1) + Right(2); }
+        }
+        """,
+    )
+
+
+def test_missing_dependency_type_is_reported_in_declaring_module(tmp_path):
+    _write_module(tmp_path, "hidden", "module hidden { alias PrivateWord <- I16; }")
+    _write_module(
+        tmp_path,
+        "broken",
+        "module broken { PrivateWord Broken(PrivateWord value) { ret value; } }",
+    )
+
+    with pytest.raises(SemanticError, match="unknown type 'PrivateWord'") as exc_info:
+        _check(
+            tmp_path,
+            "module app { import lib::{broken}; I16 main() { ret 0; } }",
+        )
+
+    assert "broken.vl" in str(exc_info.value)
+
+
+def test_circular_import_is_reported_without_recursive_resolution(tmp_path):
+    _write_module(
+        tmp_path,
+        "a",
+        "module a { import lib::{b}; I16 FromA() { ret FromB(); } }",
+    )
+    _write_module(
+        tmp_path,
+        "b",
+        "module b { import lib::{a}; I16 FromB() { ret 1; } }",
+    )
+
+    with pytest.raises(SemanticError, match="circular import detected.*module 'a'"):
+        _check(
+            tmp_path,
+            "module app { import lib::{a}; I16 main() { ret FromA(); } }",
+        )

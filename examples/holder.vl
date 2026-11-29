@@ -1,0 +1,45 @@
+module check_class_parameters {
+    alias NodeAlias <- Node;
+
+    class Holder {
+        [[get]] NodeAlias item;
+
+        OnAlloc(Node p) { item = p; }
+        Node Echo(Node p) { ret p; }
+    }
+
+    class Node {
+        [[get]] Node next;
+        [[get]] I16 value;
+
+        OnAlloc(Node tail, I16 n) {
+            next = tail;
+            value = n;
+        }
+
+        U0 Add(Node p) { p.value += 1; }
+        I16 Value() { ret value; }
+    }
+
+    Node Identity(Node p) { ret p; }
+    Ptr<Node> Explicit(Ptr<Node> p) { ret p; }
+    U0 NeedsDouble(Ptr<Ptr<Node>> p) {}
+
+    I16 main() {
+        Node a = Init<Node>(tail: null, n: 20);
+        Node b = Init<Node>(tail: a, n: 30);
+        Holder holder = Init<Holder>(p: b);
+
+        Node same = holder.Echo(b.GetNext());
+        b.Add(same);
+        Ptr<Node> ptr = Explicit(Identity(same));
+
+        I16 result = Identity(holder.GetItem().GetNext()).Value() + ptr.Value();
+        Print(result);
+
+        Free(holder);
+        Free(b);
+        Free(a);
+        ret result;
+    }
+}

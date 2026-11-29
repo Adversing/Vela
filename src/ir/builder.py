@@ -4,7 +4,7 @@ from src.parser.ast_nodes import *
 from src.ir.instructions import IROp, IRInstr
 from src.ir.virtual_register import VirtualRegisterAllocator
 from src.semantic.types import (
-    VelaType, FloatType, IntType, PtrType_, BoolType, VoidType, ClassType,
+    VelaType, FloatType, IntType, PtrType_, VoidType, ClassType,
     U0, I8, U8, I16, U16, F16,
 )
 from src.semantic.type_checker import TypeChecker
@@ -29,14 +29,37 @@ class IRBuilder:
         self._current_class: ClassDecl | None = None
 
     def build(self, program: Program) -> dict[str, list[IRInstr]]:
-        for mod in program.modules:
+        modules = list(program.modules)
+        modules.extend(mod for mod in self._tc.imported_modules if mod not in modules)
+        for mod in modules:
             self._module_name = mod.name
             for node in mod.body:
                 if isinstance(node, FunctionDecl) and not node.is_skeleton:
                     self._build_function(node)
                 elif isinstance(node, ClassDecl):
                     self._build_class(node)
+        for name, declaration in self._tc.static_objects.items():
+            self._build_static_constructor(name, declaration)
         return self._func_ir
+
+    def _build_static_constructor(self, name: str, declaration: VarDecl) -> None:
+        init = declaration.initializer
+        self._current_func = f"__static_init_{name}"
+        self._current_class = None
+        self._locals = {}
+        self._local_types = {}
+        self._instrs = [IRInstr(op=IROp.LABEL, label=self._current_func)]
+        args = [self._build_expr(value) for _, value in init.kwargs]
+        obj = self._tmp()
+        self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=obj, label=name))
+        cls = self._tc.class_decls[init.class_name]
+        if cls.on_alloc is not None:
+            self._emit(IRInstr(op=IROp.PARAM, src1=obj, imm=0))
+            for index, value in enumerate(args, start=1):
+                self._emit(IRInstr(op=IROp.PARAM, src1=value, imm=index))
+            self._emit(IRInstr(op=IROp.CALL, label=f"{init.class_name}_OnAlloc", arg_count=len(args) + 1))
+        self._emit(IRInstr(op=IROp.RET))
+        self._func_ir[self._current_func] = self._instrs
 
     def _next_uid(self) -> int:
         self._uid += 1
@@ -145,7 +168,7 @@ class IRBuilder:
         if not (
             isinstance(inferred, PtrType_)
             and isinstance(inferred.inner, ClassType)
-            and inferred.inner.name == "Bool"
+            and inferred.inner.is_boolean
         ):
             return value_reg
         offset, ty = self._class_field_info("Bool", "value")
@@ -158,6 +181,8 @@ class IRBuilder:
     def _indexed_element_type(self, expr: IndexExpr) -> VelaType:
         obj_type = getattr(expr.obj, "inferred_type", None)
         if isinstance(obj_type, PtrType_):
+            if isinstance(obj_type.inner, ClassType):
+                return self._tc.class_types.get(obj_type.inner.name, obj_type.inner)
             return obj_type.inner
         return U8
 
@@ -192,15 +217,13 @@ class IRBuilder:
 
         self._emit(IRInstr(op=IROp.LABEL, label=mangled))
 
-        # if inside a class, inject implicit 'self'/'this' as first parameter
+        # if inside a class, inject implicit 'self' as first parameter
         param_offset = 0
         if cls_name is not None:
             self_vr = self._tmp()
             self._locals["self"] = self_vr
-            self._locals["this"] = self_vr  # alias for tag-generated code
             self_ty = self._tc.class_types.get(cls_name, ClassType(name=cls_name))
             self._local_types["self"] = PtrType_(self_ty)
-            self._local_types["this"] = PtrType_(self_ty)
             self._emit(IRInstr(op=IROp.MOV, dest=self_vr, src1="__arg0"))
             param_offset = 1
 
@@ -281,9 +304,7 @@ class IRBuilder:
 
     def _build_var_decl(self, stmt: VarDecl) -> None:
         vr = self._tmp()
-        self._locals[stmt.name] = vr
         ty = self._resolve_type(stmt.type_expr)
-        self._local_types[stmt.name] = ty
         if stmt.initializer:
             val = self._build_expr(stmt.initializer)
             # auto-box: if declared type is Ptr<ClassType> (e.g. `Int x = -42`)
@@ -303,6 +324,9 @@ class IRBuilder:
                 self._emit(IRInstr(op=IROp.MOV, dest=vr, src1=val))
         else:
             self._emit(IRInstr(op=IROp.CONST, dest=vr, imm=0))
+        # An initializer still sees the enclosing binding when the name shadows it.
+        self._locals[stmt.name] = vr
+        self._local_types[stmt.name] = ty
 
     def _build_assignment(self, stmt: Assignment) -> None:
         val_reg = self._build_expr(stmt.value)
@@ -424,14 +448,12 @@ class IRBuilder:
 
         self._build_condition(stmt.condition, else_label)
 
-        for s in stmt.then_body:
-            self._build_stmt(s)
+        self._build_scoped_statements(stmt.then_body)
         if stmt.else_body:
             self._emit(IRInstr(op=IROp.BRANCH, label=end_label))
 
         self._emit(IRInstr(op=IROp.LABEL, label=else_label))
-        for s in stmt.else_body:
-            self._build_stmt(s)
+        self._build_scoped_statements(stmt.else_body)
         if stmt.else_body:
             self._emit(IRInstr(op=IROp.LABEL, label=end_label))
 
@@ -471,11 +493,20 @@ class IRBuilder:
         self._emit(IRInstr(op=IROp.LABEL, label=cond_label))
         self._build_condition(stmt.condition, end_label)
 
-        for s in stmt.body:
-            self._build_stmt(s)
+        self._build_scoped_statements(stmt.body)
 
         self._emit(IRInstr(op=IROp.BRANCH, label=cond_label))
         self._emit(IRInstr(op=IROp.LABEL, label=end_label))
+
+    def _build_scoped_statements(self, statements: list[Stmt]) -> None:
+        saved_locals = dict(self._locals)
+        saved_local_types = dict(self._local_types)
+        try:
+            for statement in statements:
+                self._build_stmt(statement)
+        finally:
+            self._locals = saved_locals
+            self._local_types = saved_local_types
 
     def _build_condition(self, expr: Expr, false_label: str) -> None:
         """Emit CMP + conditional branch for a boolean expression."""
@@ -514,7 +545,7 @@ class IRBuilder:
         # If the expression is a Bool class instance, load .value field
         inferred = getattr(expr, 'inferred_type', None)
         if (isinstance(inferred, PtrType_) and isinstance(inferred.inner, ClassType)
-                and inferred.inner.name == "Bool"):
+                and inferred.inner.is_boolean):
             val = self._bool_value_reg(expr, val)
         zero = self._tmp()
         self._emit(IRInstr(op=IROp.CONST, dest=zero, imm=0))
@@ -544,7 +575,7 @@ class IRBuilder:
         self._emit(IRInstr(op=IROp.LABEL, label=skip))
 
     def _build_logical_value(self, expr: BinaryExpr) -> str:
-        """Build short-circuiting logical expression and materialize 0/1."""
+        """Select source-defined canonical objects, preserving short circuiting."""
         result = self._tmp()
         uid = self._next_uid()
         false_label = f"__logic_{uid}_false"
@@ -554,20 +585,20 @@ class IRBuilder:
         if expr.op == "&&":
             self._build_condition(expr.left, false_label)
             self._build_condition(expr.right, false_label)
-            self._emit(IRInstr(op=IROp.CONST, dest=result, imm=1))
+            self._emit_boolean_address(result, "true")
             self._emit(IRInstr(op=IROp.BRANCH, label=end_label))
             self._emit(IRInstr(op=IROp.LABEL, label=false_label))
-            self._emit(IRInstr(op=IROp.CONST, dest=result, imm=0))
+            self._emit_boolean_address(result, "false")
             self._emit(IRInstr(op=IROp.LABEL, label=end_label))
             return result
 
         self._build_condition_true(expr.left, true_label)
         self._build_condition(expr.right, false_label)
         self._emit(IRInstr(op=IROp.LABEL, label=true_label))
-        self._emit(IRInstr(op=IROp.CONST, dest=result, imm=1))
+        self._emit_boolean_address(result, "true")
         self._emit(IRInstr(op=IROp.BRANCH, label=end_label))
         self._emit(IRInstr(op=IROp.LABEL, label=false_label))
-        self._emit(IRInstr(op=IROp.CONST, dest=result, imm=0))
+        self._emit_boolean_address(result, "false")
         self._emit(IRInstr(op=IROp.LABEL, label=end_label))
         return result
 
@@ -578,6 +609,17 @@ class IRBuilder:
         self._emit(IRInstr(op=IROp.CONST, dest=zero, imm=0))
         self._emit(IRInstr(op=IROp.CMP, src1=ptr, src2=zero))
         self._emit(IRInstr(op=IROp.BRANCH_EQ, label=end_label))
+        if self._tc.static_objects:
+            begin = self._tmp()
+            end = self._tmp()
+            heap_label = f"__free_heap_{self._next_uid()}"
+            self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=begin, label="__static_region_begin"))
+            self._emit(IRInstr(op=IROp.CMP, src1=ptr, src2=begin))
+            self._emit(IRInstr(op=IROp.BRANCH_LO, label=heap_label))
+            self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=end, label="__static_region_end"))
+            self._emit(IRInstr(op=IROp.CMP, src1=ptr, src2=end))
+            self._emit(IRInstr(op=IROp.BRANCH_LO, label=end_label))
+            self._emit(IRInstr(op=IROp.LABEL, label=heap_label))
 
         cls_name = self._free_class_name(stmt.expr)
         onfree_label = None
@@ -636,6 +678,8 @@ class IRBuilder:
         if ty is not None:
             addr = self._tmp()
             self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=addr, label=name))
+            if name in self._tc.static_objects:
+                return addr
             return self._emit_load_from_addr(addr, ty)
         return name
 
@@ -675,10 +719,6 @@ class IRBuilder:
             r = self._tmp()
             self._emit(IRInstr(op=IROp.CONST, dest=r, imm=ord(expr.value)))
             return r
-        if isinstance(expr, BoolLiteral):
-            r = self._tmp()
-            self._emit(IRInstr(op=IROp.CONST, dest=r, imm=1 if expr.value else 0))
-            return r
         if isinstance(expr, NullLiteral):
             r = self._tmp()
             self._emit(IRInstr(op=IROp.CONST, dest=r, imm=0))
@@ -694,6 +734,8 @@ class IRBuilder:
             ty = self._require_global_type(expr.name)
             addr = self._tmp()
             self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=addr, label=expr.name))
+            if getattr(expr, "is_static_object", False):
+                return addr
             return self._emit_load_from_addr(addr, ty)
 
         if isinstance(expr, BinaryExpr):
@@ -851,12 +893,18 @@ class IRBuilder:
             op=self._comparison_branch(op, unsigned=unsigned, invert=False),
             label=true_label,
         ))
-        self._emit(IRInstr(op=IROp.CONST, dest=dest, imm=0))
+        self._emit_boolean_address(dest, "false")
         self._emit(IRInstr(op=IROp.BRANCH, label=end_label))
         self._emit(IRInstr(op=IROp.LABEL, label=true_label))
-        self._emit(IRInstr(op=IROp.CONST, dest=dest, imm=1))
+        self._emit_boolean_address(dest, "true")
         self._emit(IRInstr(op=IROp.LABEL, label=end_label))
         return dest
+
+    def _emit_boolean_address(self, dest: str, name: str) -> None:
+        declaration = self._tc.boolean_declarations.get(name)
+        if declaration is None:
+            raise CodeGenError("boolean value requires canonical stdlib static object declarations")
+        self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=dest, label=declaration.name))
 
     def _build_unary(self, expr: UnaryExpr) -> str:
         if expr.op in ("post++", "post--"):
@@ -898,6 +946,10 @@ class IRBuilder:
     def _build_address_of(self, expr: AddressOfExpr) -> str:
         operand = expr.operand
         if isinstance(operand, IdentifierExpr):
+            if operand.name in self._locals:
+                raise CodeGenError(
+                    f"cannot take address of local or parameter '{operand.name}'"
+                )
             if self._is_field_of_current_class(operand.name):
                 self_reg = self._locals["self"]
                 offset = self._field_offset_by_name(operand.name)
@@ -961,13 +1013,30 @@ class IRBuilder:
         self._emit(IRInstr(op=IROp.CALL, dest=r, label=func_name, arg_count=len(args)))
         return r
 
+    def _build_class_receiver(self, expr: Expr) -> str:
+        """Materialize an object's address, never a copy of its class layout.
+
+        A concrete class lvalue can be used as a method receiver after `*` or
+        indexing. Loading it as an ordinary value would pass the object's
+        vtable word as `self`. This address conversion belongs only to receiver
+        contexts; primitive dereferences and pointer-to-reference loads retain
+        their normal value semantics.
+        """
+        if isinstance(getattr(expr, "inferred_type", None), ClassType):
+            if isinstance(expr, DerefExpr):
+                return self._build_expr(expr.operand)
+            if isinstance(expr, IndexExpr):
+                return self._build_index_addr(expr)
+            raise CodeGenError("a concrete class receiver requires an addressable object")
+        return self._build_expr(expr)
+
     def _build_method_call(self, expr: MethodCallExpr) -> str:
-        obj_reg = self._build_expr(expr.obj)
+        obj_reg = self._build_class_receiver(expr.obj)
         args = [self._build_expr(a) for a in expr.args]
 
         obj_type = getattr(expr.obj, 'inferred_type', None)
 
-        # pass 'this' as first arg
+        # pass receiver as implicit self arg
         self._emit(IRInstr(op=IROp.PARAM, src1=obj_reg, imm=0))
         for i, a in enumerate(args):
             self._emit(IRInstr(op=IROp.PARAM, src1=a, imm=i + 1))
@@ -1102,9 +1171,12 @@ class IRBuilder:
         self._emit(IRInstr(op=IROp.STORE_16, src1=vt_addr, src2=obj))
         cls = self._tc.class_decls.get(expr.class_name)
         if cls is not None and cls.on_alloc is not None:
+            # Argument expressions can allocate or call methods themselves.
+            # Finish those calls before setting up the constructor's receiver
+            # and parameters; a nested call consumes its own PARAM window.
+            args = [self._build_expr(value) for _, value in expr.kwargs]
             self._emit(IRInstr(op=IROp.PARAM, src1=obj, imm=0))
-            for i, (_, val) in enumerate(expr.kwargs):
-                v = self._build_expr(val)
+            for i, v in enumerate(args):
                 self._emit(IRInstr(op=IROp.PARAM, src1=v, imm=i + 1))
             self._emit(IRInstr(op=IROp.CALL,
                                label=f"{expr.class_name}_OnAlloc",
@@ -1121,7 +1193,7 @@ class IRBuilder:
     def _build_multi_dispatch(self, expr: MultiDispatchExpr) -> str:
         arg_regs = [self._build_expr(arg) for arg in expr.args]
         for target in expr.targets:
-            obj = self._build_expr(target)
+            obj = self._build_class_receiver(target)
             self._emit(IRInstr(op=IROp.PARAM, src1=obj, imm=0))
             for i, arg in enumerate(arg_regs):
                 self._emit(IRInstr(op=IROp.PARAM, src1=arg, imm=i + 1))

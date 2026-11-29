@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import re
 
+from src.optimizer.asm_comments import comment_free_lines
+
 # 3-operand instructions whose operand2 can be an immediate Vimm
 _IMM_3OP = frozenset({
     'ADD', 'SUB', 'AND', 'ORR', 'EOR', 'RSB',
@@ -23,7 +25,7 @@ _COND_INVERT = {
     'VS': 'VC', 'VC': 'VS',
 }
 
-_ALL_CONDS = frozenset(_COND_INVERT.keys()) | frozenset({'AL'})
+_ALL_CONDS = frozenset(_COND_INVERT.keys()) | frozenset({'AL', 'NV'})
 
 _KNOWN_MNEMONICS = frozenset({
     'MOV', 'MVN', 'ADD', 'SUB', 'RSB', 'ADC', 'SBC', 'RSC',
@@ -69,7 +71,8 @@ def _is_conditional_mnemonic(op: str) -> bool:
     return False
 
 
-def peephole_optimize(lines: list[str]) -> list[str]:
+def peephole_optimize(lines: list[str], *, generated_labels: set[str] | None = None,
+                      protected_labels: set[str] | None = None) -> list[str]:
     """Run peephole passes on *lines* until a fixpoint is reached."""
     changed = True
     while changed:
@@ -80,7 +83,7 @@ def peephole_optimize(lines: list[str]) -> list[str]:
         changed = len(lines) != n
 
     prev = len(lines)
-    lines = _conditional_execution(lines)
+    lines = _conditional_execution(lines, generated_labels, protected_labels)
 
     if len(lines) != prev:
         changed = True
@@ -96,7 +99,11 @@ def peephole_optimize(lines: list[str]) -> list[str]:
 
 def _eliminate_self_mov(lines: list[str]) -> list[str]:
     out: list[str] = []
-    for line in lines:
+    code_lines = comment_free_lines(lines)
+    for line, code_line in zip(lines, code_lines, strict=True):
+        if not code_line.strip():
+            out.append(line)
+            continue
         m = re.match(r'^\s+MOV(\w*)\s+(R\d+),\s*(R\d+)\s*$', line)
         if m:
             suffix = m.group(1)
@@ -109,10 +116,13 @@ def _eliminate_self_mov(lines: list[str]) -> list[str]:
 
 def _fold_immediates(lines: list[str]) -> list[str]:
     result = list(lines)
+    code_lines = comment_free_lines(result)
     to_remove: set[int] = set()
 
     for i in range(len(result) - 1):
         if i in to_remove:
+            continue
+        if not code_lines[i].strip():
             continue
 
         # match: MOV Rx, Vimm  (only unconditional MOV: conditional MOVs are semantic)
@@ -123,7 +133,7 @@ def _fold_immediates(lines: list[str]) -> list[str]:
         if rx not in _GP_REGS:
             continue
 
-        j = _next_live(result, i + 1, to_remove)
+        j = _next_live(code_lines, i + 1, to_remove)
         if j is None:
             continue
 
@@ -135,6 +145,7 @@ def _fold_immediates(lines: list[str]) -> list[str]:
             indent, op, rd, rn, rz = m3.groups()
             if _base_mnemonic(op) in _IMM_3OP and rz == rx and rn != rx:
                 result[j] = f"{indent}{op} {rd}, {rn}, {vimm}"
+                code_lines[j] = result[j]
                 folded = True
 
         # 2-operand comparison: CMP Rn, Rx  ->  CMP Rn, Vimm
@@ -144,9 +155,10 @@ def _fold_immediates(lines: list[str]) -> list[str]:
                 indent, op, rn, rz = m2.groups()
                 if _base_mnemonic(op) in _IMM_2OP and rz == rx:
                     result[j] = f"{indent}{op} {rn}, {vimm}"
+                    code_lines[j] = result[j]
                     folded = True
 
-        if folded and _is_dead_after(result, j, rx, to_remove):
+        if folded and _is_dead_after(code_lines, j, rx, to_remove):
             to_remove.add(i)
 
     return [l for idx, l in enumerate(result) if idx not in to_remove]
@@ -154,10 +166,13 @@ def _fold_immediates(lines: list[str]) -> list[str]:
 
 def _collapse_mov_chains(lines: list[str]) -> list[str]:
     result = list(lines)
+    code_lines = comment_free_lines(result)
     to_remove: set[int] = set()
 
     for i in range(len(result) - 1):
         if i in to_remove:
+            continue
+        if not code_lines[i].strip():
             continue
 
         # match: MOV Rx, <src>  (register, immediate, or label - but not [mem])
@@ -170,7 +185,7 @@ def _collapse_mov_chains(lines: list[str]) -> list[str]:
         if src.startswith('['):
             continue  # memory load - don't collapse
 
-        j = _next_live(result, i + 1, to_remove)
+        j = _next_live(code_lines, i + 1, to_remove)
         if j is None:
             continue
 
@@ -184,14 +199,16 @@ def _collapse_mov_chains(lines: list[str]) -> list[str]:
 
         # replace the second MOV with MOV Ry, src
         result[j] = f"{indent2}MOV {ry}, {src}"
+        code_lines[j] = result[j]
 
         # remove the first MOV if Rx is dead afterwards
-        if _is_dead_after(result, j, rx, to_remove):
+        if _is_dead_after(code_lines, j, rx, to_remove):
             to_remove.add(i)
 
     return [l for idx, l in enumerate(result) if idx not in to_remove]
 
-def _conditional_execution(lines: list[str]) -> list[str]:
+def _conditional_execution(lines: list[str], generated_labels: set[str] | None = None,
+                           protected_labels: set[str] | None = None) -> list[str]:
     """Replace branch-over patterns with predicated (conditional) instructions.
 
     Exploits the DE1 ISA's ARM-style per-instruction condition field to
@@ -202,7 +219,7 @@ def _conditional_execution(lines: list[str]) -> list[str]:
     lines = _cond_diamond(lines)        # if-else / bool materialisation
     lines = _cond_if_only(lines)        # if-then (no else)
     lines = _collapse_to_maxmin(lines)  # CMP+MOVcond -> MAX / MIN
-    lines = _remove_orphan_labels(lines)
+    lines = _remove_orphan_labels(lines, generated_labels, protected_labels)
     return lines
 
 
@@ -221,36 +238,37 @@ def _is_predicatable(stripped: str) -> bool:
     return m is not None and m.group(1) in _PREDICATABLE
 
 
-def _predicate_line(line: str, cond: str) -> str:
+def _predicate_line(line: str, cond: str, code_line: str | None = None) -> str:
     """Append condition suffix to mnemonic in *line*."""
-    m = re.match(r'^(\s+)(\w+)([ \t]+.*)$', line)
+    code_line = code_line if code_line is not None else comment_free_lines([line])[0]
+    m = re.match(r'^(\s+)(\w+)([ \t]+.*)$', code_line)
     if m:
-        indent, mnem, rest = m.groups()
-        return f"{indent}{mnem}{cond}{rest}"
+        start, end = m.span(2)
+        return f"{line[:start]}{m.group(2)}{cond}{line[end:]}"
     return line
 
 
-def _skip_blanks(lines: list[str], start: int) -> int:
+def _skip_blanks(code_lines: list[str], start: int) -> int:
     """Return index of next non-blank, non-comment line."""
     i = start
-    while i < len(lines):
-        s = lines[i].strip()
-        if s and not s.startswith('#'):
+    while i < len(code_lines):
+        s = code_lines[i].strip()
+        if s:
             return i
         i += 1
     return i
 
 
-def _collect_predicatable(lines: list[str], start: int, limit: int):
+def _collect_predicatable(code_lines: list[str], start: int, limit: int):
     """Collect up to *limit* consecutive predicatable instruction indices.
 
     Returns ``(list_of_indices, next_scan_index)``.
     """
     indices: list[int] = []
     i = start
-    while i < len(lines) and len(indices) < limit:
-        s = lines[i].strip()
-        if not s or s.startswith('#'):
+    while i < len(code_lines) and len(indices) < limit:
+        s = code_lines[i].strip()
+        if not s:
             i += 1
             continue
         if _is_label_line(s) or not _is_predicatable(s):
@@ -260,14 +278,18 @@ def _collect_predicatable(lines: list[str], start: int, limit: int):
     return indices, i
 
 
-def _count_label_refs(lines: list[str]) -> dict[str, int]:
+def _count_label_refs(code_lines: list[str]) -> dict[str, int]:
     """Count how many times each label is referenced (excluding definitions)."""
     _NOT_LABEL = re.compile(r'^(R\d+|V\d+|SP|PC|LR|ASR|LSL|LSR|ROR)$')
     refs: dict[str, int] = {}
-    for line in lines:
+    for line in code_lines:
         stripped = line.strip()
-        if not stripped or stripped.startswith('#') or _is_label_line(stripped):
+        if not stripped or _is_label_line(stripped):
             continue
+        # Data declarations and quoted strings do not reference code labels.
+        if re.match(r'^[A-Za-z_]\w*\s*(?:=|:)', stripped):
+            continue
+        stripped = re.sub(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*' ''', '', stripped, flags=re.VERBOSE)
         tokens = re.findall(r'\b([A-Za-z_]\w*)\b', stripped)
         for tok in tokens[1:]:
             if not _NOT_LABEL.match(tok):
@@ -286,21 +308,22 @@ def _cond_diamond(lines: list[str]) -> list[str]:
         <body2>
         skip:
     """
-    label_refs = _count_label_refs(lines)
+    code_lines = comment_free_lines(lines)
+    label_refs = _count_label_refs(code_lines)
     result: list[str] = []
     i = 0
     while i < len(lines):
-        stripped = lines[i].strip()
+        stripped = code_lines[i].strip()
         bc = _extract_branch_cond(stripped) if not _is_label_line(stripped) else None
         if bc:
-            match = _try_diamond(lines, i, bc, label_refs)
+            match = _try_diamond(code_lines, i, bc, label_refs)
             if match:
                 cond, body1_idx, body2_idx, end_i = match
                 inv = _COND_INVERT[cond]
                 for idx in body1_idx:
-                    result.append(_predicate_line(lines[idx], inv))
+                    result.append(_predicate_line(lines[idx], inv, code_lines[idx]))
                 for idx in body2_idx:
-                    result.append(_predicate_line(lines[idx], cond))
+                    result.append(_predicate_line(lines[idx], cond, code_lines[idx]))
                 i = end_i
                 continue
         result.append(lines[i])
@@ -308,7 +331,7 @@ def _cond_diamond(lines: list[str]) -> list[str]:
     return result
 
 
-def _try_diamond(lines, bi, bc, label_refs):
+def _try_diamond(code_lines, bi, bc, label_refs):
     """Match ``Bcond target; body1; B skip; target:; body2; skip:``
 
     Returns (cond, body1_indices, body2_indices, next_i) or None.
@@ -316,31 +339,31 @@ def _try_diamond(lines, bi, bc, label_refs):
     """
     cond, target = bc
 
-    body1, ni = _collect_predicatable(lines, bi + 1, _MAX_PREDICATED)
+    body1, ni = _collect_predicatable(code_lines, bi + 1, _MAX_PREDICATED)
     if not body1:
         return None
 
     # unconditional B skip_label
-    j = _skip_blanks(lines, ni)
-    if j >= len(lines):
+    j = _skip_blanks(code_lines, ni)
+    if j >= len(code_lines):
         return None
-    m = re.match(r'^B\s+(\S+)$', lines[j].strip())
+    m = re.match(r'^B\s+(\S+)$', code_lines[j].strip())
     if not m:
         return None
     skip = m.group(1)
 
     # target_label:
-    k = _skip_blanks(lines, j + 1)
-    if k >= len(lines) or lines[k].strip() != f"{target}:":
+    k = _skip_blanks(code_lines, j + 1)
+    if k >= len(code_lines) or code_lines[k].strip() != f"{target}:":
         return None
 
-    body2, nk = _collect_predicatable(lines, k + 1, _MAX_PREDICATED)
+    body2, nk = _collect_predicatable(code_lines, k + 1, _MAX_PREDICATED)
     if not body2:
         return None
 
     # skip_label:
-    e = _skip_blanks(lines, nk)
-    if e >= len(lines) or lines[e].strip() != f"{skip}:":
+    e = _skip_blanks(code_lines, nk)
+    if e >= len(code_lines) or code_lines[e].strip() != f"{skip}:":
         return None
 
     # both labels must be single-use (only referenced from this pattern)
@@ -360,16 +383,17 @@ def _cond_if_only(lines: list[str]) -> list[str]:
         target:
     """
     result: list[str] = []
+    code_lines = comment_free_lines(lines)
     i = 0
     while i < len(lines):
-        stripped = lines[i].strip()
+        stripped = code_lines[i].strip()
         bc = _extract_branch_cond(stripped) if not _is_label_line(stripped) else None
         if bc:
-            match = _try_if_only(lines, i, bc)
+            match = _try_if_only(code_lines, i, bc)
             if match:
                 inv_cond, body_idx, resume_i = match
                 for idx in body_idx:
-                    result.append(_predicate_line(lines[idx], inv_cond))
+                    result.append(_predicate_line(lines[idx], inv_cond, code_lines[idx]))
                 i = resume_i   # label is not consumed; next iteration keeps it
                 continue
         result.append(lines[i])
@@ -377,19 +401,19 @@ def _cond_if_only(lines: list[str]) -> list[str]:
     return result
 
 
-def _try_if_only(lines, bi, bc):
+def _try_if_only(code_lines, bi, bc):
     """Match Bcond target; body; target: (label preserved).
 
     Returns (inverted_cond, body_indices, label_line_index) or None.
     """
     cond, target = bc
 
-    body, ni = _collect_predicatable(lines, bi + 1, _MAX_PREDICATED)
+    body, ni = _collect_predicatable(code_lines, bi + 1, _MAX_PREDICATED)
     if not body:
         return None
 
-    j = _skip_blanks(lines, ni)
-    if j >= len(lines) or lines[j].strip() != f"{target}:":
+    j = _skip_blanks(code_lines, ni)
+    if j >= len(code_lines) or code_lines[j].strip() != f"{target}:":
         return None
 
     return _COND_INVERT[cond], body, j
@@ -399,14 +423,18 @@ _LOW_CONDS  = frozenset({'LT', 'LE'})
 
 
 def _collapse_to_maxmin(lines: list[str]) -> list[str]:
-    """Collapse ``CMP Ra, Rb; MOVcond1 Rd, Ra; MOVcond2 Rd, Rb`` → MAX/MIN."""
+    """Replace complementary selections with MAX/MIN, preserving CMP flags."""
     result: list[str] = []
+    code_lines = comment_free_lines(lines)
     i = 0
     while i < len(lines):
         if i + 2 < len(lines):
-            r = _try_maxmin(lines, i)
+            r = _try_maxmin(lines, code_lines, i)
             if r:
                 instr_line, consumed = r
+                # Native MAX/MIN do not set CPSR. A later conditional ASM
+                # instruction can still observe this comparison, so retain it.
+                result.append(lines[i])
                 result.append(instr_line)
                 i += consumed
                 continue
@@ -415,11 +443,14 @@ def _collapse_to_maxmin(lines: list[str]) -> list[str]:
     return result
 
 
-def _try_maxmin(lines, i):
+def _try_maxmin(lines, code_lines, i):
     """Try to match CMP + 2x conditional MOV -> MAX / MIN.
 
     Returns (replacement_line, lines_consumed) or None.
     """
+    if any(not code_lines[index].strip() for index in range(i, i + 3)):
+        return None
+
     s0 = lines[i].strip()
     m_cmp = re.match(r'^CMP\s+(\S+),\s*(\S+)$', s0)
     if not m_cmp:
@@ -462,27 +493,35 @@ def _try_maxmin(lines, i):
     return None
 
 
-def _remove_orphan_labels(lines: list[str]) -> list[str]:
-    """Remove compiler-generated labels (__...) that are never referenced."""
-    refs = _count_label_refs(lines)
+def _remove_orphan_labels(lines: list[str], generated_labels: set[str] | None = None,
+                          protected_labels: set[str] | None = None) -> list[str]:
+    """Only the emitter can identify owned locals; spellings prove no ownership."""
+    generated_labels = generated_labels or set()
+    protected_labels = protected_labels or set()
+    code_lines = comment_free_lines(lines)
+    refs = _count_label_refs(code_lines)
     out: list[str] = []
-    for line in lines:
-        stripped = line.strip()
+    for line, code_line in zip(lines, code_lines, strict=True):
+        stripped = code_line.strip()
         if _is_label_line(stripped):
             name = stripped[:-1]
-            if name.startswith('__') and refs.get(name, 0) == 0:
+            if (
+                name in generated_labels
+                and name not in protected_labels
+                and refs.get(name, 0) == 0
+            ):
                 continue
         out.append(line)
     return out
 
 
-def _next_live(lines: list[str], start: int, to_remove: set[int]) -> int | None:
+def _next_live(code_lines: list[str], start: int, to_remove: set[int]) -> int | None:
     """Return the index of the next instruction line (skipping blanks/comments/removed)."""
-    for k in range(start, len(lines)):
+    for k in range(start, len(code_lines)):
         if k in to_remove:
             continue
-        stripped = lines[k].strip()
-        if not stripped or stripped.startswith('#'):
+        stripped = code_lines[k].strip()
+        if not stripped:
             continue
         # don't cross labels
         if _is_label_line(stripped):
@@ -495,14 +534,14 @@ def _is_label_line(stripped: str) -> bool:
     return bool(re.match(r'^[A-Za-z_]\w*:\s*$', stripped))
 
 
-def _is_dead_after(lines: list[str], after_idx: int, reg: str,
+def _is_dead_after(code_lines: list[str], after_idx: int, reg: str,
                    to_remove: set[int]) -> bool:
     """Return True if *reg* is not read from *after_idx+1* to end-of-basic-block."""
-    for k in range(after_idx + 1, len(lines)):
+    for k in range(after_idx + 1, len(code_lines)):
         if k in to_remove:
             continue
-        stripped = lines[k].strip()
-        if not stripped or stripped.startswith('#'):
+        stripped = code_lines[k].strip()
+        if not stripped:
             continue
 
         # label -> new BB entry point; reg might be live from a jump.
@@ -512,24 +551,15 @@ def _is_dead_after(lines: list[str], after_idx: int, reg: str,
         m = re.match(r'^(\w+)', stripped)
         if not m:
             continue
-        op = m.group(1)
+        op = m.group(1).upper()
 
-        # unconditional branch; control goes to a potentially distant label
-        # where *reg* may still be live.  Be conservative.
-        if re.match(r'^B\s+\w+$', stripped):
+        # A fallthrough overwrite proves nothing about the taken path. Calls
+        # may consume argument registers before clobbering them, and PC writes
+        # may be arbitrary jumps rather than returns. Without successor/ABI
+        # liveness, every control transfer ends this local proof.
+        if (_base_mnemonic(op) in {'B', 'BL'}
+                or re.match(r'^\w+\s+(?:PC|R15)\b', stripped, re.IGNORECASE)):
             return False
-
-        # return - end of function.
-        if 'MOV PC' in stripped:
-            return True
-
-        # BL clobbers caller-saved registers.
-        if _base_mnemonic(op) == 'BL':
-            if reg in ('R0', 'R1', 'R2', 'R3', 'R12'):
-                return True
-            # callee-saved survive a call; keep scanning.
-
-        # conditional branches: conservatively continue scanning fallthrough.
 
         if _asm_reads_reg(stripped, reg):
             return False

@@ -1,7 +1,9 @@
 from src.ir.instructions import IROp, IRInstr
 from src.optimizer.constant_folder import constant_fold
-from src.optimizer.dead_code import eliminate_dead_code
+from src.optimizer.asm_comments import comment_free_lines, mask_de1_comments
+from src.optimizer.dead_code import _asm_read_regs, eliminate_dead_code
 from src.optimizer.escape_analysis import escape_analyze
+from src.optimizer.peephole import peephole_optimize
 from src.optimizer.strength_reduction import strength_reduce
 
 
@@ -123,6 +125,98 @@ def test_dead_code_preserves_inline_asm_input_register_setup():
     ])
 
     assert any(instr.op == IROp.MOV and instr.dest == "R0" for instr in result)
+
+
+def test_de1_comment_masking_preserves_strings_and_multiline_shape():
+    lines = [
+        'message = "literal // and /* markers */ plus # data"',
+        "MOV R0, V1 /* begin",
+        "R9 is comment text",
+        "end */ ADD R1, R0, V2 // R8 is also comment text",
+    ]
+
+    masked = comment_free_lines(lines)
+
+    assert masked[0] == lines[0]
+    assert masked[1].rstrip().endswith("MOV R0, V1")
+    assert not masked[2].strip()
+    assert masked[3].rstrip().endswith("ADD R1, R0, V2")
+    assert len(masked) == len(lines)
+    assert all(len(actual) == len(original) for actual, original in zip(masked, lines))
+    assert peephole_optimize(lines[:1]) == lines[:1]
+
+
+def test_de1_comment_masking_resets_quotes_at_crlf_and_honors_escapes():
+    source = (
+        'broken = "unterminated\r\n'
+        '// R9 is a comment on the next line\r\n'
+        "escaped = '\\\\' // R8 is also a comment\r\n"
+        'MOV R0, V1'
+    )
+
+    masked = mask_de1_comments(source)
+    masked_lines = masked.splitlines()
+
+    assert masked_lines[0] == 'broken = "unterminated'
+    assert not masked_lines[1].strip()
+    assert masked_lines[2].rstrip() == "escaped = '\\\\'"
+    assert masked_lines[3] == "MOV R0, V1"
+    assert len(masked) == len(source)
+
+
+def test_inline_asm_register_scan_uses_de1_comments_not_hash_comments():
+    assert _asm_read_regs("ADD R1, R0, R2 // R9") == {"R0", "R2"}
+    assert _asm_read_regs("ADD R1, R0, R2 /* R8 */") == {"R0", "R2"}
+    assert _asm_read_regs("ADD R1, R0, R2 # R9") == {"R0", "R2", "R9"}
+
+
+def test_dead_code_register_liveness_ignores_multiline_comment_payload():
+    result = eliminate_dead_code([
+        IRInstr(op=IROp.CONST, dest="value", imm=7),
+        IRInstr(op=IROp.MOV, dest="R9", src1="value"),
+        IRInstr(
+            op=IROp.ASM_INLINE,
+            asm_lines=["/* R9 appears only", "inside the comment */ MOV R0, V0"],
+        ),
+        IRInstr(op=IROp.RET),
+    ])
+
+    assert not any(instr.op == IROp.MOV and instr.dest == "R9" for instr in result)
+
+
+def test_peephole_skips_multiline_de1_comments_but_not_hash_lines():
+    with_block_comment = peephole_optimize([
+        "    BGE done",
+        "    /* explanation",
+        "       across lines */",
+        "    MOV R0, V1",
+        "done:",
+    ])
+    with_hash = peephole_optimize([
+        "    BGE done",
+        "    # legacy comment syntax is code to the optimizer",
+        "    MOV R0, V1",
+        "done:",
+    ])
+
+    assert any(line.strip() == "MOVLT R0, V1" for line in with_block_comment)
+    assert any(line.lstrip().startswith("#") for line in with_hash)
+    assert not any(line.strip() == "MOVLT R0, V1" for line in with_hash)
+
+
+def test_peephole_preserves_hash_prefixed_shift_amounts_as_code():
+    lines = [
+        "    BGE done",
+        "    LSL R0, R1, #5",
+        "    ADD R2, R2, R3 LSR #V2",
+        "done:",
+    ]
+
+    result = peephole_optimize(lines)
+
+    assert any("#5" in line for line in result)
+    assert any("#V2" in line for line in result)
+    assert any(line.strip().startswith("LSLLT ") for line in result)
 
 
 def test_constant_fold_forgets_physical_registers_across_inline_asm():

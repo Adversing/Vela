@@ -1,11 +1,58 @@
+/*@docs
+Provides the boxed signed-integer type `Int`.
+
+Import it with `import stdlib::types::{int};`.
+*/
 module int {
+    import stdlib::types::{bool};
+
+    /*@docs
+    Wraps one `I16` value and provides non-mutating signed arithmetic,
+    comparison, range, and number-theory helpers.
+
+    Predicate methods return shared static `Bool` objects. Results live for the
+    program lifetime; no allocation or `Free` is required.
+
+    ```vela
+    module app {
+        import stdlib::types::{int, bool};
+
+        I16 main() {
+            Int number = Init<Int>(val: -12);
+            Bool negative = number.IsNegative();
+            I16 result = negative.ToInt();
+            Free(number);
+            ret result;
+        }
+    }
+    ```
+    */
     class Int {
+        /*@docs
+        Stores the wrapped signed 16-bit value.
+
+        The `get` tag provides the generated `I16 GetValue()` accessor.
+        */
         [[get, visible]] I16 value;
 
+        /*@docs
+        Initializes the wrapper with `val`.
+
+        - `val`: the `I16` value to store in `value`.
+
+        Mutates `value` and returns no value.
+        */
         OnAlloc(I16 val) {
             value = val;
         }
 
+        /*@docs
+        Returns the signed absolute value of `value` as `I16`.
+
+        The minimum `I16` value cannot be represented as a positive `I16`, so
+        its absolute value wraps and remains the minimum value. Does not mutate
+        `value`.
+        */
         I16 Abs() {
             I16 result = 0;
             ASM(
@@ -17,90 +64,207 @@ module int {
             ret result;
         }
 
+        /*@docs
+        Returns `0 - value` as `I16` without modifying `value`.
+
+        Fixed-width overflow wraps; negating the minimum `I16` value therefore
+        returns that same value.
+        */
         I16 Negate() {
             ret 0 - value;
         }
 
-        I8 IsPositive() {
+        /*@docs
+        Returns a shared static `Bool` that is true when `value` is greater
+        than zero, otherwise false.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsPositive() {
             if (value > 0) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 IsNegative() {
+        /*@docs
+        Returns a shared static `Bool` that is true when `value` is less than
+        zero, otherwise false.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsNegative() {
             if (value < 0) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 IsZero() {
+        /*@docs
+        Returns a shared static `Bool` that is true when `value` equals zero,
+        otherwise false.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsZero() {
             if (value == 0) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
+        /*@docs
+        Adds `other` to the wrapped value and returns the `I16` result.
+
+        - `other`: the right-hand addend.
+
+        The operation uses fixed-width `I16` arithmetic and does not mutate
+        `value`.
+        */
         I16 Add(I16 other) {
             ret value + other;
         }
 
+        /*@docs
+        Subtracts `other` from the wrapped value and returns the `I16` result.
+
+        - `other`: the value to subtract.
+
+        The operation uses fixed-width `I16` arithmetic and does not mutate
+        `value`.
+        */
         I16 Sub(I16 other) {
             ret value - other;
         }
 
+        /*@docs
+        Multiplies the wrapped value by `other` and returns the `I16` result.
+
+        - `other`: the right-hand factor.
+
+        Products are truncated to `I16`; `value` is not modified.
+        */
         I16 Mul(I16 other) {
             ret value * other;
         }
 
+        /*@docs
+        Divides the wrapped value by `other` and returns the signed `I16`
+        quotient, truncated toward zero.
+
+        - `other`: the divisor.
+
+        A zero divisor returns `0`. Fixed-width overflow wraps, and `value` is
+        not modified.
+        */
         I16 Div(I16 other) {
             ret value / other;
         }
 
+        /*@docs
+        Returns the signed `I16` remainder of `value / other`.
+
+        - `other`: the divisor used to compute the remainder.
+
+        The quotient is truncated toward zero, so a nonzero remainder has the
+        dividend's sign. A zero divisor returns `0`. Does not mutate `value`.
+        */
         I16 Mod(I16 other) {
             ret value % other;
         }
 
+        /*@docs
+        Returns `value * value` as `I16` without modifying `value`.
+
+        The product is truncated to the fixed-width result.
+        */
         I16 Square() {
             ret value * value;
         }
 
-        I8 IsEven() {
+        /*@docs
+        Returns a shared static `Bool` that is true when `value` is divisible
+        by two, otherwise false.
+
+        This also classifies negative even values correctly.
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsEven() {
             if (value % 2 == 0) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 IsOdd() {
+        /*@docs
+        Returns a shared static `Bool` that is true when `value` has a
+        nonzero remainder after division by two, otherwise false.
+
+        This also classifies negative odd values correctly.
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool IsOdd() {
             if (value % 2 != 0) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 Equals(I16 other) {
+        /*@docs
+        Compares the wrapped value with `other` for equality.
+
+        - `other`: the `I16` value to compare.
+        - Returns: a shared static `Bool` that is true when equal, otherwise
+          false.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool Equals(I16 other) {
             if (value == other) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 LessThan(I16 other) {
+        /*@docs
+        Performs a signed comparison with `other`.
+
+        - `other`: the `I16` comparison operand.
+        - Returns: a shared static `Bool` that is true when `value < other`,
+          otherwise false.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool LessThan(I16 other) {
             if (value < other) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
-        I8 GreaterThan(I16 other) {
+        /*@docs
+        Performs a signed comparison with `other`.
+
+        - `other`: the `I16` comparison operand.
+        - Returns: a shared static `Bool` that is true when `value > other`,
+          otherwise false.
+
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool GreaterThan(I16 other) {
             if (value > other) {
-                ret 1;
+                ret true;
             }
-            ret 0;
+            ret false;
         }
 
+        /*@docs
+        Orders the wrapped value relative to `other` using signed comparison.
+
+        - `other`: the `I16` value to compare.
+        - Returns: `-1` when `value` is smaller, `1` when it is larger, or `0`
+          when the values are equal.
+        */
         I16 Compare(I16 other) {
             if (value < other) {
                 ret 0 - 1;
@@ -111,6 +275,16 @@ module int {
             ret 0;
         }
 
+        /*@docs
+        Subtracts the smaller operand from the larger and returns the `I16`
+        result.
+
+        - `other`: the second signed operand.
+
+        The subtraction uses fixed-width arithmetic, so a mathematical
+        difference above the positive `I16` range wraps. Does not mutate
+        `value`.
+        */
         I16 AbsDiff(I16 other) {
             if (value > other) {
                 ret value - other;
@@ -118,6 +292,13 @@ module int {
             ret other - value;
         }
 
+        /*@docs
+        Returns the smaller of `value` and `other` under signed `I16` ordering.
+
+        - `other`: the second candidate value.
+
+        Does not mutate `value`.
+        */
         I16 MinWith(I16 other) {
             I16 result = 0;
             ASM(
@@ -130,6 +311,13 @@ module int {
             ret result;
         }
 
+        /*@docs
+        Returns the larger of `value` and `other` under signed `I16` ordering.
+
+        - `other`: the second candidate value.
+
+        Does not mutate `value`.
+        */
         I16 MaxWith(I16 other) {
             I16 result = 0;
             ASM(
@@ -142,6 +330,17 @@ module int {
             ret result;
         }
 
+        /*@docs
+        Constrains `value` to the inclusive bounds `lo` and `hi`.
+
+        - `lo`: value returned when `value < lo`.
+        - `hi`: value returned when `value > hi`.
+        - Returns: `lo`, `hi`, or the unchanged wrapped value according to
+          those comparisons.
+
+        The bounds are not reordered or validated; the lower-bound check runs
+        first when `lo > hi`. Does not mutate `value`.
+        */
         I16 Clamp(I16 lo, I16 hi) {
             if (value < lo) {
                 ret lo;
@@ -152,16 +351,39 @@ module int {
             ret value;
         }
 
-        I8 Between(I16 lo, I16 hi) {
+        /*@docs
+        Tests whether `value` lies in the inclusive interval from `lo` to `hi`.
+
+        - `lo`: inclusive lower bound.
+        - `hi`: inclusive upper bound.
+        - Returns: a shared static `Bool` that is true when `value >= lo` and
+          `value <= hi`, otherwise false.
+
+        Reversed bounds produce false. Does not mutate `value`.
+        The shared static result needs no allocation or `Free`.
+        */
+        Bool Between(I16 lo, I16 hi) {
             if (value < lo) {
-                ret 0;
+                ret false;
             }
             if (value > hi) {
-                ret 0;
+                ret false;
             }
-            ret 1;
+            ret true;
         }
 
+        /*@docs
+        Computes the greatest common divisor of `value` and `other` with the
+        Euclidean algorithm and returns it as `I16`.
+
+        - `other`: the second integer.
+
+        Negative operands are negated before iteration, and `GcdWith(0)`
+        returns the magnitude of `value`; two zero operands return `0`. The
+        minimum `I16` value cannot be made positive in fixed-width arithmetic,
+        so results involving that edge retain the implementation's wrapped
+        semantics. Does not mutate `value`.
+        */
         I16 GcdWith(I16 other) {
             I16 a = value;
             I16 b = other;

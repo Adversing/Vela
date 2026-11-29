@@ -1,15 +1,70 @@
+/*@docs
+Defines the implicit root class and default object lifecycle used by Vela.
+
+The compiler loads this module automatically when a parentless class requires
+the `Storeable` base class.
+*/
 module storeable {
+    /*@docs
+    Supplies every parentless class with default initialization, deallocation, and
+    object-introspection behavior.
+
+    Vela adds `Storeable` as an implicit base; source classes must not extend it
+    explicitly. Its address helpers expose the current object reference as an
+    `I16` bit pattern without allocating or modifying an object.
+
+    ```vela
+    module example {
+        class Cell {
+            I16 value;
+
+            OnAlloc(I16 initial) {
+                value = initial;
+            }
+        }
+
+        I16 main() {
+            Cell cell = Init<Cell>(initial: 7);
+            I16 bytes = cell.GetSize();
+            Free(cell);
+            ret bytes;
+        }
+    }
+    ```
+    */
     class Storeable {
+        /*@docs
+        Performs the default zero-argument object initialization.
+
+        This lifecycle hook has no side effects.
+        */
         OnAlloc() {}
+
+        /*@docs
+        Releases the current object's heap allocation.
+
+        `Free` resolves this hook for classes that do not provide their own
+        non-empty `OnFree` implementation. A heap object reference is invalid
+        once the hook returns. `Free` skips lifecycle hooks entirely for static
+        object storage, including the canonical `true` and `false` objects;
+        freeing those objects is a safe no-op.
+        */
         OnFree {
-            Ptr<U0> raw = Cast<Ptr<U0>>(this);
+            Ptr<U0> raw = Cast<Ptr<U0>>(self);
             Free(raw);
         }
 
+        /*@docs
+        Returns the current object's instance size in bytes as an `I16`.
+
+        The size is read from the object's vtable and includes its vtable
+        pointer plus inherited and locally declared fields. It does not include
+        the heap allocator's block header.
+        */
         I16 GetSize() {
             I16 result = 0;
             ASM(
-                [[in]] R0 = this;
+                [[in]] R0 = self;
                 [[out]] R0 = result;
             ) {
                 MOVM R1, [R0]
@@ -18,20 +73,33 @@ module storeable {
             ret result;
         }
 
+        /*@docs
+        Returns the current object's raw address encoded as an `I16`.
+
+        The object is not copied or modified. Cast the value explicitly before
+        using it as a pointer.
+        */
         I16 Pointer() {
             I16 result = 0;
             ASM(
-                [[in]] R0 = this;
+                [[in]] R0 = self;
                 [[out]] R0 = result;
             ) {
             }
             ret result;
         }
 
+        /*@docs
+        Returns the current object reference encoded as an `I16`.
+
+        This method returns the same numeric object address as `Pointer()`. It
+        does not allocate, create, or copy another object, and it does not
+        modify the current instance.
+        */
         I16 Reference() {
             I16 result = 0;
             ASM(
-                [[in]] R0 = this;
+                [[in]] R0 = self;
                 [[out]] R0 = result;
             ) {
             }

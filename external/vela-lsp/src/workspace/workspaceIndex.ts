@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, relative as pathRelative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -5,10 +6,14 @@ import { Position } from "vscode-languageserver/node";
 import { Lexer } from "../vela/lexer.js";
 import {
   AnalysisResult,
+  DeclNode,
+  FunctionDeclNode,
   ImportDeclNode,
   ModuleDeclNode,
   ParseResult,
   TokenKind,
+  TypeExprNode,
+  VarDeclNode,
   VelaDiagnostic,
   VelaReference,
   VelaSymbol,
@@ -18,10 +23,12 @@ import {
 } from "../vela/model.js";
 import { parseVela } from "../vela/parser.js";
 import { SemanticEnvironment, analyzeVela } from "../vela/semantic.js";
+import { moduleNeedsCanonicalBool } from "../vela/booleanSemantics.js";
 
 export interface VelaSettings {
   projectRoot?: string;
   stdlibPath?: string;
+  pythonPath?: string;
   requireMainDiagnostic: "off" | "currentFile" | "workspaceEntry";
   workspaceEntry?: string;
   diagnosticsMode: "openFiles" | "workspace";
@@ -77,112 +84,210 @@ export interface WorkspaceIndexConfigureOptions {
   useRepoRootFallback?: boolean;
 }
 
+export interface OpenDocumentUpdateOptions {
+  allowVersionRegression?: boolean;
+}
+
+export interface WorkspaceIndexError {
+  path: string;
+  operation: "readDirectory" | "readFile" | "stat" | "parse" | "analyze";
+  message: string;
+}
+
+export interface WorkspaceIndexResult {
+  files: number;
+  errors: WorkspaceIndexError[];
+}
+
 export class WorkspaceIndex {
   private readonly files = new Map<string, FileState>();
   private readonly pathToUri = new Map<string, string>();
   private readonly moduleToUri = new Map<ModuleDeclNode, string>();
+  private readonly importToUri = new WeakMap<ImportDeclNode, string>();
   private readonly importedPathToUris = new Map<string, Set<string>>();
   private readonly wildcardImportDirToUris = new Map<string, Set<string>>();
   private readonly importDependenciesByUri = new Map<string, ImportDependencySet>();
   private readonly symbolsById = new Map<string, VelaSymbol>();
+  private readonly symbolContributionsById = new Map<string, Map<string, VelaSymbol>>();
   private readonly symbolIdsByUri = new Map<string, Set<string>>();
   private readonly referencesBySymbolId = new Map<string, VelaReference[]>();
   private readonly referenceSymbolIdsByUri = new Map<string, Set<string>>();
+  private readonly sourceFingerprintsByUri = new Map<string, string>();
+  private readonly interfaceFingerprintsByUri = new Map<string, string>();
+  private readonly outwardDependencyFingerprintsByUri = new Map<string, string>();
+  private readonly analysisFingerprintsByUri = new Map<string, string>();
+  private readonly analyzedSurfaceFingerprintsByUri = new Map<string, string>();
+  private readonly closureFingerprintCache = new Map<string, string>();
+  private readonly outwardClosureFingerprintCache = new Map<string, string>();
   private workspaceFolders: string[] = [];
   private settings: VelaSettings = DEFAULT_SETTINGS;
-  private stdlibDocs = "";
   private repoRoot: string;
   private projectRootPath: string;
   private useRepoRootFallback = true;
+  private semanticConfigurationFingerprint = "";
+  private indexingErrors: WorkspaceIndexError[] | undefined;
 
   constructor(private readonly serverRoot: string) {
     this.repoRoot = resolve(serverRoot, "..", "..");
     this.projectRootPath = this.repoRoot;
-    this.loadStdlibDocs();
   }
 
   configure(workspaceFolders: string[], settings: Partial<VelaSettings>, options: WorkspaceIndexConfigureOptions = {}): void {
-    this.workspaceFolders = workspaceFolders.map((folder) => normalize(folder));
+    this.workspaceFolders = uniquePaths(workspaceFolders);
     this.useRepoRootFallback = options.useRepoRootFallback ?? true;
     this.settings = mergeSettings(DEFAULT_SETTINGS, settings);
     this.repoRoot = this.findRepoRoot();
     this.projectRootPath = this.settings.projectRoot
       ? this.resolveSettingPath(this.settings.projectRoot)
       : (this.workspaceFolders[0] ?? this.repoRoot);
-    this.loadStdlibDocs();
+    const nextConfigurationFingerprint = fingerprint([
+      this.workspaceFolders,
+      this.useRepoRootFallback,
+      this.projectRootPath,
+      this.settings.stdlibPath,
+      this.settings.requireMainDiagnostic,
+      this.settings.workspaceEntry,
+    ]);
+    if (nextConfigurationFingerprint !== this.semanticConfigurationFingerprint) {
+      this.semanticConfigurationFingerprint = nextConfigurationFingerprint;
+      this.closureFingerprintCache.clear();
+      this.outwardClosureFingerprintCache.clear();
+    }
+    for (const state of this.files.values()) {
+      const defaultLibrary = this.isDefaultLibraryPath(state.path);
+      if (state.defaultLibrary !== defaultLibrary) {
+        state.defaultLibrary = defaultLibrary;
+        this.interfaceFingerprintsByUri.set(state.uri, semanticInterfaceFingerprint(state));
+        this.outwardDependencyFingerprintsByUri.set(state.uri, outwardDependencyInterfaceFingerprint(state));
+        this.closureFingerprintCache.clear();
+        this.outwardClosureFingerprintCache.clear();
+      }
+    }
     this.rebuildImportDependencyMappings();
   }
 
-  indexWorkspace(): void {
-    const paths = new Set<string>();
-    for (const root of this.workspaceRoots()) {
-      if (existsSync(root)) {
-        for (const file of collectVelaFiles(root)) {
-          paths.add(file);
+  indexWorkspace(): WorkspaceIndexResult {
+    const errors: WorkspaceIndexError[] = [];
+    this.indexingErrors = errors;
+    const paths = new Map<string, string>();
+    try {
+      for (const root of this.workspaceRoots()) {
+        if (existsSync(root)) {
+          for (const file of collectVelaFiles(root, { ignorePackagedExtensionAssets: true, errors })) {
+            paths.set(pathKey(file), file);
+          }
         }
       }
-    }
-    const stdlibRoot = this.stdlibDirectory();
-    if (existsSync(stdlibRoot)) {
-      for (const file of collectVelaFiles(stdlibRoot)) {
-        paths.add(file);
+      const stdlibRoot = this.stdlibDirectory();
+      if (existsSync(stdlibRoot)) {
+        for (const file of collectVelaFiles(stdlibRoot, { errors })) {
+          paths.set(pathKey(file), file);
+        }
       }
-    }
-    this.pruneClosedFilesOutside(paths);
-    for (const file of paths) {
-      const uri = pathToFileURL(file).toString();
-      if (!this.files.has(uri)) {
-        this.parseDiskFile(file, false);
+      this.pruneClosedFilesOutside(new Set(paths.keys()));
+      for (const file of paths.values()) {
+        const existingUri = this.pathToUri.get(pathKey(file));
+        const existing = existingUri ? this.files.get(existingUri) : undefined;
+        if (existing?.open) {
+          continue;
+        }
+        let refreshed: FileState | undefined;
+        try {
+          refreshed = this.parseDiskFile(file, false);
+        } catch (error) {
+          errors.push(indexError(file, "parse", error));
+          if (existingUri) {
+            this.removeFile(existingUri, false);
+          }
+          continue;
+        }
+        if (!refreshed && existingUri) {
+          // Enumeration and stat/read are separate operations. If the file
+          // disappears or becomes unreadable between them, never retain the
+          // previous closed snapshot as if it were current.
+          this.removeFile(existingUri, false);
+        }
       }
-    }
-    for (const uri of [...this.files.keys()]) {
-      this.analyzeFile(uri);
+      this.removeClosedFilesLostDuringIndex(errors);
+      for (const uri of [...this.files.keys()]) {
+        try {
+          this.analyzeFile(uri);
+        } catch (error) {
+          const state = this.files.get(uri);
+          errors.push(indexError(state?.path ?? uri, "analyze", error));
+        }
+      }
+      // A file or directory can disappear while analysis is running, after
+      // the pre-analysis reconciliation. Reconcile once more before exposing
+      // the new snapshot so a closed file is never returned solely because it
+      // survived the earlier stat.
+      const importersOfLateRemovals = this.removeClosedFilesLostDuringIndex(errors);
+      this.analyzeAffectedFiles(importersOfLateRemovals, true);
+      return { files: this.files.size, errors: [...errors] };
+    } finally {
+      this.indexingErrors = undefined;
     }
   }
 
-  updateOpenDocument(uri: string, text: string, version?: number): FileState {
+  updateOpenDocument(uri: string, text: string, version?: number, options: OpenDocumentUpdateOptions = {}): FileState {
     const path = uriToPath(uri);
-    const state = this.parseText(uri, path, text, true, version);
-    this.files.set(uri, state);
-    this.pathToUri.set(normalize(path), uri);
-    this.analyzeAffectedFiles([uri]);
-    return this.files.get(uri)!;
+    const canonicalUri = this.fileUriForPath(path);
+    const existing = this.files.get(canonicalUri);
+    if (existing?.open && !options.allowVersionRegression && !isAuthoritativeVersion(version, existing.version)) {
+      return existing;
+    }
+    const state = this.parseText(canonicalUri, path, text, true, version);
+    this.files.set(canonicalUri, state);
+    this.pathToUri.set(pathKey(path), canonicalUri);
+    this.analyzeAffectedFiles([canonicalUri], true);
+    return this.files.get(canonicalUri)!;
   }
 
   closeDocument(uri: string): void {
-    const state = this.files.get(uri);
+    const canonicalUri = this.canonicalUri(uri);
+    const state = this.files.get(canonicalUri);
     if (state) {
       state.open = false;
-      if (existsSync(state.path)) {
+      if (!this.isIndexedPath(state.path)) {
+        this.removeFile(canonicalUri);
+      } else if (existsSync(state.path)) {
         this.refreshDiskFile(state.path);
       } else {
-        this.removeFile(uri);
+        this.removeFile(canonicalUri);
       }
     }
   }
 
   removeFile(uri: string, reanalyze = true): void {
-    const state = this.files.get(uri);
+    const canonicalUri = this.canonicalUri(uri);
+    const state = this.files.get(canonicalUri);
     const dependents = state && reanalyze ? this.importerUrisFor(state) : [];
     if (state) {
-      this.pathToUri.delete(normalize(state.path));
+      this.pathToUri.delete(pathKey(state.path));
     }
-    this.removeModuleMappings(uri);
-    this.removeImportDependencyMappings(uri);
-    this.removeAnalysisMappings(uri);
-    this.files.delete(uri);
+    this.removeModuleMappings(canonicalUri);
+    this.removeImportDependencyMappings(canonicalUri);
+    this.removeAnalysisMappings(canonicalUri);
+    this.files.delete(canonicalUri);
+    this.sourceFingerprintsByUri.delete(canonicalUri);
+    this.interfaceFingerprintsByUri.delete(canonicalUri);
+    this.outwardDependencyFingerprintsByUri.delete(canonicalUri);
+    this.analysisFingerprintsByUri.delete(canonicalUri);
+    this.analyzedSurfaceFingerprintsByUri.delete(canonicalUri);
+    this.closureFingerprintCache.clear();
+    this.outwardClosureFingerprintCache.clear();
     if (reanalyze) {
       this.analyzeAffectedFiles(dependents);
     }
   }
 
   get(uri: string): FileState | undefined {
-    return this.files.get(uri);
+    return this.files.get(this.canonicalUri(uri));
   }
 
   ensureFileByPath(path: string): FileState | undefined {
     const normalized = normalize(path);
-    const existingUri = this.pathToUri.get(normalized);
+    const existingUri = this.pathToUri.get(pathKey(normalized));
     if (existingUri) {
       return this.files.get(existingUri);
     }
@@ -194,7 +299,7 @@ export class WorkspaceIndex {
 
   refreshDiskFile(path: string): FileState | undefined {
     const normalized = normalize(path);
-    const existingUri = this.pathToUri.get(normalized);
+    const existingUri = this.pathToUri.get(pathKey(normalized));
     const existing = existingUri ? this.files.get(existingUri) : undefined;
     if (existing?.open) {
       return existing;
@@ -206,7 +311,13 @@ export class WorkspaceIndex {
       return undefined;
     }
     const refreshed = this.parseDiskFile(normalized, false);
-    this.analyzeAffectedFiles([refreshed.uri]);
+    if (!refreshed) {
+      if (existingUri) {
+        this.removeFile(existingUri);
+      }
+      return undefined;
+    }
+    this.analyzeAffectedFiles([refreshed.uri], true);
     return this.files.get(refreshed.uri);
   }
 
@@ -215,7 +326,8 @@ export class WorkspaceIndex {
   }
 
   diagnostics(uri: string): VelaDiagnostic[] {
-    return this.files.get(uri)?.analysis.diagnostics ?? this.files.get(uri)?.parse.diagnostics ?? [];
+    const canonicalUri = this.canonicalUri(uri);
+    return this.files.get(canonicalUri)?.analysis.diagnostics ?? this.files.get(canonicalUri)?.parse.diagnostics ?? [];
   }
 
   lspDiagnostics(uri: string) {
@@ -227,27 +339,27 @@ export class WorkspaceIndex {
   }
 
   visibleSymbols(uri: string): VelaSymbol[] {
-    const state = this.files.get(uri);
+    const state = this.files.get(this.canonicalUri(uri));
     if (!state) {
       return this.allSymbols().filter((symbol) => symbol.defaultLibrary);
     }
-    const local = state.analysis.symbols;
-    const defaults = this.allSymbols().filter((symbol) => symbol.defaultLibrary && !local.some((item) => item.id === symbol.id));
-    return [...state.analysis.visibleSymbols, ...local, ...defaults];
+    const visible = state.analysis.visibleSymbols;
+    const defaults = this.allSymbols().filter((symbol) => symbol.defaultLibrary && !visible.some((item) => item.id === symbol.id));
+    return [...visible, ...defaults];
   }
 
   findSymbolAt(uri: string, position: Position, options: { includeEnclosing?: boolean } = {}): VelaSymbol | undefined {
-    const state = this.files.get(uri);
+    const state = this.files.get(this.canonicalUri(uri));
     if (!state) {
       return undefined;
     }
     const offset = lspPositionToOffset(state.text, position);
-    const ref = state.analysis.references.find((item) => containsOffset(item.range, offset));
+    const ref = state.analysis.references.find((item) => item.uri === state.uri && containsOffset(item.range, offset));
     if (ref) {
       return this.symbolById(ref.symbolId);
     }
     const symbolAtSelection = state.analysis.symbols
-      .filter((symbol) => containsOffset(symbol.selectionRange, offset))
+      .filter((symbol) => symbol.uri === state.uri && containsOffset(symbol.selectionRange, offset))
       .sort((left, right) => (left.selectionRange.end.offset - left.selectionRange.start.offset) - (right.selectionRange.end.offset - right.selectionRange.start.offset))[0];
     if (symbolAtSelection) {
       return symbolAtSelection;
@@ -256,7 +368,7 @@ export class WorkspaceIndex {
       return undefined;
     }
     return state.analysis.symbols
-      .filter((symbol) => containsOffset(symbol.range, offset))
+      .filter((symbol) => symbol.uri === state.uri && containsOffset(symbol.range, offset))
       .sort((left, right) => (left.range.end.offset - left.range.start.offset) - (right.range.end.offset - right.range.start.offset))[0];
   }
 
@@ -275,16 +387,16 @@ export class WorkspaceIndex {
   }
 
   tokenAt(uri: string, position: Position) {
-    const state = this.files.get(uri);
+    const state = this.files.get(this.canonicalUri(uri));
     if (!state) {
       return undefined;
     }
     const offset = lspPositionToOffset(state.text, position);
-    return state.parse.allTokens.find((token) => token.range.start.offset <= offset && offset <= token.range.end.offset && token.kind !== TokenKind.Eof);
+    return state.parse.allTokens.find((token) => containsOffset(token.range, offset) && token.kind !== TokenKind.Eof);
   }
 
-  moduleForImport(imp: ImportDeclNode, moduleName: string): FileState | undefined {
-    for (const path of this.importCandidatePaths(imp.package, moduleName)) {
+  moduleForImport(imp: ImportDeclNode, moduleName: string, fromUri = this.importToUri.get(imp)): FileState | undefined {
+    for (const path of this.importCandidatePaths(imp.package, moduleName, fromUri)) {
       const state = this.ensureFileByPath(path);
       if (state) {
         return state;
@@ -296,7 +408,7 @@ export class WorkspaceIndex {
   filesForImport(imp: ImportDeclNode): FileState[] {
     const files: FileState[] = [];
     const seen = new Set<string>();
-    for (const module of this.resolveImport(imp)) {
+    for (const module of this.resolveImport(imp, this.importToUri.get(imp))) {
       const uri = this.moduleToUri.get(module);
       const state = uri ? this.files.get(uri) : undefined;
       if (state && !seen.has(state.uri)) {
@@ -314,10 +426,16 @@ export class WorkspaceIndex {
       for (const segment of packagePrefix) {
         base = join(base, segment);
       }
-      if (!existsSync(base) || !statSync(base).isDirectory()) {
+      if (!this.isDirectory(base)) {
         continue;
       }
-      for (const entry of readdirSync(base, { withFileTypes: true })) {
+      let entries;
+      try {
+        entries = readdirSync(base, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
         if (entry.isDirectory() && kind !== "module") {
           result.add(entry.name);
         } else if (entry.isFile() && entry.name.endsWith(".vl") && kind !== "directory") {
@@ -333,11 +451,16 @@ export class WorkspaceIndex {
       if (!state.defaultLibrary) {
         continue;
       }
-      const symbol = state.analysis.symbols.find((candidate) => candidate.name === name && ["function", "class", "type", "alias", "global"].includes(candidate.kind));
+      const importedModuleName = state.parse.program.modules[0]?.name;
+      const symbol = state.analysis.symbols.find((candidate) =>
+        candidate.name === name
+        && candidate.uri === state.uri
+        && candidate.moduleName === importedModuleName
+        && ["function", "class", "type", "alias", "global"].includes(candidate.kind));
       if (!symbol) {
         continue;
       }
-      const rel = relativePath(this.repoRoot, state.path).replaceAll("\\", "/");
+      const rel = relativePath(dirname(this.stdlibDirectory()), state.path).replaceAll("\\", "/");
       const parts = rel.replace(/\.vl$/, "").split("/");
       if (parts[0] !== "stdlib") {
         continue;
@@ -361,8 +484,9 @@ export class WorkspaceIndex {
   workspaceImportsForSymbol(name: string, requesterUri?: string): ImportDeclNode[] {
     const imports: ImportDeclNode[] = [];
     const seen = new Set<string>();
+    const canonicalRequesterUri = requesterUri ? this.canonicalUri(requesterUri) : undefined;
     for (const state of this.files.values()) {
-      if (state.defaultLibrary || state.uri === requesterUri) {
+      if (state.defaultLibrary || state.uri === canonicalRequesterUri) {
         continue;
       }
       const importedModuleName = state.parse.program.modules[0]?.name;
@@ -401,6 +525,27 @@ export class WorkspaceIndex {
     return this.projectRootPath;
   }
 
+  projectRootForUri(uri: string): string {
+    if (this.settings.projectRoot) {
+      return this.projectRootPath;
+    }
+    let path: string;
+    try {
+      path = normalize(uriToPath(this.canonicalUri(uri)));
+    } catch {
+      return this.projectRootPath;
+    }
+    return [...this.workspaceFolders]
+      .sort((left, right) => right.length - left.length)
+      .find((root) => isPathInside(root, path))
+      ?? this.projectRootPath;
+  }
+
+  projectRootsForUri(uri: string): string[] {
+    const owner = this.projectRootForUri(uri);
+    return [owner, ...this.workspaceRoots().filter((root) => pathKey(root) !== pathKey(owner))];
+  }
+
   stdlibDirectory(): string {
     if (this.settings.stdlibPath) {
       const configured = this.resolveSettingPath(this.settings.stdlibPath, this.projectRootPath);
@@ -413,7 +558,7 @@ export class WorkspaceIndex {
   }
 
   importPathForUri(uri: string): { package: string[]; moduleName: string } | undefined {
-    const path = uriToPath(uri);
+    const path = uriToPath(this.canonicalUri(uri));
     if (!path.toLowerCase().endsWith(".vl")) {
       return undefined;
     }
@@ -432,7 +577,7 @@ export class WorkspaceIndex {
   }
 
   stdlibVirtualUriForUri(uri: string): string | undefined {
-    const state = this.files.get(uri);
+    const state = this.files.get(this.canonicalUri(uri));
     if (!state?.defaultLibrary) {
       return undefined;
     }
@@ -460,10 +605,25 @@ export class WorkspaceIndex {
     }
     const stdlib = normalize(this.stdlibDirectory());
     const path = normalize(join(stdlib, ...segments));
-    if (!path.toLowerCase().endsWith(".vl") || (path !== stdlib && !path.startsWith(`${stdlib}${sep}`))) {
+    if (!path.toLowerCase().endsWith(".vl") || !isPathInside(stdlib, path)) {
       return undefined;
     }
     return path;
+  }
+
+  canonicalUri(uri: string): string {
+    const stdlibPath = this.stdlibPathFromVirtualUri(uri);
+    if (stdlibPath) {
+      return this.fileUriForPath(stdlibPath);
+    }
+    if (!isFileUri(uri)) {
+      return uri;
+    }
+    try {
+      return this.fileUriForPath(uriToPath(uri));
+    } catch {
+      return uri;
+    }
   }
 
   settingsSnapshot(): VelaSettings {
@@ -482,24 +642,77 @@ export class WorkspaceIndex {
     }));
   }
 
-  private parseDiskFile(path: string, open: boolean): FileState {
-    const text = readFileSync(path, "utf8");
-    const uri = pathToFileURL(path).toString();
-    const state = this.parseText(uri, path, text, open);
+  private parseDiskFile(path: string, open: boolean): FileState | undefined {
+    const normalized = normalize(path);
+    let stats: ReturnType<typeof statSync>;
+    try {
+      stats = statSync(normalized);
+    } catch (error) {
+      this.indexingErrors?.push(indexError(normalized, "stat", error));
+      return undefined;
+    }
+    if (!stats.isFile()) {
+      this.indexingErrors?.push(indexError(normalized, "stat", new Error("path is not a regular file")));
+      return undefined;
+    }
+    let text: string;
+    try {
+      text = readFileSync(normalized, "utf8");
+    } catch (error) {
+      this.indexingErrors?.push(indexError(normalized, "readFile", error));
+      return undefined;
+    }
+    let finalStats: ReturnType<typeof statSync>;
+    try {
+      finalStats = statSync(normalized);
+    } catch (error) {
+      this.indexingErrors?.push(indexError(normalized, "stat", error));
+      return undefined;
+    }
+    if (!finalStats.isFile()) {
+      this.indexingErrors?.push(indexError(normalized, "stat", new Error("path stopped being a regular file while reading")));
+      return undefined;
+    }
+    if (finalStats.size !== stats.size || finalStats.mtimeMs !== stats.mtimeMs) {
+      this.indexingErrors?.push(indexError(normalized, "stat", new Error("file changed while reading")));
+      return undefined;
+    }
+    const existingUri = this.pathToUri.get(pathKey(normalized));
+    const existing = existingUri ? this.files.get(existingUri) : undefined;
+    if (existing && !open && !existing.open && existing.text === text) {
+      // The content now represents a disk snapshot, not an LSP document
+      // snapshot. A retained document version would make workspace/pull
+      // diagnostics claim that a closed file still has that client version.
+      existing.version = undefined;
+      return existing;
+    }
+    const uri = this.fileUriForPath(normalized);
+    const state = this.parseText(uri, normalized, text, open);
     this.files.set(uri, state);
-    this.pathToUri.set(normalize(path), uri);
+    this.pathToUri.set(pathKey(normalized), uri);
     return state;
+  }
+
+  private fileUriForPath(path: string): string {
+    const normalized = normalize(path);
+    return this.pathToUri.get(pathKey(normalized)) ?? pathToFileURL(normalized).toString();
   }
 
   private parseText(uri: string, path: string, text: string, open: boolean, version?: number): FileState {
     this.removeModuleMappings(uri);
     this.removeImportDependencyMappings(uri);
+    this.removeAnalysisMappings(uri);
+    // A fresh parse owns a fresh AnalysisResult object even when source bytes
+    // are unchanged. Do not let the old fingerprint skip repopulating it.
+    this.analysisFingerprintsByUri.delete(uri);
     const lexer = new Lexer(text, uri);
     const lexed = lexer.tokenize();
-    const parsed = parseVela(text, uri, lexed.tokens, lexed.diagnostics);
-    const parse: ParseResult = { ...parsed, allTokens: lexed.allTokens };
+    const parse = parseVela(text, uri, lexed.tokens, lexed.diagnostics, lexed.allTokens);
     for (const module of parse.program.modules) {
       this.moduleToUri.set(module, uri);
+      for (const imp of module.imports) {
+        this.importToUri.set(imp, uri);
+      }
     }
     const state: FileState = {
       uri,
@@ -519,14 +732,25 @@ export class WorkspaceIndex {
         callEdges: [],
       },
     };
+    const sourceFingerprint = fingerprint(text);
+    const interfaceFingerprint = semanticInterfaceFingerprint(state);
+    const outwardDependencyFingerprint = outwardDependencyInterfaceFingerprint(state);
+    const previousInterfaceFingerprint = this.interfaceFingerprintsByUri.get(uri);
+    const previousOutwardDependencyFingerprint = this.outwardDependencyFingerprintsByUri.get(uri);
+    this.sourceFingerprintsByUri.set(uri, sourceFingerprint);
+    this.interfaceFingerprintsByUri.set(uri, interfaceFingerprint);
+    this.outwardDependencyFingerprintsByUri.set(uri, outwardDependencyFingerprint);
+    if (previousInterfaceFingerprint !== interfaceFingerprint || previousOutwardDependencyFingerprint !== outwardDependencyFingerprint) {
+      this.closureFingerprintCache.clear();
+      this.outwardClosureFingerprintCache.clear();
+    }
     this.registerImportDependencyMappings(state);
     return state;
   }
 
   private pruneClosedFilesOutside(indexedPaths: Set<string>): void {
-    const normalizedIndexed = new Set([...indexedPaths].map((path) => normalize(path)));
     for (const [uri, state] of [...this.files]) {
-      if (!state.open && !normalizedIndexed.has(normalize(state.path))) {
+      if (!state.open && !indexedPaths.has(pathKey(state.path))) {
         this.removeFile(uri, false);
       }
     }
@@ -553,10 +777,10 @@ export class WorkspaceIndex {
     const dependencies = this.importDependenciesFor(state);
     this.importDependenciesByUri.set(state.uri, dependencies);
     for (const path of dependencies.paths) {
-      addToSetMap(this.importedPathToUris, path, state.uri);
+      addToSetMap(this.importedPathToUris, pathKey(path), state.uri);
     }
     for (const directory of dependencies.directories) {
-      addToSetMap(this.wildcardImportDirToUris, directory, state.uri);
+      addToSetMap(this.wildcardImportDirToUris, pathKey(directory), state.uri);
     }
   }
 
@@ -566,10 +790,10 @@ export class WorkspaceIndex {
       return;
     }
     for (const path of dependencies.paths) {
-      removeFromSetMap(this.importedPathToUris, path, uri);
+      removeFromSetMap(this.importedPathToUris, pathKey(path), uri);
     }
     for (const directory of dependencies.directories) {
-      removeFromSetMap(this.wildcardImportDirToUris, directory, uri);
+      removeFromSetMap(this.wildcardImportDirToUris, pathKey(directory), uri);
     }
     this.importDependenciesByUri.delete(uri);
   }
@@ -579,56 +803,76 @@ export class WorkspaceIndex {
     for (const module of state.parse.program.modules) {
       for (const imp of module.imports) {
         if (imp.wildcard || imp.modules.includes("*")) {
-          for (const directory of this.importPackageDirectories(imp.package)) {
+          for (const directory of this.importPackageDirectories(imp.package, state.uri)) {
             dependencies.directories.add(normalize(directory));
           }
         } else {
           for (const moduleName of imp.modules) {
-            for (const path of this.importCandidatePaths(imp.package, moduleName)) {
+            for (const path of this.importCandidatePaths(imp.package, moduleName, state.uri)) {
               dependencies.paths.add(normalize(path));
             }
           }
         }
       }
       if (this.moduleNeedsImplicitStoreable(module)) {
-        for (const path of this.importCandidatePaths(["stdlib", "core"], "storeable")) {
+        for (const path of this.importCandidatePaths(["stdlib", "core"], "storeable", state.uri)) {
           dependencies.paths.add(normalize(path));
         }
+      }
+      if (moduleNeedsCanonicalBool(module)) {
+        for (const path of this.importCandidatePaths(["stdlib", "types"], "bool", state.uri)) dependencies.paths.add(normalize(path));
       }
     }
     return dependencies;
   }
 
-  private analyzeFile(uri: string): void {
+  private analyzeFile(uri: string, force = false): boolean {
     const state = this.files.get(uri);
     if (!state) {
-      return;
+      return false;
     }
+    const closureFingerprint = this.semanticClosureFingerprint(uri);
+    const surfaceFingerprint = this.semanticOutwardFingerprint(uri);
+    const analysisFingerprint = fingerprint([
+      this.sourceFingerprintsByUri.get(uri) ?? fingerprint(state.text),
+      closureFingerprint,
+      this.semanticConfigurationFingerprint,
+      this.requireMainDiagnosticFor(state),
+    ]);
+    if (!force && this.analysisFingerprintsByUri.get(uri) === analysisFingerprint) {
+      return false;
+    }
+    const previousSurfaceFingerprint = this.analyzedSurfaceFingerprintsByUri.get(uri);
     this.removeAnalysisMappings(uri);
     const env: SemanticEnvironment = {
-      resolveImport: (imp) => this.resolveImport(imp),
+      resolveImport: (imp, fromUri) => this.resolveImport(imp, fromUri),
       moduleUri: (module) => this.moduleToUri.get(module),
       isDefaultLibraryUri: (candidateUri) => {
         const path = uriToPath(candidateUri);
         return this.isDefaultLibraryPath(path);
       },
-      documentationFor: (symbol) => this.documentationFor(symbol),
       requireMainDiagnostic: this.requireMainDiagnosticFor(state),
     };
     state.analysis = analyzeVela(state.parse, env);
     this.registerAnalysisMappings(state);
+    this.analysisFingerprintsByUri.set(uri, analysisFingerprint);
+    this.analyzedSurfaceFingerprintsByUri.set(uri, surfaceFingerprint);
+    return previousSurfaceFingerprint !== surfaceFingerprint;
   }
 
   private registerAnalysisMappings(state: FileState): void {
     const symbolIds = new Set<string>();
     for (const symbol of state.analysis.symbols) {
-      this.symbolsById.set(symbol.id, symbol);
+      const contributions = this.symbolContributionsById.get(symbol.id) ?? new Map<string, VelaSymbol>();
+      contributions.set(state.uri, symbol);
+      this.symbolContributionsById.set(symbol.id, contributions);
+      this.symbolsById.set(symbol.id, contributions.get(symbol.uri) ?? symbol);
       symbolIds.add(symbol.id);
     }
     this.symbolIdsByUri.set(state.uri, symbolIds);
 
     const referenceSymbolIds = new Set<string>();
-    for (const ref of state.analysis.references) {
+    for (const ref of state.analysis.references.filter((candidate) => candidate.uri === state.uri)) {
       const refs = this.referencesBySymbolId.get(ref.symbolId) ?? [];
       refs.push(ref);
       this.referencesBySymbolId.set(ref.symbolId, refs);
@@ -639,7 +883,17 @@ export class WorkspaceIndex {
 
   private removeAnalysisMappings(uri: string): void {
     for (const symbolId of this.symbolIdsByUri.get(uri) ?? []) {
-      this.symbolsById.delete(symbolId);
+      const contributions = this.symbolContributionsById.get(symbolId);
+      contributions?.delete(uri);
+      if (!contributions || contributions.size === 0) {
+        this.symbolContributionsById.delete(symbolId);
+        this.symbolsById.delete(symbolId);
+        continue;
+      }
+      const replacement = contributions.get(this.symbolsById.get(symbolId)?.uri ?? "") ?? contributions.values().next().value;
+      if (replacement) {
+        this.symbolsById.set(symbolId, replacement);
+      }
     }
     this.symbolIdsByUri.delete(uri);
 
@@ -660,8 +914,9 @@ export class WorkspaceIndex {
     }
   }
 
-  private analyzeAffectedFiles(changedUris: Iterable<string>): void {
+  private analyzeAffectedFiles(changedUris: Iterable<string>, forceChanged = false): void {
     const queue = [...new Set(changedUris)].filter((uri) => this.files.has(uri));
+    const forced = forceChanged ? new Set(queue) : new Set<string>();
     const seen = new Set<string>();
     for (let index = 0; index < queue.length; index++) {
       const uri = queue[index]!;
@@ -669,9 +924,9 @@ export class WorkspaceIndex {
         continue;
       }
       seen.add(uri);
-      this.analyzeFile(uri);
+      const surfaceChanged = this.analyzeFile(uri, forced.has(uri));
       const state = this.files.get(uri);
-      if (!state) {
+      if (!state || !surfaceChanged) {
         continue;
       }
       for (const importerUri of this.importerUrisFor(state)) {
@@ -682,9 +937,114 @@ export class WorkspaceIndex {
     }
   }
 
+  private semanticClosureFingerprint(uri: string): string {
+    const cached = this.closureFingerprintCache.get(uri);
+    if (cached) {
+      return cached;
+    }
+    const nodes = new Map<string, string>();
+    const edges = new Set<string>();
+    const visited = new Set<string>();
+    const visit = (candidateUri: string): void => {
+      if (visited.has(candidateUri)) {
+        return;
+      }
+      visited.add(candidateUri);
+      const state = this.files.get(candidateUri);
+      if (!state) {
+        return;
+      }
+      nodes.set(candidateUri, this.interfaceFingerprintsByUri.get(candidateUri) ?? semanticInterfaceFingerprint(state));
+      const dependencies = this.importDependenciesByUri.get(candidateUri);
+      for (const path of [...(dependencies?.paths ?? [])].sort()) {
+        const dependencyPathKey = pathKey(path);
+        const dependencyUri = this.pathToUri.get(dependencyPathKey);
+        edges.add(`${candidateUri}\0path\0${dependencyPathKey}\0${dependencyUri ?? "<missing>"}`);
+        if (dependencyUri) {
+          visit(dependencyUri);
+        }
+      }
+      for (const directory of [...(dependencies?.directories ?? [])].sort()) {
+        const directoryKey = pathKey(directory);
+        edges.add(`${candidateUri}\0directory\0${directoryKey}`);
+        const dependencyUris = [...this.files.values()]
+          .filter((dependency) => pathKey(dirname(dependency.path)) === directoryKey)
+          .map((dependency) => dependency.uri)
+          .sort();
+        for (const dependencyUri of dependencyUris) {
+          edges.add(`${candidateUri}\0wildcard\0${dependencyUri}`);
+          visit(dependencyUri);
+        }
+      }
+    };
+    visit(uri);
+    const result = fingerprint([
+      [...nodes].sort(([left], [right]) => left.localeCompare(right)),
+      [...edges].sort(),
+    ]);
+    this.closureFingerprintCache.set(uri, result);
+    return result;
+  }
+
+  private semanticOutwardFingerprint(uri: string): string {
+    const cached = this.outwardClosureFingerprintCache.get(uri);
+    if (cached) {
+      return cached;
+    }
+    const root = this.files.get(uri);
+    if (!root) {
+      return fingerprint([]);
+    }
+    const nodes = new Map<string, string>();
+    const edges = new Set<string>();
+    const visited = new Set<string>();
+    const visit = (candidateUri: string, includeRestrictedInterface: boolean): void => {
+      if (visited.has(candidateUri)) {
+        return;
+      }
+      visited.add(candidateUri);
+      const state = this.files.get(candidateUri);
+      if (!state) {
+        return;
+      }
+      if (includeRestrictedInterface) {
+        nodes.set(candidateUri, this.outwardDependencyFingerprintsByUri.get(candidateUri) ?? outwardDependencyInterfaceFingerprint(state));
+      }
+      const dependencies = this.importDependenciesByUri.get(candidateUri);
+      for (const path of [...(dependencies?.paths ?? [])].sort()) {
+        const dependencyPathKey = pathKey(path);
+        const dependencyUri = this.pathToUri.get(dependencyPathKey);
+        edges.add(`${candidateUri}\0path\0${dependencyPathKey}\0${dependencyUri ?? "<missing>"}`);
+        if (dependencyUri) {
+          visit(dependencyUri, true);
+        }
+      }
+      for (const directory of [...(dependencies?.directories ?? [])].sort()) {
+        const directoryKey = pathKey(directory);
+        edges.add(`${candidateUri}\0directory\0${directoryKey}`);
+        const dependencyUris = [...this.files.values()]
+          .filter((dependency) => pathKey(dirname(dependency.path)) === directoryKey)
+          .map((dependency) => dependency.uri)
+          .sort();
+        for (const dependencyUri of dependencyUris) {
+          edges.add(`${candidateUri}\0wildcard\0${dependencyUri}`);
+          visit(dependencyUri, true);
+        }
+      }
+    };
+    visit(uri, false);
+    const result = fingerprint([
+      this.interfaceFingerprintsByUri.get(uri) ?? semanticInterfaceFingerprint(root),
+      [...nodes].sort(([left], [right]) => left.localeCompare(right)),
+      [...edges].sort(),
+    ]);
+    this.outwardClosureFingerprintCache.set(uri, result);
+    return result;
+  }
+
   private importerUrisFor(target: FileState): string[] {
-    const targetPath = normalize(target.path);
-    const targetDir = normalize(dirname(targetPath));
+    const targetPath = pathKey(target.path);
+    const targetDir = pathKey(dirname(target.path));
     const result = new Set<string>();
     for (const uri of this.importedPathToUris.get(targetPath) ?? []) {
       if (uri !== target.uri && this.files.has(uri)) {
@@ -714,21 +1074,21 @@ export class WorkspaceIndex {
     if (!this.settings.workspaceEntry) {
       return "off";
     }
-    return normalize(state.path) === normalize(resolve(this.projectRoot(), this.settings.workspaceEntry)) ? "workspaceEntry" : "off";
+    return pathKey(state.path) === pathKey(resolve(this.projectRoot(), this.settings.workspaceEntry)) ? "workspaceEntry" : "off";
   }
 
-  private resolveImport(imp: ImportDeclNode): ModuleDeclNode[] {
+  private resolveImport(imp: ImportDeclNode, fromUri?: string): ModuleDeclNode[] {
     if (imp.wildcard || imp.modules.includes("*")) {
       const result: ModuleDeclNode[] = [];
-      for (const root of this.importRoots(imp.package)) {
+      for (const root of this.importRoots(imp.package, fromUri)) {
         let dir = root;
         for (const segment of imp.package) {
           dir = join(dir, segment);
         }
-        if (!existsSync(dir) || !statSync(dir).isDirectory()) {
+        if (!this.isDirectory(dir)) {
           continue;
         }
-        for (const file of collectVelaFiles(dir, false)) {
+        for (const file of collectVelaFiles(dir, { recursive: false })) {
           const state = this.ensureFileByPath(file);
           const module = state?.parse.program.modules[0];
           if (module) {
@@ -740,8 +1100,9 @@ export class WorkspaceIndex {
     }
     const result: ModuleDeclNode[] = [];
     for (const moduleName of imp.modules) {
-      const state = this.moduleForImport(imp, moduleName);
-      const module = state?.parse.program.modules[0];
+      const state = this.moduleForImport(imp, moduleName, fromUri);
+      const module = state?.parse.program.modules.find((candidate) => candidate.name === moduleName)
+        ?? state?.parse.program.modules[0];
       if (module) {
         result.push(module);
       }
@@ -749,12 +1110,12 @@ export class WorkspaceIndex {
     return result;
   }
 
-  private importCandidatePaths(packageSegments: string[], moduleName: string): string[] {
-    return this.importPackageDirectories(packageSegments).map((path) => join(path, `${moduleName}.vl`));
+  private importCandidatePaths(packageSegments: string[], moduleName: string, fromUri?: string): string[] {
+    return this.importPackageDirectories(packageSegments, fromUri).map((path) => join(path, `${moduleName}.vl`));
   }
 
-  private importPackageDirectories(packageSegments: string[]): string[] {
-    return this.importRoots(packageSegments).map((root) => {
+  private importPackageDirectories(packageSegments: string[], fromUri?: string): string[] {
+    return this.importRoots(packageSegments, fromUri).map((root) => {
       let path = root;
       for (const segment of packageSegments) {
         path = join(path, segment);
@@ -763,16 +1124,23 @@ export class WorkspaceIndex {
     });
   }
 
-  private importRoots(packageSegments: string[]): string[] {
-    const roots = new Set<string>(this.workspaceRoots());
-    if (packageSegments.length === 0 || packageSegments[0] === "stdlib") {
+  private importRoots(packageSegments: string[], fromUri?: string): string[] {
+    const roots = new Set<string>();
+    if (packageSegments[0] === "stdlib") {
+      roots.add(dirname(this.stdlibDirectory()));
+      return [...roots];
+    }
+    for (const root of fromUri ? this.projectRootsForUri(fromUri) : this.workspaceRoots()) {
+      roots.add(root);
+    }
+    if (packageSegments.length === 0) {
       roots.add(dirname(this.stdlibDirectory()));
     }
     return [...roots];
   }
 
   private importBaseRoots(): string[] {
-    return [...new Set([...this.workspaceRoots(), dirname(this.stdlibDirectory())])].sort((a, b) => b.length - a.length);
+    return uniquePaths([...this.workspaceRoots(), dirname(this.stdlibDirectory())]).sort((a, b) => b.length - a.length);
   }
 
   private workspaceRoots(): string[] {
@@ -802,27 +1170,42 @@ export class WorkspaceIndex {
   }
 
   private isDefaultLibraryPath(path: string): boolean {
-    const normalized = normalize(path);
-    const stdlib = normalize(this.stdlibDirectory());
-    return normalized === stdlib || normalized.startsWith(`${stdlib}${sep}`);
+    return isPathInside(this.stdlibDirectory(), path);
   }
 
-  private loadStdlibDocs(): void {
-    const docsPath = join(this.repoRoot, "docs", "stdlib.md");
-    this.stdlibDocs = existsSync(docsPath) ? readFileSync(docsPath, "utf8") : "";
+  private isIndexedPath(path: string): boolean {
+    return [...this.workspaceRoots(), this.stdlibDirectory()].some((root) => isPathInside(root, path));
   }
 
-  private documentationFor(symbol: VelaSymbol): string | undefined {
-    if (!symbol.defaultLibrary || !this.stdlibDocs) {
-      return undefined;
+  private removeClosedFilesLostDuringIndex(errors: WorkspaceIndexError[]): string[] {
+    const affectedImporters = new Set<string>();
+    for (const [uri, state] of [...this.files]) {
+      if (state.open) {
+        continue;
+      }
+      try {
+        if (statSync(state.path).isFile()) {
+          continue;
+        }
+        errors.push(indexError(state.path, "stat", new Error("path is no longer a regular file")));
+      } catch (error) {
+        errors.push(indexError(state.path, "stat", error));
+      }
+      for (const importerUri of this.importerUrisFor(state)) {
+        affectedImporters.add(importerUri);
+      }
+      this.removeFile(uri, false);
     }
-    const names = [symbol.className, symbol.name, symbol.moduleName].filter((name): name is string => !!name);
-    const section = names.map((name) => extractMarkdownSection(this.stdlibDocs, name)).find((candidate): candidate is string => !!candidate);
-    if (section) {
-      const synopsis = findSynopsisLine(section, symbol.name);
-      return synopsis ? `\`\`\`vl\n${synopsis}\n\`\`\`` : section.slice(0, 1200);
+    return [...affectedImporters];
+  }
+
+  private isDirectory(path: string): boolean {
+    try {
+      return statSync(path).isDirectory();
+    } catch (error) {
+      this.indexingErrors?.push(indexError(path, "stat", error));
+      return false;
     }
-    return undefined;
   }
 }
 
@@ -846,6 +1229,35 @@ function removeFromSetMap(map: Map<string, Set<string>>, key: string, value: str
   }
 }
 
+function pathKey(path: string): string {
+  const normalized = normalize(path);
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function isAuthoritativeVersion(incoming: number | undefined, current: number | undefined): boolean {
+  if (current === undefined) {
+    return true;
+  }
+  return incoming !== undefined && incoming > current;
+}
+
+function uniquePaths(paths: Iterable<string>): string[] {
+  const unique = new Map<string, string>();
+  for (const path of paths) {
+    const normalized = normalize(path);
+    unique.set(pathKey(normalized), normalized);
+  }
+  return [...unique.values()];
+}
+
+function indexError(path: string, operation: WorkspaceIndexError["operation"], error: unknown): WorkspaceIndexError {
+  return {
+    path: normalize(path),
+    operation,
+    message: error instanceof Error ? error.message : String(error),
+  };
+}
+
 function mergeSettings(base: VelaSettings, patch: Partial<VelaSettings>): VelaSettings {
   return {
     ...base,
@@ -856,21 +1268,37 @@ function mergeSettings(base: VelaSettings, patch: Partial<VelaSettings>): VelaSe
   };
 }
 
-function collectVelaFiles(root: string, recursive = true): string[] {
+const IGNORED_WORKSPACE_DIRECTORY_NAMES = new Set([
+  ".git",
+  ".pytest_cache",
+  ".venv",
+  ".vscode-test",
+  "coverage",
+  "dist",
+  "node_modules",
+]);
+
+function collectVelaFiles(root: string, options: {
+  recursive?: boolean;
+  ignorePackagedExtensionAssets?: boolean;
+  errors?: WorkspaceIndexError[];
+} = {}): string[] {
+  const recursive = options.recursive ?? true;
   const result: string[] = [];
   let entries;
   try {
     entries = readdirSync(root, { withFileTypes: true });
-  } catch {
+  } catch (error) {
+    options.errors?.push(indexError(root, "readDirectory", error));
     return result;
   }
   for (const entry of entries) {
-    if (entry.name === "node_modules" || entry.name === "dist" || entry.name === ".git" || entry.name === ".venv" || entry.name === ".pytest_cache") {
+    const path = join(root, entry.name);
+    if (entry.isDirectory() && isIgnoredWorkspaceDirectory(path, entry.name, options.ignorePackagedExtensionAssets === true)) {
       continue;
     }
-    const path = join(root, entry.name);
     if (entry.isDirectory() && recursive) {
-      result.push(...collectVelaFiles(path, true));
+      result.push(...collectVelaFiles(path, options));
     } else if (entry.isFile() && entry.name.endsWith(".vl")) {
       result.push(normalize(path));
     }
@@ -878,11 +1306,177 @@ function collectVelaFiles(root: string, recursive = true): string[] {
   return result;
 }
 
+function isIgnoredWorkspaceDirectory(path: string, name: string, ignorePackagedExtensionAssets: boolean): boolean {
+  if (IGNORED_WORKSPACE_DIRECTORY_NAMES.has(name)) {
+    return true;
+  }
+  if (!ignorePackagedExtensionAssets) {
+    return false;
+  }
+  const parts = normalize(path).split(/[\\/]+/u);
+  for (let i = 0; i < parts.length - 2; i++) {
+    if (parts[i] === "external" && parts[i + 1] === "extensions" && parts[i + 2] === "vela-vsc-extension") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function semanticInterfaceFingerprint(state: FileState): string {
+  return fingerprint([
+    state.defaultLibrary,
+    state.parse.program.modules.map((module) => ({
+      name: module.name,
+      documentation: module.documentation,
+      imports: module.imports.map((imp) => ({
+        package: imp.package,
+        modules: imp.modules,
+        wildcard: imp.wildcard,
+      })),
+      declarations: module.body.map(declarationInterface),
+    })),
+  ]);
+}
+
+function outwardDependencyInterfaceFingerprint(state: FileState): string {
+  return fingerprint([
+    state.defaultLibrary,
+    state.parse.program.modules.map((module) => ({
+      name: module.name,
+      documentation: module.documentation,
+      imports: module.imports.map((imp) => ({
+        package: imp.package,
+        modules: imp.modules,
+        wildcard: imp.wildcard,
+      })),
+      declarations: module.body.map((declaration) => {
+        switch (declaration.kind) {
+          case "AliasDecl":
+          case "ClassDecl":
+          case "TypeDecl":
+            return declarationInterface(declaration);
+          case "FunctionDecl":
+            return { kind: declaration.kind, name: declaration.name, documentation: declaration.documentation };
+          case "VarDecl":
+            return {
+              kind: declaration.kind, name: declaration.name, documentation: declaration.documentation,
+              staticObject: declaration.tags.includes("static"),
+              staticDeclaration: declaration.tags.includes("static") ? variableInterface(declaration) : undefined,
+            };
+          case "ImportDecl":
+            return declarationInterface(declaration);
+        }
+      }),
+    })),
+  ]);
+}
+
+function declarationInterface(declaration: DeclNode): unknown {
+  switch (declaration.kind) {
+    case "ImportDecl":
+      return {
+        kind: declaration.kind,
+        documentation: declaration.documentation,
+        package: declaration.package,
+        modules: declaration.modules,
+        wildcard: declaration.wildcard,
+      };
+    case "AliasDecl":
+      return {
+        kind: declaration.kind,
+        name: declaration.name,
+        documentation: declaration.documentation,
+        targetType: typeInterface(declaration.targetType),
+      };
+    case "VarDecl":
+      return variableInterface(declaration);
+    case "FunctionDecl":
+      return functionInterface(declaration);
+    case "ClassDecl":
+      return {
+        kind: declaration.kind,
+        name: declaration.name,
+        documentation: declaration.documentation,
+        parent: declaration.parent,
+        fields: declaration.fields.filter((field) => !field.generated).map(variableInterface),
+        methods: declaration.methods.filter((method) => !method.generated).map(functionInterface),
+        onAlloc: declaration.onAlloc && !declaration.onAlloc.generated ? functionInterface(declaration.onAlloc) : undefined,
+        booleanConstructorBody: declaration.name === "Bool" ? sourceExpressionInterface(declaration.onAlloc?.body) : undefined,
+        onFree: declaration.onFree && !declaration.onFree.generated ? functionInterface(declaration.onFree) : undefined,
+      };
+    case "TypeDecl":
+      return {
+        kind: declaration.kind,
+        name: declaration.name,
+        documentation: declaration.documentation,
+        parent: declaration.parent,
+        methods: declaration.methods.filter((method) => !method.generated).map(functionInterface),
+      };
+  }
+}
+
+function variableInterface(variable: VarDeclNode): unknown {
+  return {
+    kind: variable.kind,
+    name: variable.name,
+    documentation: variable.documentation,
+    type: typeInterface(variable.typeExpr),
+    tags: variable.tags,
+    initializer: variable.tags.includes("static") ? sourceExpressionInterface(variable.initializer) : undefined,
+  };
+}
+
+function sourceExpressionInterface(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sourceExpressionInterface);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).filter(([key]) => !["range", "nameRange", "classNameRange", "inferredType", "declaredType"].includes(key))
+    .map(([key, child]) => [key, sourceExpressionInterface(child)]));
+}
+
+function functionInterface(fn: FunctionDeclNode): unknown {
+  return {
+    kind: fn.kind,
+    name: fn.name,
+    documentation: fn.documentation,
+    returnType: typeInterface(fn.returnType),
+    params: fn.params.map((param) => ({
+      name: param.name,
+      type: typeInterface(param.typeExpr),
+    })),
+    isSkeleton: fn.isSkeleton,
+  };
+}
+
+function typeInterface(type: TypeExprNode): unknown {
+  switch (type.kind) {
+    case "NamedType":
+      return { kind: type.kind, name: type.name };
+    case "PtrType":
+      return { kind: type.kind, inner: typeInterface(type.inner) };
+    case "MissingType":
+      return { kind: type.kind };
+  }
+}
+
+function fingerprint(value: unknown): string {
+  const hash = createHash("sha256");
+  hash.update(typeof value === "string" ? value : JSON.stringify(value));
+  return hash.digest("base64url");
+}
+
 export function uriToPath(uri: string): string {
-  if (uri.startsWith("file:")) {
-    return normalize(fileURLToPath(uri));
+  if (isFileUri(uri)) {
+    const parsed = new URL(uri);
+    if (parsed.search || parsed.hash) {
+      throw new TypeError("file URI must not contain a query or fragment");
+    }
+    return normalize(fileURLToPath(parsed));
   }
   return normalize(isAbsolute(uri) ? uri : resolve(uri));
+}
+
+function isFileUri(uri: string): boolean {
+  return /^file:/iu.test(uri);
 }
 
 function relativePath(root: string, path: string): string {
@@ -892,30 +1486,7 @@ function relativePath(root: string, path: string): string {
   return rel && !rel.startsWith("..") && !isAbsolute(rel) ? rel : normalizedPath;
 }
 
-function extractMarkdownSection(markdown: string, name: string): string | undefined {
-  const escaped = escapeRegExp(name);
-  const heading = /^##\s+\d+\.\s+(.+)$/u;
-  const namePattern = new RegExp(`\\b${escaped}\\b`, "iu");
-  const lines = markdown.split(/\r?\n/u);
-  const start = lines.findIndex((line) => {
-    const match = heading.exec(line);
-    return !!match && namePattern.test(match[1] ?? "");
-  });
-  if (start < 0) {
-    return undefined;
-  }
-  let end = start + 1;
-  while (end < lines.length && !heading.test(lines[end] ?? "")) {
-    end++;
-  }
-  return lines.slice(start, end).join("\n").trim();
-}
-
-function findSynopsisLine(section: string, name: string): string | undefined {
-  const lines = section.split(/\r?\n/);
-  return lines.find((line) => new RegExp(`\\b${escapeRegExp(name)}\\b`).test(line) && /[();{}]/.test(line))?.trim();
-}
-
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function isPathInside(root: string, candidate: string): boolean {
+  const rel = pathRelative(resolve(root), resolve(candidate));
+  return rel === "" || (!!rel && !rel.startsWith("..") && !isAbsolute(rel));
 }

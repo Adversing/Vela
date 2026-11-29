@@ -7,8 +7,8 @@ from src.parser.ast_nodes import (
     Program, ModuleDecl, ImportDecl, FunctionDecl, VarDecl, ClassDecl,
     TypeDecl, AliasDecl, ParamDecl,
     ReturnStmt, IfStmt, ForStmt, WhileStmt, Assignment, ExprStmt,
-    FreeStmt, PrintStmt,
-    IntLiteral, FloatLiteral, StringLiteral, BoolLiteral, NullLiteral,
+    FreeStmt, PrintStmt, AsmBlock,
+    IntLiteral, FloatLiteral, StringLiteral, NullLiteral,
     IdentifierExpr, BinaryExpr, UnaryExpr, CallExpr, MethodCallExpr,
     FieldAccessExpr, InitExpr, MallocExpr, SizeOfExpr, CastExpr,
     NamedType, PtrType,
@@ -57,6 +57,64 @@ class TestModuleParsing:
         assert len(prog.modules) == 2
         assert prog.modules[0].name == "a"
         assert prog.modules[1].name == "b"
+
+    def test_stdlib_null_is_valid_in_module_name_context(self):
+        prog = parse("module null {}")
+        assert prog.modules[0].name == "null"
+
+    def test_stdlib_null_is_valid_in_import_name_context(self):
+        prog = parse("module test { import stdlib::types::{null}; }")
+        assert prog.modules[0].imports[0].modules == ["null"]
+
+    @pytest.mark.parametrize("reserved", ["true", "false"])
+    def test_boolean_names_are_ordinary_identifiers(self, reserved):
+        assert parse(f"module {reserved} {{}}").modules[0].name == reserved
+
+
+class TestCommentParsing:
+    def test_line_inline_and_multiline_comments_around_declarations(self):
+        prog = parse("""
+            // leading translation-unit comment
+            module test {
+                /* before a variable */ I16 value = 8;
+                /*
+                 * before a function
+                 */
+                I16 halve() { ret value / 2; } // trailing line comment
+            }
+        """)
+        body = prog.modules[0].body
+        assert len(body) == 2
+        assert isinstance(body[0], VarDecl)
+        assert isinstance(body[1], FunctionDecl)
+
+    def test_comments_between_and_inside_statements(self):
+        stmts = parse_func_body("""
+            I16 f() {
+                I16 x = 8; // after a declaration statement
+                x = x /* before division */ / 2;
+                /* across
+                   lines */ x /= 2;
+                ret x;
+            }
+        """)
+        assert len(stmts) == 4
+        assert isinstance(stmts[1], Assignment)
+        assert isinstance(stmts[1].value, BinaryExpr)
+        assert stmts[1].value.op == "/"
+        assert isinstance(stmts[2], Assignment)
+        assert stmts[2].op == "/="
+
+    def test_docs_block_is_parser_trivia(self):
+        fn = parse_single_decl(r"""
+            /*@docs
+            # Identity
+            Returns *x*, where $x \in I16$.
+            */
+            I16 identity(I16 x) { ret x; }
+        """)
+        assert isinstance(fn, FunctionDecl)
+        assert fn.name == "identity"
 
 
 class TestImportParsing:
@@ -207,6 +265,14 @@ class TestClassDecl:
         assert cls.on_free.name == "OnFree"
         assert cls.on_free.params == []
 
+    def test_on_alloc_requires_parentheses(self):
+        with pytest.raises(ParseError, match=r"expected '\('"):
+            parse_single_decl("class Foo { OnAlloc {} }")
+
+    def test_on_free_rejects_parameters(self):
+        with pytest.raises(ParseError, match=r"expected '\)'"):
+            parse_single_decl("class Foo { OnFree(I16 value) {} }")
+
     def test_duplicate_on_alloc_rejected(self):
         with pytest.raises(ParseError, match="duplicate OnAlloc"):
             parse_single_decl("""
@@ -242,6 +308,28 @@ class TestClassDecl:
         """)
         assert len(cls.fields) == 2
         assert isinstance(cls.fields[1].type_expr, PtrType)
+
+
+class TestTypeDecl:
+    def test_type_decl_with_skeleton_method(self):
+        td = parse_single_decl("type Shape { skeleton I16 Area(); }")
+        assert isinstance(td, TypeDecl)
+        assert td.name == "Shape"
+        assert len(td.methods) == 1
+        method = td.methods[0]
+        assert method.is_skeleton is True
+        assert method.name == "Area"
+        assert isinstance(method.return_type, NamedType)
+        assert method.return_type.name == "I16"
+        assert method.body == []
+
+    def test_type_decl_requires_skeleton_keyword(self):
+        with pytest.raises(ParseError, match="expected KW_SKELETON"):
+            parse_single_decl("type Shape { I16 Area(); }")
+
+    def test_type_decl_rejects_method_body(self):
+        with pytest.raises(ParseError, match="expected ';'"):
+            parse_single_decl("type Shape { skeleton I16 Area() { ret 1; } }")
 
 
 class TestExpressions:
@@ -330,13 +418,13 @@ class TestExpressions:
 
     def test_literal_true(self):
         stmts = parse_func_body("I16 f() { ret true; }")
-        assert isinstance(stmts[0].value, BoolLiteral)
-        assert stmts[0].value.value is True
+        assert isinstance(stmts[0].value, IdentifierExpr)
+        assert stmts[0].value.name == "true"
 
     def test_literal_false(self):
         stmts = parse_func_body("I16 f() { ret false; }")
-        assert isinstance(stmts[0].value, BoolLiteral)
-        assert stmts[0].value.value is False
+        assert isinstance(stmts[0].value, IdentifierExpr)
+        assert stmts[0].value.name == "false"
 
     def test_literal_null(self):
         stmts = parse_func_body("I16 f() { ret null; }")
@@ -438,10 +526,107 @@ class TestStatements:
         assert isinstance(stmts[0], PrintStmt)
         assert isinstance(stmts[0].value, IntLiteral)
 
+    def test_asm_binding_requires_direction_tag(self):
+        with pytest.raises(ParseError, match="expected TAG_OPEN"):
+            parse_func_body("I16 f() { I16 x = 1; ASM(R0 = x;) { MOV R0, R0 } ret x; }")
+
+    def test_asm_parser_preserves_all_binding_tags(self):
+        stmts = parse_func_body(
+            "I16 f() { I16 x = 1; ASM([[bad]] R0 = x;) { MOV R0, R0 } ret x; }"
+        )
+        asm = stmts[1]
+        assert isinstance(asm, AsmBlock)
+        assert len(asm.bindings) == 1
+        assert asm.bindings[0].tags == ["bad"]
+        assert asm.inputs == []
+        assert asm.outputs == []
+
+    def test_asm_parser_requotes_string_and_char_literals_canonically(self):
+        stmts = parse_func_body(r'''
+            I16 f() {
+                ASM() {
+                    TEXT V0, V0, "# // /*", V255
+                    TEXT V1, V2, "quote: \" slash: \\ newline: \n tab: \t nul: \0"
+                    MOV R2, '#'
+                    MOV R3, '\''
+                    MOV R4, '\\'
+                    MOV R5, '\n'
+                }
+                ret 0;
+            }
+        ''')
+
+        asm = stmts[0]
+        assert isinstance(asm, AsmBlock)
+        assert asm.body == [
+            'TEXT V0 , V0 , "# // /*" , V255',
+            'TEXT V1 , V2 , "quote: \\" slash: \\\\ newline: \\n tab: \\t nul: \\x00"',
+            "MOV R2 , '#'",
+            "MOV R3 , '\\''",
+            "MOV R4 , '\\\\'",
+            "MOV R5 , '\\n'",
+        ]
+
+    def test_asm_parser_preserves_legacy_hash_shift_amounts(self):
+        stmts = parse_func_body("""
+            I16 f() {
+                ASM() {
+                    LSL R0, R1, #5
+                    LSR R2, # 1_0
+                    ADD R3, R3, R4 LSL #V5
+                    ADD R5, R5, R6, ASR # VB0_101
+                    ROR R7, R8, #+5
+                    LSL R9, R10, #V+5
+                    LSR R11, R12, #VB+00101
+                    ASR R0, R1, #-1
+                    LSLS R2, R3, #5
+                    LSLLS R4, R5, #5
+                    LSLSEQ R6, R7, #5
+                    LSL R8, R9, #V +5
+                    LSR R10, R11, #VB +00101
+                    LSL /* opcode gap */ R0, R1, #5
+                    ADD R0, R1, R2 LSL /* amount gap */ #V +2
+                }
+                ret 0;
+            }
+        """)
+
+        asm = stmts[0]
+        assert isinstance(asm, AsmBlock)
+        assert asm.body == [
+            "LSL R0 , R1 , #5",
+            "LSR R2 , # 1_0",
+            "ADD R3 , R3 , R4 LSL #V5",
+            "ADD R5 , R5 , R6 , ASR # VB0_101",
+            "ROR R7 , R8 , #+5",
+            "LSL R9 , R10 , #V+5",
+            "LSR R11 , R12 , #VB+00101",
+            "ASR R0 , R1 , #-1",
+            "LSLS R2 , R3 , #5",
+            "LSLLS R4 , R5 , #5",
+            "LSLSEQ R6 , R7 , #5",
+            "LSL R8 , R9 , #V +5",
+            "LSR R10 , R11 , #VB +00101",
+            "LSL R0 , R1 , #5",
+            "ADD R0 , R1 , R2 LSL #V +2",
+        ]
+
     def test_expression_statement(self):
         stmts = parse_func_body("I16 f() { doSomething(); ret 0; }")
         assert isinstance(stmts[0], ExprStmt)
         assert isinstance(stmts[0].expr, CallExpr)
+
+    def test_nested_block_statement_rejected(self):
+        with pytest.raises(ParseError, match="unexpected token in expression"):
+            parse_func_body("I16 f() { { I16 x = 1; } ret 0; }")
+
+    def test_trailing_comma_in_call_args_rejected(self):
+        with pytest.raises(ParseError, match="unexpected token in expression"):
+            parse_func_body("I16 f() { ret call(1,); }")
+
+    def test_trailing_comma_in_params_rejected(self):
+        with pytest.raises(ParseError, match="expected type"):
+            parse_single_decl("I16 f(I16 x,) { ret x; }")
 
 
 class TestTypeExpressions:

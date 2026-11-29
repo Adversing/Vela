@@ -6,7 +6,6 @@ import {
   AssignmentStmtNode,
   BinaryExprNode,
   BlockStmtNode,
-  BoolLiteralNode,
   CallExprNode,
   CastExprNode,
   CharLiteralNode,
@@ -102,6 +101,7 @@ export class Parser {
     diagnostics: VelaDiagnostic[] = [],
     private readonly uri: string = tokens[0]?.range.uri ?? "",
     private readonly text = "",
+    private readonly allTokens: Token[] = tokens,
   ) {
     this.diagnostics = [...diagnostics];
   }
@@ -143,7 +143,7 @@ export class Parser {
       uri: this.uri,
       text: this.text,
       tokens: this.tokens,
-      allTokens: this.tokens,
+      allTokens: this.allTokens,
       diagnostics: this.diagnostics,
       program,
     };
@@ -169,6 +169,12 @@ export class Parser {
     return token;
   }
 
+  private ensureProgress(previousPosition: number): void {
+    if (this.pos === previousPosition && !this.at(TokenKind.Eof)) {
+      this.advance();
+    }
+  }
+
   private match(...kinds: TokenKind[]): Token | undefined {
     if (!this.at(...kinds)) {
       return undefined;
@@ -185,8 +191,16 @@ export class Parser {
     return token;
   }
 
+  private consumeExpected(kind: TokenKind, message?: string): Token | undefined {
+    if (!this.at(kind)) {
+      this.expect(kind, message);
+      return undefined;
+    }
+    return this.advance();
+  }
+
   private expectName(message: string): Token {
-    if (this.at(TokenKind.Identifier, TokenKind.NullLiteral, TokenKind.BoolTrue, TokenKind.BoolFalse)) {
+    if (this.at(TokenKind.Identifier, TokenKind.NullLiteral)) {
       return this.advance();
     }
     return this.expect(TokenKind.Identifier, message);
@@ -237,7 +251,35 @@ export class Parser {
     return undefined;
   }
 
+  private documentationBefore(offset: number): string | undefined {
+    let low = 0;
+    let high = this.allTokens.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (this.allTokens[middle]!.range.end.offset <= offset) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    const previous = this.allTokens[low - 1];
+    if (previous?.kind !== TokenKind.Comment || previous.commentKind !== "documentation") {
+      return undefined;
+    }
+    return /^\s*$/u.test(this.text.slice(previous.range.end.offset, offset))
+      ? previous.value
+      : undefined;
+  }
+
+  private withDocumentation<T extends { documentation?: string }>(node: T, documentation: string | undefined): T {
+    if (documentation !== undefined) {
+      node.documentation = documentation;
+    }
+    return node;
+  }
+
   private parseModule(): ModuleDeclNode {
+    const documentation = this.documentationBefore(this.current().range.start.offset);
     const start = this.expect(TokenKind.KwModule);
     const nameToken = this.expectName("expected module name");
     this.expect(TokenKind.LBrace);
@@ -253,22 +295,21 @@ export class Parser {
           body.push(decl);
         }
       }
-      if (this.pos === before) {
-        this.advance();
-      }
+      this.ensureProgress(before);
     }
     const end = this.expect(TokenKind.RBrace);
-    return {
+    return this.withDocumentation<ModuleDeclNode>({
       kind: "ModuleDecl",
       name: nameToken.value || "<missing>",
       nameRange: nameToken.range,
       imports,
       body,
       range: combineRanges(start.range, end.range),
-    };
+    }, documentation);
   }
 
   private parseImport(): ImportDeclNode {
+    const documentation = this.documentationBefore(this.current().range.start.offset);
     const start = this.expect(TokenKind.KwImport);
     const packageSegments: string[] = [];
     const packageRanges: VelaRange[] = [];
@@ -276,60 +317,83 @@ export class Parser {
     packageSegments.push(first.value);
     packageRanges.push(first.range);
     this.expect(TokenKind.DoubleColon, "expected '::' in import path");
-    while (!this.at(TokenKind.LBrace, TokenKind.Eof)) {
+    while (!this.at(TokenKind.LBrace, TokenKind.Semicolon, TokenKind.RBrace, TokenKind.Eof) && !this.isTopLevelDeclRecoveryStart()) {
+      const before = this.pos;
       const segment = this.expectName("expected import package segment");
       packageSegments.push(segment.value);
       packageRanges.push(segment.range);
       this.expect(TokenKind.DoubleColon, "expected '::' before import list");
+      this.ensureProgress(before);
     }
-    this.expect(TokenKind.LBrace);
     const modules: string[] = [];
     const moduleRanges: VelaRange[] = [];
     let wildcard = false;
-    if (this.match(TokenKind.Star)) {
-      wildcard = true;
-      modules.push("*");
-      moduleRanges.push(this.peek(-1).range);
+    let end = this.peek(-1);
+    if (!this.consumeExpected(TokenKind.LBrace)) {
+      const semi = this.match(TokenKind.Semicolon);
+      end = semi ?? end;
     } else {
-      while (!this.at(TokenKind.RBrace, TokenKind.Eof)) {
-        const moduleToken = this.expectName("expected imported module name");
-        modules.push(moduleToken.value);
-        moduleRanges.push(moduleToken.range);
-        if (!this.match(TokenKind.Comma)) {
-          break;
+      if (this.match(TokenKind.Star)) {
+        wildcard = true;
+        modules.push("*");
+        end = this.peek(-1);
+        moduleRanges.push(end.range);
+      } else {
+        while (!this.at(TokenKind.RBrace, TokenKind.Eof) && !this.isTopLevelDeclRecoveryStart()) {
+          const moduleToken = this.expectName("expected imported module name");
+          modules.push(moduleToken.value);
+          moduleRanges.push(moduleToken.range);
+          end = moduleToken;
+          if (!this.match(TokenKind.Comma)) {
+            break;
+          }
+          end = this.peek(-1);
         }
       }
+      const close = this.consumeExpected(TokenKind.RBrace);
+      end = close ?? end;
+      const semi = this.consumeExpected(TokenKind.Semicolon);
+      end = semi ?? end;
     }
-    this.expect(TokenKind.RBrace);
-    const semi = this.expect(TokenKind.Semicolon);
-    return {
+    return this.withDocumentation<ImportDeclNode>({
       kind: "ImportDecl",
       package: packageSegments,
       packageRanges,
       modules,
       moduleRanges,
       wildcard,
-      range: combineRanges(start.range, semi.range),
-    };
+      range: combineRanges(start.range, end.range),
+    }, documentation);
+  }
+
+  private isTopLevelDeclRecoveryStart(): boolean {
+    if (this.at(TokenKind.KwImport, TokenKind.KwAlias, TokenKind.KwClass, TokenKind.KwType, TokenKind.TagOpen)) {
+      return true;
+    }
+    if (!this.isTypeStart()) {
+      return false;
+    }
+    return !this.at(TokenKind.Identifier) || this.peek(1).kind === TokenKind.Identifier;
   }
 
   private parseTopLevelDecl(): DeclNode | undefined {
+    const documentation = this.documentationBefore(this.current().range.start.offset);
     try {
       if (this.at(TokenKind.KwAlias)) {
-        return this.parseAlias();
+        return this.withDocumentation(this.parseAlias(), documentation);
       }
       if (this.at(TokenKind.KwClass)) {
-        return this.parseClass();
+        return this.withDocumentation(this.parseClass(), documentation);
       }
       if (this.at(TokenKind.KwType)) {
-        return this.parseTypeDecl();
+        return this.withDocumentation(this.parseTypeDecl(), documentation);
       }
       if (this.at(TokenKind.TagOpen)) {
         const parsed = this.parseTags();
-        return this.parseVarDeclWithTags(parsed.tags, parsed.ranges);
+        return this.withDocumentation(this.parseVarDeclWithTags(parsed.tags, parsed.ranges), documentation);
       }
       if (this.isTypeStart()) {
-        return this.parseFuncOrVar();
+        return this.withDocumentation(this.parseFuncOrVar(), documentation);
       }
       this.error(this.current(), "vela.parse.unexpectedTopLevel", `unexpected token at module top level: ${this.tokenLabel(this.current())}`, "module bodies contain imports, aliases, globals, functions, classes, and types");
       this.synchronize(DECL_SYNC);
@@ -381,7 +445,6 @@ export class Parser {
       parent = parentToken.value;
       parentRange = parentToken.range;
     }
-    this.expect(TokenKind.LBrace);
     const cls: ClassDeclNode = {
       kind: "ClassDecl",
       name: name.value,
@@ -392,12 +455,14 @@ export class Parser {
       methods: [],
       range: start.range,
     };
+    if (!this.consumeExpected(TokenKind.LBrace)) {
+      cls.range = combineRanges(start.range, this.peek(-1).range);
+      return cls;
+    }
     while (!this.at(TokenKind.RBrace, TokenKind.Eof)) {
       const before = this.pos;
       this.parseClassMember(cls);
-      if (before === this.pos) {
-        this.advance();
-      }
+      this.ensureProgress(before);
     }
     const end = this.expect(TokenKind.RBrace);
     cls.range = combineRanges(start.range, end.range);
@@ -405,33 +470,34 @@ export class Parser {
   }
 
   private parseClassMember(cls: ClassDeclNode): void {
+    const documentation = this.documentationBefore(this.current().range.start.offset);
     const parsedTags = this.at(TokenKind.TagOpen) ? this.parseTags() : { tags: [], ranges: [] };
     if (this.at(TokenKind.KwOnAlloc)) {
       if (cls.onAlloc) {
         this.error(this.current(), "vela.parse.duplicateOnAlloc", `class '${cls.name}' has duplicate OnAlloc`, "a class can define OnAlloc only once");
       }
-      cls.onAlloc = this.parseOnAlloc();
+      cls.onAlloc = this.withDocumentation(this.parseOnAlloc(), documentation);
       return;
     }
     if (this.at(TokenKind.KwOnFree)) {
       if (cls.onFree) {
         this.error(this.current(), "vela.parse.duplicateOnFree", `class '${cls.name}' has duplicate OnFree`, "a class can define OnFree only once");
       }
-      cls.onFree = this.parseOnFree();
+      cls.onFree = this.withDocumentation(this.parseOnFree(), documentation);
       return;
     }
     if (this.isTypeStart()) {
       const ty = this.parseTypeExpr();
       const name = this.expect(TokenKind.Identifier, "expected field or method name");
       if (this.at(TokenKind.LParen)) {
-        cls.methods.push(this.parseFunctionBody(ty, name, false));
+        cls.methods.push(this.withDocumentation(this.parseFunctionBody(ty, name), documentation));
       } else {
         let initializer: ExprNode | undefined;
         if (this.match(TokenKind.Assign)) {
           initializer = this.parseExpr();
         }
         const end = this.expect(TokenKind.Semicolon);
-        cls.fields.push({
+        cls.fields.push(this.withDocumentation<VarDeclNode>({
           kind: "VarDecl",
           typeExpr: ty,
           name: name.value,
@@ -440,7 +506,7 @@ export class Parser {
           tags: parsedTags.tags,
           tagRanges: parsedTags.ranges,
           range: combineRanges(ty.range, end.range),
-        });
+        }, documentation));
       }
       return;
     }
@@ -450,9 +516,18 @@ export class Parser {
 
   private parseOnAlloc(): FunctionDeclNode {
     const start = this.expect(TokenKind.KwOnAlloc);
-    this.expect(TokenKind.LParen);
-    const params = this.parseParamList();
-    this.expect(TokenKind.RParen);
+    let params: ParamDeclNode[] = [];
+    if (this.match(TokenKind.LParen)) {
+      params = this.parseParamList();
+      this.expect(TokenKind.RParen);
+    } else {
+      this.error(
+        this.current(),
+        "vela.parse.expectedOnAllocParameters",
+        "expected parameter list after OnAlloc",
+        "OnAlloc declarations use OnAlloc(...) { ... }; write OnAlloc() for an empty initializer",
+      );
+    }
     const body = this.parseBlockBody();
     return {
       kind: "FunctionDecl",
@@ -470,7 +545,20 @@ export class Parser {
   private parseOnFree(): FunctionDeclNode {
     const start = this.expect(TokenKind.KwOnFree);
     if (this.match(TokenKind.LParen)) {
-      this.expect(TokenKind.RParen);
+      if (!this.at(TokenKind.RParen)) {
+        this.error(
+          this.current(),
+          "vela.parse.unexpectedOnFreeParameters",
+          "OnFree does not accept parameters",
+          "use OnFree() { ... } or OnFree { ... }",
+        );
+        while (!this.at(TokenKind.RParen, TokenKind.LBrace, TokenKind.RBrace, TokenKind.Eof)) {
+          this.advance();
+        }
+      }
+      if (this.at(TokenKind.RParen)) {
+        this.advance();
+      }
     }
     const body = this.parseBlockBody();
     return {
@@ -496,16 +584,22 @@ export class Parser {
       parent = parentToken.value;
       parentRange = parentToken.range;
     }
-    this.expect(TokenKind.LBrace);
     const methods: FunctionDeclNode[] = [];
+    if (!this.consumeExpected(TokenKind.LBrace)) {
+      return {
+        kind: "TypeDecl",
+        name: name.value,
+        nameRange: name.range,
+        parent,
+        parentRange,
+        methods,
+        range: combineRanges(start.range, this.peek(-1).range),
+      };
+    }
     while (!this.at(TokenKind.RBrace, TokenKind.Eof)) {
-      const skeletonToken = this.match(TokenKind.KwSkeleton);
-      const ret = this.parseTypeExpr();
-      const methodName = this.expect(TokenKind.Identifier, "expected skeleton method name");
-      const method = this.parseFunctionBody(ret, methodName, true);
-      method.isSkeleton = true;
-      method.range = combineRanges(skeletonToken?.range ?? ret.range, method.range);
-      methods.push(method);
+      const before = this.pos;
+      methods.push(this.parseSkeletonMethod());
+      this.ensureProgress(before);
     }
     const end = this.expect(TokenKind.RBrace);
     return {
@@ -517,6 +611,54 @@ export class Parser {
       methods,
       range: combineRanges(start.range, end.range),
     };
+  }
+
+  private parseSkeletonMethod(): FunctionDeclNode {
+    const documentation = this.documentationBefore(this.current().range.start.offset);
+    const skeletonToken = this.match(TokenKind.KwSkeleton);
+    if (!skeletonToken) {
+      this.error(
+        this.current(),
+        "vela.parse.expectedSkeleton",
+        "expected 'skeleton' before type method declaration",
+        "type declarations contain skeleton method signatures such as skeleton I16 Read();",
+      );
+    }
+    const startRange = skeletonToken?.range ?? this.current().range;
+    const ret = this.parseTypeExpr();
+    const methodName = this.expect(TokenKind.Identifier, "expected skeleton method name");
+    this.expect(TokenKind.LParen);
+    const params = this.parseParamList();
+    this.expect(TokenKind.RParen);
+    let end = this.current();
+    if (this.match(TokenKind.Semicolon)) {
+      end = this.peek(-1);
+    } else {
+      this.error(
+        this.current(),
+        "vela.parse.expectedSkeletonTerminator",
+        "expected ';' after skeleton method declaration",
+        "type declarations contain method signatures only; move the implementation to a class",
+      );
+      if (this.at(TokenKind.LBrace)) {
+        end = this.skipBalancedBlock();
+      } else {
+        this.synchronize(new Set([TokenKind.Semicolon, TokenKind.RBrace]));
+        if (this.match(TokenKind.Semicolon)) {
+          end = this.peek(-1);
+        }
+      }
+    }
+    return this.withDocumentation<FunctionDeclNode>({
+      kind: "FunctionDecl",
+      returnType: ret,
+      name: methodName.value,
+      nameRange: methodName.range,
+      params,
+      body: [],
+      isSkeleton: true,
+      range: combineRanges(startRange, end.range),
+    }, documentation);
   }
 
   private isTypeStart(): boolean {
@@ -536,7 +678,7 @@ export class Parser {
     const ty = this.parseTypeExpr();
     const name = this.expect(TokenKind.Identifier, "expected declaration name");
     if (this.at(TokenKind.LParen)) {
-      return this.parseFunctionBody(ty, name, false);
+      return this.parseFunctionBody(ty, name);
     }
     let initializer: ExprNode | undefined;
     if (this.match(TokenKind.Assign)) {
@@ -575,7 +717,7 @@ export class Parser {
     };
   }
 
-  private parseFunctionBody(retType: TypeExprNode, nameToken: Token, forceSkeleton: boolean): FunctionDeclNode {
+  private parseFunctionBody(retType: TypeExprNode, nameToken: Token): FunctionDeclNode {
     this.expect(TokenKind.LParen);
     const params = this.parseParamList();
     this.expect(TokenKind.RParen);
@@ -590,18 +732,6 @@ export class Parser {
         body: [],
         isSkeleton: true,
         range: combineRanges(retType.range, end.range),
-      };
-    }
-    if (forceSkeleton) {
-      return {
-        kind: "FunctionDecl",
-        returnType: retType,
-        name: nameToken.value,
-        nameRange: nameToken.range,
-        params,
-        body: [],
-        isSkeleton: true,
-        range: combineRanges(retType.range, nameToken.range),
       };
     }
     const body = this.parseBlockBody();
@@ -626,6 +756,12 @@ export class Parser {
     params.push(this.parseParam());
     while (this.match(TokenKind.Comma)) {
       if (this.at(TokenKind.RParen, TokenKind.Eof)) {
+        this.error(
+          this.peek(-1),
+          "vela.parse.unexpectedTrailingComma",
+          "unexpected trailing comma in parameter list",
+          "remove the comma or add another parameter",
+        );
         break;
       }
       params.push(this.parseParam());
@@ -679,14 +815,20 @@ export class Parser {
   }
 
   private parseBlockBody(): BlockStmtNode {
-    const start = this.expect(TokenKind.LBrace);
+    const start = this.consumeExpected(TokenKind.LBrace);
     const body: StmtNode[] = [];
+    if (!start) {
+      const anchor = this.current().range.start;
+      return {
+        kind: "BlockStmt",
+        body,
+        range: makeRange(this.uri, anchor, anchor),
+      };
+    }
     while (!this.at(TokenKind.RBrace, TokenKind.Eof)) {
       const before = this.pos;
       body.push(this.parseStmt());
-      if (before === this.pos) {
-        this.advance();
-      }
+      this.ensureProgress(before);
     }
     const end = this.expect(TokenKind.RBrace);
     return {
@@ -699,7 +841,19 @@ export class Parser {
   private parseStmt(): StmtNode {
     try {
       if (this.at(TokenKind.LBrace) && !this.isMultiDispatchStatementStart()) {
-        return this.parseBlockBody();
+        const start = this.current();
+        const end = this.skipBalancedBlock();
+        this.error(
+          start,
+          "vela.parse.unexpectedBlockStatement",
+          "unexpected block statement",
+          "Vela uses braces for function, control-flow, ASM, and multi-dispatch bodies; standalone nested blocks are not supported by the compiler",
+        );
+        return {
+          kind: "ExprStmt",
+          expr: missingExpr(start.range),
+          range: combineRanges(start.range, end.range),
+        };
       }
       if (this.at(TokenKind.KwRet)) {
         return this.parseReturn();
@@ -739,7 +893,7 @@ export class Parser {
 
   private isMultiDispatchStatementStart(): boolean {
     let braceDepth = 0;
-    for (let offset = 0; ; offset++) {
+    for (let offset = 0; this.pos + offset < this.tokens.length; offset++) {
       const token = this.peek(offset);
       if (token.kind === TokenKind.Eof) {
         return false;
@@ -758,6 +912,7 @@ export class Parser {
         }
       }
     }
+    return false;
   }
 
   private isLocalVarDecl(): boolean {
@@ -839,13 +994,26 @@ export class Parser {
   private parseFor(): ForStmtNode {
     const start = this.expect(TokenKind.KwFor);
     this.expect(TokenKind.LParen);
-    const init = this.at(TokenKind.Semicolon) ? undefined : this.parseForInit();
-    if (!init) {
+    let init: StmtNode | undefined;
+    if (this.at(TokenKind.Semicolon)) {
+      this.missingForPart("initializer");
       this.expect(TokenKind.Semicolon);
+    } else {
+      init = this.parseForInit();
     }
-    const condition = this.at(TokenKind.Semicolon) ? undefined : this.parseExpr();
+    let condition: ExprNode | undefined;
+    if (this.at(TokenKind.Semicolon)) {
+      this.missingForPart("condition");
+    } else {
+      condition = this.parseExpr();
+    }
     this.expect(TokenKind.Semicolon);
-    const update = this.at(TokenKind.RParen) ? undefined : this.parseForUpdate();
+    let update: StmtNode | undefined;
+    if (this.at(TokenKind.RParen)) {
+      this.missingForPart("update");
+    } else {
+      update = this.parseForUpdate();
+    }
     this.expect(TokenKind.RParen);
     const body = this.parseBlockBody();
     return {
@@ -857,6 +1025,15 @@ export class Parser {
       body: body.body,
       range: combineRanges(start.range, body.range),
     };
+  }
+
+  private missingForPart(part: "initializer" | "condition" | "update"): void {
+    this.error(
+      this.current(),
+      "vela.parse.expectedForPart",
+      `expected ${part} in for loop`,
+      "Vela for loops use for (initializer; condition; update) { ... }",
+    );
   }
 
   private parseForInit(): StmtNode {
@@ -941,12 +1118,26 @@ export class Parser {
 
   private parseAsm(): AsmBlockNode {
     const start = this.expect(TokenKind.KwAsm);
-    this.expect(TokenKind.LParen);
     const bindings: AsmBindingNode[] = [];
     const inputs: AsmBindingNode[] = [];
     const outputs: AsmBindingNode[] = [];
-    while (!this.at(TokenKind.RParen, TokenKind.Eof)) {
-      const parsedTags = this.parseTags();
+    if (!this.consumeExpected(TokenKind.LParen)) {
+      return {
+        kind: "AsmBlock",
+        bindings,
+        inputs,
+        outputs,
+        body: [],
+        range: start.range,
+      };
+    }
+    const bindingListHasClose = this.hasAsmBindingListClose();
+    while (!this.at(TokenKind.RParen, TokenKind.LBrace, TokenKind.RBrace, TokenKind.Eof)) {
+      if (!bindingListHasClose && this.isStatementRecoveryStart() && !this.isAsmBindingStart()) {
+        break;
+      }
+      const before = this.pos;
+      const parsedTags = this.at(TokenKind.TagOpen) ? this.parseTags() : this.missingAsmBindingTag();
       const reg = this.expect(TokenKind.Identifier, "expected ASM register");
       this.expect(TokenKind.Assign);
       const variable = this.expect(TokenKind.Identifier, "expected ASM binding variable");
@@ -970,26 +1161,29 @@ export class Parser {
         outputs.push({ ...binding, direction: "out" });
       }
       this.match(TokenKind.Semicolon);
+      this.ensureProgress(before);
     }
-    this.expect(TokenKind.RParen);
-    this.expect(TokenKind.LBrace);
+    const close = this.consumeExpected(TokenKind.RParen);
     const body: string[] = [];
-    let currentLine = -1;
-    let currentTokens: string[] = [];
-    while (!this.at(TokenKind.RBrace, TokenKind.Eof)) {
-      const token = this.advance();
-      const line = token.range.start.line;
-      if (currentLine !== -1 && line !== currentLine && currentTokens.length > 0) {
-        body.push(currentTokens.join(" "));
-        currentTokens = [];
+    let end = close ?? this.peek(-1);
+    if (this.consumeExpected(TokenKind.LBrace)) {
+      let currentLine = -1;
+      let currentTokens: string[] = [];
+      while (!this.at(TokenKind.RBrace, TokenKind.Eof)) {
+        const token = this.advance();
+        const line = token.range.start.line;
+        if (currentLine !== -1 && line !== currentLine && currentTokens.length > 0) {
+          body.push(currentTokens.join(" "));
+          currentTokens = [];
+        }
+        currentLine = line;
+        currentTokens.push(token.lexeme);
       }
-      currentLine = line;
-      currentTokens.push(token.lexeme);
+      if (currentTokens.length > 0) {
+        body.push(currentTokens.join(" "));
+      }
+      end = this.expect(TokenKind.RBrace);
     }
-    if (currentTokens.length > 0) {
-      body.push(currentTokens.join(" "));
-    }
-    const end = this.expect(TokenKind.RBrace);
     return {
       kind: "AsmBlock",
       bindings,
@@ -998,6 +1192,81 @@ export class Parser {
       body,
       range: combineRanges(start.range, end.range),
     };
+  }
+
+  private hasAsmBindingListClose(): boolean {
+    let nestedParens = 0;
+    const terminator = this.tokens.slice(this.pos).find((token) => {
+      const kind = token.kind;
+      if (kind === TokenKind.LParen) {
+        nestedParens += 1;
+      } else if (kind === TokenKind.RParen) {
+        if (nestedParens === 0) {
+          return true;
+        }
+        nestedParens -= 1;
+      }
+      return nestedParens === 0 && (kind === TokenKind.LBrace || kind === TokenKind.RBrace || kind === TokenKind.Eof);
+    });
+    return terminator?.kind === TokenKind.RParen;
+  }
+
+  private isAsmBindingStart(): boolean {
+    return (
+      this.at(TokenKind.TagOpen) ||
+      (this.at(TokenKind.Identifier) &&
+        /^R[0-9]+$/u.test(this.current().value) &&
+        this.peek(1).kind === TokenKind.Assign &&
+        this.peek(2).kind === TokenKind.Identifier)
+    );
+  }
+
+  private isStatementRecoveryStart(): boolean {
+    if (
+      this.at(
+        TokenKind.Semicolon,
+        TokenKind.KwRet,
+        TokenKind.KwIf,
+        TokenKind.KwFor,
+        TokenKind.KwWhile,
+        TokenKind.KwAsm,
+        TokenKind.BiFree,
+        TokenKind.BiPrint,
+      )
+    ) {
+      return true;
+    }
+    if (this.isTypeStart() && this.isLocalVarDecl()) {
+      return true;
+    }
+    return this.at(
+      TokenKind.IntLiteral,
+      TokenKind.FloatLiteral,
+      TokenKind.StringLiteral,
+      TokenKind.CharLiteral,
+      TokenKind.NullLiteral,
+      TokenKind.Identifier,
+      TokenKind.LParen,
+      TokenKind.LBrace,
+      TokenKind.BiInit,
+      TokenKind.BiMalloc,
+      TokenKind.BiSizeOf,
+      TokenKind.BiCast,
+      TokenKind.Not,
+      TokenKind.Minus,
+      TokenKind.Star,
+      TokenKind.Ampersand,
+    );
+  }
+
+  private missingAsmBindingTag(): { tags: string[]; ranges: VelaRange[] } {
+    this.error(
+      this.current(),
+      "vela.parse.expectedAsmBindingTag",
+      "expected [[in]] or [[out]] before ASM binding",
+      "ASM bindings use [[in]] R0 = value; or [[out]] R0 = value;",
+    );
+    return { tags: [], ranges: [] };
   }
 
   private parseExprOrAssign(): StmtNode {
@@ -1209,14 +1478,6 @@ export class Parser {
         range: token.range,
       } satisfies CharLiteralNode;
     }
-    if (this.at(TokenKind.BoolTrue, TokenKind.BoolFalse)) {
-      this.advance();
-      return {
-        kind: "BoolLiteral",
-        value: token.kind === TokenKind.BoolTrue,
-        range: token.range,
-      } satisfies BoolLiteralNode;
-    }
     if (this.at(TokenKind.NullLiteral)) {
       this.advance();
       return {
@@ -1368,11 +1629,33 @@ export class Parser {
     args.push(this.parseExpr());
     while (this.match(TokenKind.Comma)) {
       if (this.at(TokenKind.RParen, TokenKind.Eof)) {
+        this.error(
+          this.peek(-1),
+          "vela.parse.unexpectedTrailingComma",
+          "unexpected trailing comma in argument list",
+          "remove the comma or add another argument",
+        );
         break;
       }
       args.push(this.parseExpr());
     }
     return args;
+  }
+
+  private skipBalancedBlock(): Token {
+    const start = this.expect(TokenKind.LBrace);
+    let end = start;
+    let depth = 1;
+    while (!this.at(TokenKind.Eof) && depth > 0) {
+      const token = this.advance();
+      end = token;
+      if (token.kind === TokenKind.LBrace) {
+        depth += 1;
+      } else if (token.kind === TokenKind.RBrace) {
+        depth -= 1;
+      }
+    }
+    return end;
   }
 
   private synchronize(sync: Set<TokenKind>): void {
@@ -1385,8 +1668,14 @@ export class Parser {
   }
 }
 
-export function parseVela(text: string, uri: string, tokens: Token[], diagnostics: VelaDiagnostic[]): ParseResult {
-  const parser = new Parser(tokens, diagnostics, uri, text);
+export function parseVela(
+  text: string,
+  uri: string,
+  tokens: Token[],
+  diagnostics: VelaDiagnostic[],
+  allTokens: Token[] = tokens,
+): ParseResult {
+  const parser = new Parser(tokens, diagnostics, uri, text, allTokens);
   const result = parser.parse();
   return { ...result, text };
 }

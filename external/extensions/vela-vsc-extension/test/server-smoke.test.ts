@@ -131,7 +131,7 @@ describe("packaged Vela LSP server", () => {
       const python = await resolvePythonRuntime({ projectRoot: tempRoot, minimumVersion: [3, 13] });
       expect(python.command, python.error).toBeTruthy();
       const cpuRoot = resolve(root, "..", "..", "..", "..", "CPU");
-      expect(existsSync(join(cpuRoot, "run.py")), "current CPU run.py must be available for the real RTL smoke test").toBe(true);
+      expect(existsSync(join(cpuRoot, "src", "cpu", "simulation", "runner.py")), "current CPU checkout must be available for the real RTL smoke test").toBe(true);
       writeFileSync(sourcePath, "module app { I16 Add(I16 a, I16 b) { ret a + b; } I16 main() { I16 result = Add(19, 23); Print(result); ret result; } }");
       await rpc.request("initialize", {
         processId: process.pid,

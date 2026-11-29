@@ -1,0 +1,12 @@
+module app {
+    import stdlib::types::{bool};
+    I16 Loop() {
+        Bool flag = true;
+        while (flag) {
+            ret 1;
+        }
+    }
+    I16 main() {
+        ret Loop();
+    }
+}

@@ -1,0 +1,14 @@
+module app {
+    I16 main() {
+        ASM() {
+            B target
+        }
+        ASM() {
+        target:
+        }
+        ASM() {
+        target:
+        }
+        ret 0;
+    }
+}

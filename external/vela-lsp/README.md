@@ -88,7 +88,9 @@ Supported settings:
 - `vela.formatting.enabled`: enable formatter handlers.
 - `vela.trace.server`: enable structured trace logging.
 - `vela.devCommands.dumpSymbolIndex`: enable the development-only symbol index dump command.
-- `vela.cpuSimulatorPath`: optional path used by run-oriented integrations.
+- `vela.cpuSimulatorPath`: CPU repository root (the directory containing
+  `src/cpu/simulation/runner.py`) used by `vela.runCurrentProgram`; a `run.py`
+  inside that checkout is accepted for older settings.
 
 ## Commands
 
@@ -97,8 +99,10 @@ Supported settings:
 - `vela.compileWorkspaceEntry`: compile `vela.workspaceEntry`.
 - `vela.showAssembly`: compile and open a read-only `vela-asm:` document.
 - `vela.runCurrentProgram`: compile the current file and run the generated
-  `.de1` with `python run.py <file.de1>`. This command is disabled until
-  `vela.cpuSimulatorPath` points to the CPU repository directory or its `run.py`.
+  `.de1` through `src.cpu.simulation.runner.run_snapshot` of the CPU checkout
+  (`run.py` is not used). The output keeps the `run.py` format; failures print
+  `Error: <message>` on stderr. This command is disabled until
+  `vela.cpuSimulatorPath` points to the CPU repository root.
 - `vela.restartServer`: report that the client should restart the server.
 - `vela.dumpSymbolIndex`: development-only index dump, gated by
   `vela.devCommands.dumpSymbolIndex`.

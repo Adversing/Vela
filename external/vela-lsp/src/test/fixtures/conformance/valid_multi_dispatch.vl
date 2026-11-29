@@ -1,0 +1,14 @@
+module app {
+    class Shape {
+        I16 width;
+        I16 Area() { ret width; }
+    }
+    I16 main() {
+        Shape a = Init<Shape>();
+        Shape b = Init<Shape>();
+        {a, b}.Area();
+        Free(a);
+        Free(b);
+        ret 0;
+    }
+}

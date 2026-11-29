@@ -300,3 +300,27 @@ def test_loop_completion_proof_uses_actual_source_initializer_and_constructor(tm
 def test_raw_class_layout_is_not_a_boolean_value():
     with pytest.raises(SemanticError, match="condition must be Bool"):
         checked("I16 main(){if (*false) {ret 1;} ret 0;}")
+
+
+def bool_init_warnings(checker):
+    return [(d.message, d.location.line, d.location.column) for d in checker.diagnostics.diagnostics]
+
+
+@pytest.mark.parametrize("body", [
+    "import stdlib::types::{bool}; I16 main() { Bool owned = Init<Bool>(val: 2); Free(owned); ret 0; }",
+    "import stdlib::types::{bool}; [[static]] Bool ready = Init<Bool>(val: 1); I16 main() { if (ready) { ret 1; } ret 0; }",
+])
+def test_explicit_bool_init_in_a_program_warns_once_at_the_init(body):
+    _, checker = checked(body)
+    column = len("module app { ") + body.index("Init<Bool>") + 1
+    assert bool_init_warnings(checker) == [
+        ("explicit Init<Bool> creates a separate mutable Bool; use true or false", 1, column),
+    ]
+
+
+def test_canonical_bool_values_and_same_named_classes_do_not_warn():
+    # bool.vl's own Init<Bool> declarations are checked here too and must stay silent.
+    _, checker = checked("I16 main() { Bool flag = true; I16 x = 1; if (flag && x < 2) { ret 1; } ret 0; }")
+    assert bool_init_warnings(checker) == []
+    _, checker = checked("class Bool { I8 v; } I16 main() { Bool b = Init<Bool>(); Free(b); ret 0; }")
+    assert bool_init_warnings(checker) == []

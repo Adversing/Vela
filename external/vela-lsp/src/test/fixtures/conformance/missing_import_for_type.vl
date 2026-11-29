@@ -1,0 +1,6 @@
+module app {
+    I16 main() {
+        Int boxed = 1;
+        ret 0;
+    }
+}

@@ -1,0 +1,13 @@
+module app {
+    I16 main() {
+        I16 x = 20;
+        I16 y = 0;
+        ASM(
+            [[in]] R0 = x;
+            [[out]] R1 = y;
+        ) {
+            ADD R1, R0, R0
+        }
+        ret y;
+    }
+}

@@ -1,0 +1,10 @@
+module app {
+    class Cell {
+        I16 v;
+        OnAlloc(I16 start) { v = start; }
+    }
+    [[static]] Cell stable = Init<Cell>(start: 40);
+    I16 main() {
+        ret stable.v;
+    }
+}

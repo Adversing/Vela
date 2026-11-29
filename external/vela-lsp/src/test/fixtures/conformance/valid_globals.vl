@@ -1,0 +1,12 @@
+module app {
+    I16 counter = 0;
+    U0 Bump() {
+        counter += 1;
+        ret;
+    }
+    I16 main() {
+        Bump();
+        Bump();
+        ret counter;
+    }
+}

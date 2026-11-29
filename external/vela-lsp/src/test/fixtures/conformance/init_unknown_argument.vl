@@ -1,0 +1,10 @@
+module app {
+    class Box {
+        I16 size;
+        OnAlloc(I16 side) { size = side; }
+    }
+    I16 main() {
+        Box b = Init<Box>(height: 2);
+        ret 0;
+    }
+}

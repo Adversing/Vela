@@ -337,6 +337,8 @@ explicit unsafe escape hatch.
 neither a destructor nor the allocator. This also holds through aliases and
 pointer casts. In contrast, an explicit `Init<Bool>(val: 7)` creates an
 independent mutable heap object, which its owner must release with `Free`.
+Outside `stdlib/types/bool.vl`, the compiler warns about every explicit
+`Init<Bool>`: write `Bool flag = true;`, `false`, or a comparison instead.
 `Normalize()` returns a shared canonical result without changing that heap
 object. `Bool.Equals` and `Bool.Xor` retain raw-payload comparison semantics;
 different nonzero payloads are both truthy but compare unequal.
@@ -861,7 +863,8 @@ asm-binding:
 ### Constraints
 
 Binding registers shall be `R0` through `R9`. Binding variables shall name
-visible variables or parameters.
+visible variables or parameters. Bindings appear only in the parenthesized
+list: tag syntax such as `[[in]]` inside the raw body is an error.
 
 The raw body follows DE1 syntax. Its comments use `//` and `/* ... */`, never
 `#`. The optional `#` prefix is accepted for shift amounts in shift
@@ -880,8 +883,10 @@ body.
 An inline label resolves within its defining block first. Other blocks can
 reference a uniquely named inline label; an ambiguous nonlocal reference is
 an error. Reusing a local label in separate blocks does not create a target
-symbol collision. Existing S-suffixed shift spellings retain their condition
-and special-register behavior through normalization to current CPU syntax.
+symbol collision. These label rules apply to every block in the program,
+including blocks that are never executed. Existing S-suffixed shift
+spellings retain their condition and special-register behavior through
+normalization to current CPU syntax.
 
 ### Example
 

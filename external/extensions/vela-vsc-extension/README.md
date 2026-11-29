@@ -102,7 +102,7 @@ documentation from external Markdown files.
 - `vela.trace.server`: server trace logging in the Vela output channel.
 - `vela.devCommands.dumpSymbolIndex`: enables the development symbol dump.
 - `vela.statusBar.enabled`: shows LSP and Python runtime state in the status bar.
-- `vela.cpuSimulatorPath`: path to the CPU repository directory or `run.py`.
+- `vela.cpuSimulatorPath`: path to the CPU repository root (the directory containing `src/cpu/simulation/runner.py`).
 
 Project paths and Python settings are resource-scoped and can be set separately
 in each folder of a multi-root workspace. Relative `vela.projectRoot` values are
@@ -200,9 +200,11 @@ stdlib source provided by the server.
 ## CPU Simulator
 
 `Vela: Run Current Program` first compiles the active file, then runs the
-generated `.de1` through the resolved Python runtime. Set
-`vela.cpuSimulatorPath` to the CPU repository directory containing `run.py`, or
-directly to the `run.py` file. The simulator setting is resource-scoped, so each
+generated `.de1` through the resolved Python runtime, calling the CPU's public
+`src.cpu.simulation.runner.run_snapshot` API. Set `vela.cpuSimulatorPath` to the
+CPU repository root, the directory containing `src/cpu/simulation/runner.py`; a
+`run.py` inside that checkout is accepted for older settings, but it is never
+executed and is not required. The simulator setting is resource-scoped, so each
 folder in a multi-root workspace can target a different CPU checkout. The Run
 command requires Python 3.13+, even if compile commands already succeeded with
 Python 3.12. Before starting the compiler, the extension checks that both
@@ -228,7 +230,7 @@ then copies only runtime artifacts. It does not install packages in or clean the
 sibling `external/vela-lsp` checkout.
 
 The full test suite compiles and runs a packaged program through the sibling
-`CPU/run.py` and Icarus RTL. It requires that CPU checkout, Python 3.13+, and
+CPU checkout (`CPU/src/cpu/simulation/runner.py`) and Icarus RTL. It requires that CPU checkout, Python 3.13+, and
 `iverilog`/`vvp` on the test process's `PATH`; missing tools fail the smoke test.
 After building the sibling LSP and a VSIX, Windows development builds can verify
 the archive against the compiler, stdlib, and LSP output with
@@ -257,7 +259,8 @@ Use a `.vl` path relative to `vela.projectRoot` or the workspace folder. The
 entry must stay under that root.
 
 CPU simulator is not configured:
-Set `vela.cpuSimulatorPath` before using `Vela: Run Current Program`.
+Set `vela.cpuSimulatorPath` to the CPU repository root (the directory containing
+`src/cpu/simulation/runner.py`) before using `Vela: Run Current Program`.
 
 Icarus Verilog tools are missing:
 Install Icarus Verilog and verify both `iverilog -V` and `vvp -V` in the same

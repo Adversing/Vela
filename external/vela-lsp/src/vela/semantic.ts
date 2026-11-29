@@ -2,6 +2,7 @@ import { DiagnosticSeverity } from "vscode-languageserver/node";
 import {
   ASM_REGISTER_NAMES,
   ASM_TAG_NAMES,
+  MODULE_TAG_NAMES,
   AliasDeclNode,
   AnalysisResult,
   AsmBlockNode,
@@ -57,6 +58,7 @@ import {
   typeToString,
 } from "./model.js";
 import { moduleNeedsCanonicalBool } from "./booleanSemantics.js";
+import { asmLabels, asmLines, asmNonlocalReferences, asmShiftProblems, collectAsmBlocks, type AsmProblem } from "./inlineAsm.js";
 
 const PRIMITIVE_TO_BOXED: Record<string, string> = {
   I16: "Int",
@@ -132,6 +134,8 @@ class Analyzer {
   private readonly functions = new Map<string, FunctionSignature>();
   private readonly typeExpressionModules = new WeakMap<TypeExprNode, ModuleDeclNode>();
   private readonly resolvedTypes = new WeakMap<TypeExprNode, VelaType>();
+  private asmLabelDefinitions: Map<string, number> | undefined;
+  private readonly canonicalBoolProblemsCache = new Map<ModuleDeclNode, { message: string; range: VelaRange; declaration: boolean }[]>();
   private readonly resolvingAliases = new Set<VelaSymbol>();
   private readonly failedAliasIds = new Set<string>();
   private readonly processedTags = new WeakSet<ClassDeclNode>();
@@ -215,6 +219,11 @@ class Analyzer {
     this.validateTopLevel(module, this.importClosure(module));
     this.defineAliases(module);
     this.defineValues(module);
+    if (module === this.canonicalBoolModule()) {
+      for (const problem of this.canonicalBoolProblems(module).filter((candidate) => candidate.declaration)) {
+        this.addDiagnostic("vela.sem.canonicalBoolDefinition", problem.message, problem.range);
+      }
+    }
     this.checkTopLevelBodies(module);
   }
 
@@ -405,26 +414,73 @@ class Analyzer {
   private booleanResultType(range: VelaRange): VelaType {
     const module = this.canonicalBoolModule();
     const cls = module?.body.find((node): node is ClassDeclNode => node.kind === "ClassDecl" && node.name === "Bool");
-    const constants = module?.body.filter((node): node is VarDeclNode => node.kind === "VarDecl" && ["true", "false"].includes(node.name));
-    const valid = cls && constants?.length === 2 && ["true", "false"].every((name) => constants.some((node) => node.name === name
-      && node.typeExpr.kind === "NamedType" && node.typeExpr.name === "Bool"
-      && node.tags.includes("static") && node.initializer?.kind === "InitExpr" && node.initializer.className === "Bool"
-      && node.initializer.kwargs.length === 1 && node.initializer.kwargs[0]?.name === cls.onAlloc?.params[0]?.name
-      && intLiteralValue(node.initializer.kwargs[0]!.value) !== undefined
-      && intFits(intLiteralValue(node.initializer.kwargs[0]!.value)!, I8)))
-      && cls.onAlloc?.params.length === 1 && cls.onAlloc.params[0]?.typeExpr.kind === "NamedType"
-      && cls.onAlloc.params[0].typeExpr.name === "I8"
-      && cls.fields.some((field) => field.name === "value" && field.typeExpr.kind === "NamedType" && field.typeExpr.name === "I8");
-    if (!module || !cls || !valid) {
+    const problems = module ? this.canonicalBoolProblems(module) : [];
+    if (!module || !cls || problems.length > 0) {
       if (!this.reportedBoolDefinitions.has(this.currentModule)) {
         this.reportedBoolDefinitions.add(this.currentModule);
-        this.addDiagnostic("vela.sem.canonicalBoolDefinition", "boolean expressions require the canonical stdlib Bool class and static true/false source declarations", range,
-          "restore stdlib/types/bool.vl or configure the correct stdlib path");
+        this.addDiagnostic("vela.sem.canonicalBoolDefinition",
+          module ? `boolean expressions require a valid stdlib::types::bool: ${problems[0]!.message}` : "boolean expressions require stdlib::types::bool source definitions",
+          range, "restore stdlib/types/bool.vl or configure the correct stdlib path",
+          problems.map((problem) => ({ message: problem.message, range: problem.range })));
       }
       return UNKNOWN;
     }
     const type = this.ensureClassType("Bool", new Set(), cls);
     return { kind: "ptr", inner: type, implicitClassReference: true };
+  }
+
+  /**
+   * The compiler's checks of the canonical bool module, in its order (type_checker.py
+   * `_validate_static_object`, `_validate_boolean_declarations`, `_check_init_args`). `declaration`
+   * marks the rules that exist only for this module; the others are general checks of its source.
+   */
+  private canonicalBoolProblems(module: ModuleDeclNode): { message: string; range: VelaRange; declaration: boolean }[] {
+    const cached = this.canonicalBoolProblemsCache.get(module);
+    if (cached) return cached;
+    const problems: { message: string; range: VelaRange; declaration: boolean }[] = [];
+    const globals = module.body.filter((node): node is VarDeclNode => node.kind === "VarDecl");
+    for (const node of globals.filter((global) => global.tags.includes("static"))) {
+      const type = this.resolveType(node.typeExpr);
+      const init = node.initializer;
+      if (!(type.kind === "ptr" && type.inner.kind === "class" && init?.kind === "InitExpr" && init.className === type.inner.name)) {
+        problems.push({ message: `static object '${node.name}' requires a concrete class Init initializer`, range: node.range, declaration: false });
+      } else if (init.kwargs.some((arg) => !isStaticSourceValue(arg.value))) {
+        problems.push({ message: `static object '${node.name}' requires static literal or static-object arguments`, range: node.range, declaration: false });
+      }
+    }
+    const cls = module.body.find((node): node is ClassDeclNode => node.kind === "ClassDecl" && node.name === "Bool");
+    const classType = cls ? this.ensureClassType("Bool", new Set(), cls) : undefined;
+    if (classType?.kind !== "class" || !classType.fields.some((field) => field.name === "value" && this.typeEquals(field.type, I8))) {
+      problems.push({ message: "stdlib::types::bool requires class Bool with an I8 value field", range: module.nameRange, declaration: true });
+    }
+    for (const name of ["true", "false"]) {
+      const decl = globals.find((global) => global.name === name);
+      if (!decl || !decl.tags.includes("static") || !isBoolLike(this.resolveType(decl.typeExpr))) {
+        problems.push({ message: `stdlib::types::bool must declare [[static]] Bool ${name} = Init<Bool>(...)`, range: module.nameRange, declaration: true });
+      }
+    }
+    for (const decl of globals.filter((global) => ["true", "false"].includes(global.name))) {
+      if (cls && decl.initializer?.kind === "InitExpr" && decl.initializer.className === "Bool") {
+        const argTypes = decl.initializer.kwargs.map((arg) => this.staticSourceValueType(arg.value, module));
+        problems.push(...this.initArgumentProblems(cls, decl.initializer, argTypes).map((problem) => ({ message: problem.message, range: problem.range, declaration: false })));
+      }
+    }
+    this.canonicalBoolProblemsCache.set(module, problems);
+    return problems;
+  }
+
+  /** Type of a static initializer argument, without recording it in this file's analysis. */
+  private staticSourceValueType(expr: ExprNode, module: ModuleDeclNode): VelaType {
+    switch (expr.kind) {
+      case "IntLiteral": return expr.value <= 0x7fff ? I16 : U16;
+      case "FloatLiteral": return F16;
+      case "StringLiteral": return { kind: "ptr", inner: U8 };
+      case "CharLiteral": return U8;
+      case "NullLiteral": return NULL_PTR;
+      case "UnaryExpr": return expr.operand.kind === "FloatLiteral" ? F16 : I16;
+      case "IdentifierExpr": return this.moduleScopes.get(module)?.symbols.get(expr.name)?.type ?? UNKNOWN;
+      default: return UNKNOWN;
+    }
   }
 
   private addUnsupportedImportNameDiagnostics(imp: ImportDeclNode): boolean {
@@ -796,7 +852,7 @@ class Analyzer {
               field.tagRanges[tagIndex] ?? field.range,
               "the compiler ignores unrecognized field tags; supported LSP features use get, set, and visible",
               undefined,
-              DiagnosticSeverity.Hint,
+              DiagnosticSeverity.Warning,
             );
             continue;
           }
@@ -1042,6 +1098,9 @@ class Analyzer {
         this.addDiagnostic("vela.sem.explicitStoreable", `class '${node.name}' must not explicitly extend Storeable; all classes inherit Storeable implicitly`, node.parentRange ?? node.nameRange);
       }
       const parentSymbol = node.parent ? this.lookup(node.parent, new Set(["class", "type"])) : undefined;
+      if (parentSymbol && node.parent && node.parentRange) {
+        this.addReference(parentSymbol, node.parent, node.parentRange);
+      }
       const hasVisibleParent = !node.parent || !!parentSymbol;
       if (node.parent && !hasVisibleParent) {
         this.addDiagnostic(
@@ -1198,6 +1257,18 @@ class Analyzer {
   }
 
   private checkGlobalVar(node: VarDeclNode): void {
+    node.tags.forEach((tag, index) => {
+      if (!MODULE_TAG_NAMES.includes(tag as (typeof MODULE_TAG_NAMES)[number]) && tag !== "visible") {
+        this.addDiagnostic(
+          "vela.sem.unknownTag",
+          `unknown module declaration tag '${tag}'`,
+          node.tagRanges[index] ?? node.range,
+          "the compiler ignores tags other than static and visible on module-level declarations",
+          undefined,
+          DiagnosticSeverity.Warning,
+        );
+      }
+    });
     const type = this.resolveType(node.typeExpr);
     if (node.tags.includes("static")) {
       if (type.kind !== "ptr" || type.inner.kind !== "class" || node.initializer?.kind !== "InitExpr") {
@@ -1286,7 +1357,7 @@ class Analyzer {
         continue;
       }
       const paramSymbol = this.addSymbol({
-        id: localId(this.parse.uri, fn.name, "param", param.name, param.nameRange.start.offset),
+        id: paramSymbolId(this.parse.uri, fn, param),
         name: param.name,
         kind: "param",
         type: paramType,
@@ -1488,7 +1559,7 @@ class Analyzer {
     const type = this.checkExpr(expr);
     if (isBoolLike(type)) this.booleanResultType(expr.range);
     if (type.kind !== "unknown" && !isBoolLike(type)) {
-      this.addDiagnostic(`vela.sem.${kind}Condition`, `${kind} condition must be Bool, got ${typeToString(type)}; use a comparison (e.g. x != 0)`, expr.range);
+      this.addDiagnostic(`vela.sem.${kind}Condition`, `${kind} condition must be Bool, got ${typeToString(type)}; use a comparison (e.g. ${kind === "for" ? "i < n" : "x != 0"})`, expr.range);
     }
   }
 
@@ -1527,6 +1598,41 @@ class Analyzer {
         }
       }
     }
+    this.checkAsmBody(stmt);
+  }
+
+  /** The code generator's inline ASM rules (cpu_target.py), with its messages. */
+  private checkAsmBody(stmt: AsmBlockNode): void {
+    const lines = asmLines(stmt.bodyTokens);
+    const problems: AsmProblem[] = [];
+    const local = asmLabels(lines, problems);
+    lines.forEach((line) => asmShiftProblems(line, problems));
+    for (const reference of asmNonlocalReferences(lines, local)) {
+      if ((this.inlineAsmLabelDefinitions().get(reference.name) ?? 0) > 1) {
+        problems.push({ message: `ambiguous nonlocal inline ASM label '${reference.name}'`, range: reference.range });
+      }
+    }
+    for (const problem of problems) {
+      this.addDiagnostic("vela.sem.invalidInlineAsm", problem.message, problem.range);
+    }
+  }
+
+  /**
+   * Number of ASM blocks defining each label across this file's modules and their imports. The
+   * compiler resolves a nonlocal label among every compiled block; it raises the ambiguity only
+   * for reachable code, the LSP for every block.
+   */
+  private inlineAsmLabelDefinitions(): Map<string, number> {
+    if (!this.asmLabelDefinitions) {
+      const modules = new Set(this.parse.program.modules.flatMap((module) => [module, ...this.importClosure(module)]));
+      this.asmLabelDefinitions = new Map();
+      for (const block of collectAsmBlocks([...modules])) {
+        for (const name of asmLabels(asmLines(block.bodyTokens), []).keys()) {
+          this.asmLabelDefinitions.set(name, (this.asmLabelDefinitions.get(name) ?? 0) + 1);
+        }
+      }
+    }
+    return this.asmLabelDefinitions;
   }
 
   private checkExpr(expr: ExprNode, write = false): VelaType {
@@ -1862,12 +1968,41 @@ class Analyzer {
       return UNKNOWN;
     }
     this.addReference(classSymbol, expr.className, expr.classNameRange);
+    // Compiler warning: bool.vl itself must build true/false with Init<Bool>; everyone else uses them.
+    if (classType.canonicalBool && this.currentModule !== this.canonicalBoolModule()) {
+      this.addDiagnostic(
+        "vela.sem.explicitBoolInit",
+        "explicit Init<Bool> creates a separate mutable Bool; use true or false",
+        expr.range,
+        "use the shared true or false objects (Bool flag = true;) or a comparison",
+        undefined,
+        DiagnosticSeverity.Warning,
+      );
+    }
+    const constructorDecl = classSymbol.decl.onAlloc;
+    for (const arg of expr.kwargs) {
+      const param = constructorDecl?.params.find((candidate) => candidate.name === arg.name);
+      if (constructorDecl && param) {
+        this.addReference({ id: paramSymbolId(classSymbol.uri, constructorDecl, param) }, arg.name, arg.nameRange);
+      }
+    }
     const onAlloc = this.directLifecycleSymbolForClassSymbol(classSymbol, "OnAlloc");
     if (onAlloc) {
       this.addCallEdge(onAlloc, expr.classNameRange);
     }
-    const params = classSymbol.decl.onAlloc?.params ?? [];
-    this.checkArity(`Init<${expr.className}>`, params.length, expr.kwargs.length, expr.range);
+    for (const problem of this.initArgumentProblems(classSymbol.decl, expr, argTypes)) {
+      this.addDiagnostic(problem.code, problem.message, problem.range, problem.hint);
+    }
+    return { kind: "ptr", inner: classType };
+  }
+
+  /** `_check_init_args`: arity, then each argument's name and type against the class's own OnAlloc. */
+  private initArgumentProblems(cls: ClassDeclNode, expr: InitExprNode, argTypes: VelaType[]): { code: string; message: string; range: VelaRange; hint?: string }[] {
+    const problems: { code: string; message: string; range: VelaRange; hint?: string }[] = [];
+    const params = cls.onAlloc?.params ?? [];
+    if (params.length !== expr.kwargs.length) {
+      problems.push({ code: "vela.sem.arity", message: `Init<${expr.className}> expects ${params.length} ${params.length === 1 ? "argument" : "arguments"}, got ${expr.kwargs.length}`, range: expr.range, hint: "adjust the argument list to match the declaration" });
+    }
     const expectedNames = params.map((param) => param.name);
     expr.kwargs.forEach((arg, index) => {
       const param = params[index];
@@ -1875,18 +2010,15 @@ class Analyzer {
         return;
       }
       if (arg.name !== param.name) {
-        this.addDiagnostic("vela.sem.initArgName", `argument ${index + 1} of Init<${expr.className}> is named '${arg.name}', expected '${param.name}'`, arg.nameRange, didYouMean(arg.name, expectedNames) ?? "Init<T> arguments are named but lowered in OnAlloc parameter order");
+        problems.push({ code: "vela.sem.initArgName", message: `argument ${index + 1} of Init<${expr.className}> is named '${arg.name}', expected '${param.name}'`, range: arg.nameRange, hint: didYouMean(arg.name, expectedNames) ?? "Init<T> arguments are named but lowered in OnAlloc parameter order" });
       }
       const actual = argTypes[index]!;
       const expected = this.resolveType(param.typeExpr);
-      if (!this.argumentCompatible(expected, actual, arg.value)) {
-        if (this.hasOutOfRangeLiteralForSameIntType(expected, actual, arg.value)) {
-          return;
-        }
-        this.addDiagnostic("vela.sem.initArgType", `argument '${arg.name}' of Init<${expr.className}> expects ${sourceTypeToString(expected, param.typeExpr)}, got ${this.actualTypeDescription(actual, arg.value, expected)}`, arg.value.range, this.compatibilityHint(expected, actual));
+      if (!this.argumentCompatible(expected, actual, arg.value) && !this.hasOutOfRangeLiteralForSameIntType(expected, actual, arg.value)) {
+        problems.push({ code: "vela.sem.initArgType", message: `argument '${arg.name}' of Init<${expr.className}> expects ${sourceTypeToString(expected, param.typeExpr)}, got ${this.actualTypeDescription(actual, arg.value, expected)}`, range: arg.value.range, hint: this.compatibilityHint(expected, actual) });
       }
     });
-    return { kind: "ptr", inner: classType };
+    return problems;
   }
 
   private checkMalloc(expr: MallocExprNode): VelaType {
@@ -1958,7 +2090,9 @@ class Analyzer {
     }
     try {
       const type = this.resolveTypeExpression(typeExpr);
-      if (type.kind !== "unknown") this.resolvedTypes.set(typeExpr, type);
+      // Names are registered before any type is resolved, so an unknown result is final. Caching it
+      // reports a global or signature type once, not once per resolution pass.
+      this.resolvedTypes.set(typeExpr, type);
       return type;
     } finally {
       this.currentModule = previousModule;
@@ -2304,22 +2438,24 @@ class Analyzer {
     return false;
   }
 
+  /** `_is_canonical_true`: `true` or `false` whose payload, read through Bool's one-assignment constructor, is nonzero. */
   private provablyTrueCondition(expr: ExprNode): boolean {
-    const symbol = this.expressionSymbols.get(expr);
+    const decl = this.expressionSymbols.get(expr)?.decl;
     const module = this.canonicalBoolModule();
-    if (!symbol?.staticObject || symbol.decl?.kind !== "VarDecl" || !module?.body.includes(symbol.decl)) return false;
-    const initializer = symbol.decl.initializer;
+    if (decl?.kind !== "VarDecl" || !["true", "false"].includes(decl.name) || !module?.body.includes(decl)) return false;
     const cls = module.body.find((node): node is ClassDeclNode => node.kind === "ClassDecl" && node.name === "Bool");
     const constructor = cls?.onAlloc;
-    if (initializer?.kind !== "InitExpr" || initializer.kwargs.length !== 1 || constructor?.body.length !== 1 || constructor.params.length !== 1) return false;
+    if (!constructor || constructor.body.length !== 1) return false;
     const assignment = constructor.body[0]!;
-    if (assignment.kind !== "Assignment" || assignment.op !== "=" || assignment.value.kind !== "IdentifierExpr"
-      || assignment.value.name !== constructor.params[0]!.name) return false;
+    if (assignment.kind !== "Assignment" || assignment.op !== "=" || assignment.value.kind !== "IdentifierExpr") return false;
     const target = assignment.target;
-    const payloadTarget = target.kind === "IdentifierExpr" && target.name === "value" && constructor.params[0]!.name !== "value"
+    const payloadTarget = target.kind === "IdentifierExpr" && target.name === "value"
       || target.kind === "FieldAccessExpr" && target.fieldName === "value" && target.obj.kind === "IdentifierExpr" && target.obj.name === "self";
-    const payload = intLiteralValue(initializer.kwargs[0]!.value);
-    return payloadTarget && payload !== undefined && intFits(payload, I8) && payload !== 0;
+    const parameterName = assignment.value.name;
+    // dict(kwargs): a repeated argument name keeps its last value.
+    const value = decl.initializer?.kind === "InitExpr" ? [...decl.initializer.kwargs].reverse().find((arg) => arg.name === parameterName)?.value : undefined;
+    const payload = value ? intLiteralValue(value) : undefined;
+    return payloadTarget && payload !== undefined && payload !== 0;
   }
 
   private checkMain(): void {
@@ -2677,7 +2813,7 @@ class Analyzer {
     }
   }
 
-  private addReference(symbol: VelaSymbol, name: string, range: VelaRange, write = false): void {
+  private addReference(symbol: Pick<VelaSymbol, "id">, name: string, range: VelaRange, write = false): void {
     if (this.currentModule && !this.rootModules.has(this.currentModule)) {
       return;
     }
@@ -2918,6 +3054,12 @@ function primitiveBoxedSuggestion(type: VelaType): string | undefined {
   return undefined;
 }
 
+/** `_validate_static_object` arguments: literals, a negated numeric literal, or a name. */
+function isStaticSourceValue(expr: ExprNode): boolean {
+  return ["IntLiteral", "FloatLiteral", "CharLiteral", "StringLiteral", "NullLiteral", "IdentifierExpr"].includes(expr.kind)
+    || expr.kind === "UnaryExpr" && expr.op === "-" && (expr.operand.kind === "IntLiteral" || expr.operand.kind === "FloatLiteral");
+}
+
 function intLiteralValue(expr: ExprNode): number | undefined {
   if (expr.kind === "IntLiteral") {
     return expr.value;
@@ -2985,6 +3127,10 @@ function classDeclKey(moduleName: string, className: string): string {
 
 function memberId(uri: string, className: string, kind: string, name: string, moduleName?: string): string {
   return `${uri}#${className}.${kind}.${name}${moduleName ? `@${moduleName}` : ""}`;
+}
+
+function paramSymbolId(uri: string, fn: FunctionDeclNode, param: ParamDeclNode): string {
+  return localId(uri, fn.name, "param", param.name, param.nameRange.start.offset);
 }
 
 function localId(uri: string, owner: string, kind: string, name: string, offset: number): string {

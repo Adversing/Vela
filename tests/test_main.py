@@ -90,6 +90,24 @@ def test_cli_forwards_project_and_stdlib_roots(tmp_path, capsys):
     assert str(output_file) in capsys.readouterr().out
 
 
+def test_cli_prints_warnings_and_still_compiles(tmp_path, capsys):
+    input_file = tmp_path / "main.vl"
+    output_file = tmp_path / "main.de1"
+    input_file.write_text(
+        "module app {\n    import stdlib::types::{bool};\n    I16 main() {\n"
+        "        Bool owned = Init<Bool>(val: 2);\n        Free(owned);\n        ret 0;\n    }\n}\n",
+        encoding="utf-8",
+    )
+
+    main([str(input_file), "-o", str(output_file)])
+
+    out = capsys.readouterr().out
+    assert "warning: explicit Init<Bool> creates a separate mutable Bool; use true or false" in out
+    assert f" --> {input_file}:4:22" in out
+    assert out.rstrip().endswith(f"[velac] Compiled {input_file} -> {output_file}")
+    assert output_file.exists()
+
+
 def test_cli_keeps_legacy_input_and_short_output_invocation(tmp_path):
     input_file = tmp_path / "legacy.vl"
     output_file = tmp_path / "legacy.de1"

@@ -31,6 +31,12 @@
       "include": "#declarations"
     },
     {
+      "include": "#generic-types"
+    },
+    {
+      "include": "#member-calls"
+    },
+    {
       "include": "#keywords"
     },
     {
@@ -167,7 +173,7 @@
             },
             {
               "name": "entity.other.attribute-name.vela",
-              "match": "\\b(?:get|set|visible|in|out)\\b"
+              "match": "\\b(?:get|set|visible|static|in|out)\\b"
             },
             {
               "name": "punctuation.separator.comma.vela",
@@ -240,7 +246,11 @@
           "match": "\\b((?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<\\s*(?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<[^>]+>)?\\s*>)?)\\s+(this)\\s*(?=\\()",
           "captures": {
             "1": {
-              "name": "storage.type.vela"
+              "patterns": [
+                {
+                  "include": "#type-names"
+                }
+              ]
             },
             "2": {
               "name": "invalid.illegal.reserved-name.vela"
@@ -252,7 +262,11 @@
           "match": "\\b((?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<\\s*(?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<[^>]+>)?\\s*>)?)\\s+(this)\\s*(?=[=;])",
           "captures": {
             "1": {
-              "name": "storage.type.vela"
+              "patterns": [
+                {
+                  "include": "#type-names"
+                }
+              ]
             },
             "2": {
               "name": "invalid.illegal.reserved-name.vela"
@@ -316,13 +330,19 @@
         },
         {
           "name": "meta.class.vela",
-          "match": "\\b(class)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(class)\\s+([A-Za-z_][A-Za-z0-9_]*)(?:\\s*(:)\\s*([A-Za-z_][A-Za-z0-9_]*))?",
           "captures": {
             "1": {
               "name": "storage.type.class.vela"
             },
             "2": {
               "name": "entity.name.type.class.vela"
+            },
+            "3": {
+              "name": "punctuation.separator.colon.vela"
+            },
+            "4": {
+              "name": "entity.other.inherited-class.vela"
             }
           }
         },
@@ -355,7 +375,11 @@
           "match": "\\b((?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<\\s*(?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<[^>]+>)?\\s*>)?)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
           "captures": {
             "1": {
-              "name": "storage.type.vela"
+              "patterns": [
+                {
+                  "include": "#type-names"
+                }
+              ]
             },
             "2": {
               "name": "entity.name.function.vela"
@@ -367,10 +391,30 @@
           "match": "\\b((?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<\\s*(?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<[^>]+>)?\\s*>)?)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?=[=;])",
           "captures": {
             "1": {
-              "name": "storage.type.vela"
+              "patterns": [
+                {
+                  "include": "#type-names"
+                }
+              ]
             },
             "2": {
               "name": "variable.other.readwrite.vela"
+            }
+          }
+        },
+        {
+          "name": "meta.parameter.vela",
+          "match": "\\b((?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<\\s*(?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<[^>]+>)?\\s*>)?)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?=[,)])",
+          "captures": {
+            "1": {
+              "patterns": [
+                {
+                  "include": "#type-names"
+                }
+              ]
+            },
+            "2": {
+              "name": "variable.parameter.vela"
             }
           }
         }
@@ -493,6 +537,30 @@
                   "include": "#comments"
                 },
                 {
+                  "name": "meta.attribute.vela",
+                  "match": "(\\[\\[)\\s*(in|out)\\s*(\\]\\])\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(=)\\s*([A-Za-z_][A-Za-z0-9_]*)",
+                  "captures": {
+                    "1": {
+                      "name": "punctuation.definition.attribute.begin.vela"
+                    },
+                    "2": {
+                      "name": "entity.other.attribute-name.vela"
+                    },
+                    "3": {
+                      "name": "punctuation.definition.attribute.end.vela"
+                    },
+                    "4": {
+                      "name": "variable.language.register.vela.asm"
+                    },
+                    "5": {
+                      "name": "keyword.operator.vela"
+                    },
+                    "6": {
+                      "name": "variable.other.readwrite.vela"
+                    }
+                  }
+                },
+                {
                   "include": "source.vela.asm"
                 },
                 {
@@ -524,12 +592,111 @@
               "include": "#numbers"
             },
             {
+              "match": "(=)\\s*([A-Za-z_][A-Za-z0-9_]*)",
+              "captures": {
+                "1": {
+                  "name": "keyword.operator.vela"
+                },
+                "2": {
+                  "name": "variable.other.readwrite.vela"
+                }
+              }
+            },
+            {
               "include": "#operators"
             },
             {
               "include": "#punctuation"
             }
           ]
+        }
+      ]
+    },
+    "type-names": {
+      "patterns": [
+        {
+          "include": "#primitives"
+        },
+        {
+          "name": "entity.name.type.vela",
+          "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
+        },
+        {
+          "name": "punctuation.definition.typeparameters.vela",
+          "match": "[<>]"
+        }
+      ]
+    },
+    "generic-types": {
+      "patterns": [
+        {
+          "name": "meta.type.parameters.vela",
+          "begin": "\\b(?:(Init|Cast)|(Ptr))\\s*(<)",
+          "beginCaptures": {
+            "1": {
+              "name": "support.function.builtin.vela"
+            },
+            "2": {
+              "name": "storage.type.primitive.vela"
+            },
+            "3": {
+              "name": "punctuation.definition.typeparameters.begin.vela"
+            }
+          },
+          "end": ">",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.typeparameters.end.vela"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#generic-types"
+            },
+            {
+              "include": "#type-names"
+            }
+          ]
+        },
+        {
+          "name": "meta.type.parameters.vela",
+          "begin": "\\b(SizeOf)\\s*(\\()",
+          "beginCaptures": {
+            "1": {
+              "name": "support.function.builtin.vela"
+            },
+            "2": {
+              "name": "punctuation.section.parens.begin.vela"
+            }
+          },
+          "end": "\\)",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.section.parens.end.vela"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#generic-types"
+            },
+            {
+              "include": "#type-names"
+            }
+          ]
+        }
+      ]
+    },
+    "member-calls": {
+      "patterns": [
+        {
+          "name": "entity.name.function.member.vela",
+          "match": "(?<=\\.)\\s*[A-Za-z_][A-Za-z0-9_]*(?=\\s*\\()"
         }
       ]
     }

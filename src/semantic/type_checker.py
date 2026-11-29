@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
-from src.errors import SemanticError, VelaError, SourceLocation, SourceSpan, did_you_mean
+from src.errors import DiagnosticCollector, SemanticError, VelaError, SourceLocation, SourceSpan, did_you_mean
 from src.parser.ast_nodes import *
 from src.semantic.types import (
     VelaType, VoidType, IntType, FloatType, PtrType_,
@@ -29,7 +29,8 @@ _UNSUPPORTED_RECEIVER_NAME = "this"
 class TypeChecker:
     """Single-pass type checker and name resolver."""
 
-    def __init__(self, module_resolver=None) -> None:
+    def __init__(self, module_resolver=None, diagnostics: DiagnosticCollector | None = None) -> None:
+        self.diagnostics = diagnostics if diagnostics is not None else DiagnosticCollector()
         self.scopes = ScopeStack()
         self.inheritance = InheritanceResolver()
         self.aliases: dict[str, VelaType] = {}
@@ -1480,6 +1481,14 @@ class TypeChecker:
                     self.class_types.keys(),
                 )
             self._check_init_args(expr)
+            # bool.vl itself must build true/false with Init<Bool>; everyone else uses them.
+            boolean_file = self._boolean_module.location.file if self._boolean_module and self._boolean_module.location else None
+            if ct.is_boolean and (expr.location is None or expr.location.file != boolean_file):
+                self.diagnostics.warn(
+                    "explicit Init<Bool> creates a separate mutable Bool; use true or false",
+                    expr.location,
+                    hint="use the shared true or false objects (Bool flag = true;) or a comparison",
+                )
             expr.inferred_type = self._class_reference(ct, expr.class_name)
             return expr.inferred_type
         if isinstance(expr, MallocExpr):

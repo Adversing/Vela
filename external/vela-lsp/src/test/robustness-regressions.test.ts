@@ -1,9 +1,10 @@
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
+import { findPythonCommand } from "./python.js";
 import { WorkspaceIndex } from "../workspace/workspaceIndex.js";
 
 type JsonRpcId = number | string;
@@ -87,9 +88,9 @@ describe("server and workspace robustness", () => {
     const sourcePath = join(projectRoot, "main.vl");
     const sourceUri = pathToFileURL(sourcePath).toString();
     const pythonCommand = findPythonCommand();
-    mkdirSync(simulatorRoot, { recursive: true });
+    mkdirSync(join(simulatorRoot, "src", "cpu", "simulation"), { recursive: true });
     writeFileSync(sourcePath, "module app { U0 main() { ret; } }");
-    writeFileSync(join(simulatorRoot, "run.py"), "import sys\nprint('resource-scoped cpu', sys.argv[1])\n");
+    writeFileSync(join(simulatorRoot, "src", "cpu", "simulation", "runner.py"), "def run_snapshot(program_text, mem_start=0, mem_end=255):\n    return {'registers': {}, 'log': 'resource-scoped cpu'}\n");
     const server = new TestServer(lspRoot, { diagnostic: true });
     try {
       await server.initialize(projectRoot);
@@ -562,20 +563,4 @@ function diagnosticCodes(value: any): string[] {
 
 function delay(milliseconds: number): Promise<void> {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, milliseconds));
-}
-
-function findPythonCommand(): string {
-  const candidates: { command: string; args: string[] }[] = process.platform === "win32"
-    ? [{ command: "py", args: ["-3"] }, { command: "python", args: [] }]
-    : [{ command: "python3", args: [] }, { command: "python", args: [] }];
-  for (const candidate of candidates) {
-    const result = spawnSync(candidate.command, [...candidate.args, "-c", "import sys; print(sys.executable)"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    if (result.status === 0 && result.stdout.trim()) {
-      return result.stdout.trim();
-    }
-  }
-  throw new Error("Python 3 is required for server command regression tests");
 }

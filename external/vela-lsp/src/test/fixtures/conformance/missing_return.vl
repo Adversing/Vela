@@ -1,0 +1,8 @@
+module app {
+    I16 Value() {
+        I16 x = 1;
+    }
+    I16 main() {
+        ret Value();
+    }
+}

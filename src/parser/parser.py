@@ -599,6 +599,8 @@ class Parser:
         current_tokens: list[str] = []
         while not self._at(TokenKind.RBRACE, TokenKind.EOF):
             tok = self._advance()
+            if tok.kind == TokenKind.TAG_OPEN:
+                raise self._asm_body_tag_error(tok)
             tok_line = tok.location.line if tok.location else -1
             if tok_line != current_line and current_tokens:
                 body_lines.append(" ".join(current_tokens))
@@ -614,6 +616,23 @@ class Parser:
             outputs=outputs,
             body=body_lines,
             location=loc,
+        )
+
+    def _asm_body_tag_error(self, tag_open: Token) -> ParseError:
+        """The body is raw DE1, which has no [[...]] syntax; bindings belong in ASM(...)."""
+        name = self._cur()
+        if name.kind == TokenKind.IDENTIFIER and name.value in ("in", "out"):
+            return ParseError(
+                f"ASM binding [[{name.value}]] must be declared inside ASM(...), not in the raw body",
+                tag_open.location,
+                span=tag_open.span,
+                hint=f"write ASM([[{name.value}]] R0 = x;) {{ ... }}; the body is raw DE1 assembly",
+            )
+        return ParseError(
+            "tags are not valid inside the raw ASM body",
+            tag_open.location,
+            span=tag_open.span,
+            hint="the body is raw DE1 assembly; tags belong to declarations and ASM(...) bindings",
         )
 
     def _parse_expr_or_assign(self) -> Stmt:

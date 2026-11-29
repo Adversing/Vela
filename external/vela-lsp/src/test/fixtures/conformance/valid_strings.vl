@@ -1,0 +1,10 @@
+module app {
+    import stdlib::types::{string, bool};
+    I16 main() {
+        Ptr<U8> text = "hello";
+        String s = Init<String>(p: text, length: 5);
+        I16 n = s.Count('l');
+        Free(s);
+        ret n;
+    }
+}

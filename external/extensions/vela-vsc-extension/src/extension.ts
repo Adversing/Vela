@@ -25,6 +25,7 @@ import {
 import { ClientLifecycle, ClientLifecycleState, ManagedClientBundle } from "./client-lifecycle";
 import { isCancellationFailure, withForwardedCancellation } from "./cancellation";
 import { registerRecoveryCommand, suppressDynamicRecoveryCommand } from "./command-recovery";
+import { commandErrorMessage, stringField } from "./command-result";
 import { SuccessfulProbeCache } from "./probe-cache";
 import {
   VELA_TASK_TYPE,
@@ -985,20 +986,6 @@ function commandResultSucceeded(result: CommandResult): boolean {
     || (result.ok !== false && result.cancelled !== true && typeof result.error !== "string");
 }
 
-function commandErrorMessage(command: string, result: Record<string, unknown>): string | undefined {
-  const error = stringField(result, "error");
-  const stderr = stringField(result, "stderr");
-  if (command !== "vela.runCurrentProgram" || !error || !stderr) {
-    return error;
-  }
-  const detail = stderr
-    .split(/\r?\n/u)
-    .map((line) => line.trim())
-    .reverse()
-    .find((line) => line.length > 0 && !line.startsWith("File ") && line !== "Traceback (most recent call last):");
-  return detail && !error.includes(detail) ? `${error}: ${detail}` : error;
-}
-
 async function openAssemblyDocument(command: string, result: CommandResult): Promise<void> {
   if (!isRecord(result) || typeof result.uri !== "string" || !result.uri.startsWith("vela-asm:")) {
     return;
@@ -1048,11 +1035,6 @@ function virtualLanguageId(uri: vscode.Uri): string | undefined {
     return "vela";
   }
   return undefined;
-}
-
-function stringField(record: Record<string, unknown>, key: string): string | undefined {
-  const value = record[key];
-  return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

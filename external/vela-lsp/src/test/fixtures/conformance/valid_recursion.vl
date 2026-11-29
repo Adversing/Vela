@@ -1,0 +1,12 @@
+module app {
+    import stdlib::types::{bool};
+    I16 Fact(I16 n) {
+        if (n <= 1) {
+            ret 1;
+        }
+        ret n * Fact(n - 1);
+    }
+    I16 main() {
+        ret Fact(5);
+    }
+}

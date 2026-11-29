@@ -91,7 +91,13 @@ export function lspPositionToOffset(text: string, position: Position): number {
   return ensureBeforeEol(text, requested, lineStart);
 }
 
+// Position conversions run once per token; reuse the line table while the same text is queried.
+let lineOffsetsCache: { text: string; offsets: number[] } | undefined;
+
 function lineOffsets(text: string): number[] {
+  if (lineOffsetsCache?.text === text) {
+    return lineOffsetsCache.offsets;
+  }
   const offsets = [0];
   for (let index = 0; index < text.length; index++) {
     const ch = text.charCodeAt(index);
@@ -102,6 +108,7 @@ function lineOffsets(text: string): number[] {
       offsets.push(index + 1);
     }
   }
+  lineOffsetsCache = { text, offsets };
   return offsets;
 }
 
@@ -475,6 +482,8 @@ export interface AsmBlockNode extends BaseNode {
   inputs: AsmBindingNode[];
   outputs: AsmBindingNode[];
   body: string[];
+  /** The tokens of each `body` line. */
+  bodyTokens: Token[][];
 }
 
 export interface AsmBindingNode extends BaseNode {
@@ -733,9 +742,9 @@ export function isInteger(type: VelaType): boolean {
   return type.kind === "int";
 }
 
+/** Only references to the canonical Bool class (`is_bool_like`): `*flag` is the class layout, not a Bool. */
 export function isBoolLike(type: VelaType): boolean {
-  return type.kind === "class" ? type.canonicalBool === true
-    : type.kind === "ptr" && type.inner.kind === "class" && type.inner.canonicalBool === true;
+  return type.kind === "ptr" && type.inner.kind === "class" && type.inner.canonicalBool === true;
 }
 
 export function typeEquals(left: VelaType, right: VelaType): boolean {

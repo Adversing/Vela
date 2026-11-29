@@ -261,6 +261,21 @@ def asm_control_flow(lines: list[str]) -> tuple[set[str], bool, bool]:
     return references, dynamic, linked
 
 
+def validate_inline_asm(blocks: list[list[str]]) -> None:
+    """Apply the inline ASM label rules to every block of the program as written.
+
+    Codegen binds only the blocks that survive optimization, so on its own it
+    would accept a duplicate label after a ``ret`` or an ambiguous reference
+    from a function that is never called.
+    """
+    symbols = CpuSymbols()
+    for index, lines in enumerate(blocks):
+        symbols.register_inline(index, "", lines)
+    for index, lines in enumerate(blocks):
+        for name in sorted(asm_control_flow(lines)[0]):
+            symbols.inline_definition(index, name)
+
+
 def _shift_amount(text: str) -> str:
     match = _AMOUNT.fullmatch(text)
     if not match:

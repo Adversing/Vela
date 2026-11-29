@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   CodeAction,
@@ -1546,7 +1546,7 @@ async function showAssembly(uri: string, token?: CancellationToken, options: Vel
 
 async function runCurrentProgram(uri: string, token?: CancellationToken, options: VelaCommandOptions = {}): Promise<unknown> {
   const projectRoot = resolve(options.projectRoot ?? (uri ? index.projectRootForUri(uri) : index.projectRoot()));
-  const simulator = resolveCpuSimulator(projectRoot, options.cpuSimulatorPath);
+  const simulator = resolveCpuRoot(options.cpuSimulatorPath ?? index.settingsSnapshot().cpuSimulatorPath, projectRoot);
   if ("error" in simulator) {
     return { ok: false, error: simulator.error };
   }
@@ -1558,9 +1558,8 @@ async function runCurrentProgram(uri: string, token?: CancellationToken, options
     return compiled;
   }
   const result = await runCpuSimulator(
-    simulator.scriptPath,
+    simulator.root,
     compiled.output,
-    simulator.cwd,
     60_000,
     token,
     options.pythonCommand ?? index.settingsSnapshot().pythonPath,
@@ -1587,12 +1586,15 @@ function pruneMap<K, V>(map: Map<K, V>, maxEntries: number): void {
   }
 }
 
-function resolveCpuSimulator(projectRoot = index.projectRoot(), commandScopedPath?: string): { scriptPath: string; cwd: string } | { error: string } {
-  const configured = commandScopedPath ?? index.settingsSnapshot().cpuSimulatorPath;
+/**
+ * `vela.cpuSimulatorPath` names the CPU repository root (the directory holding
+ * src/cpu/simulation/runner.py); a run.py inside such a checkout is accepted for older settings.
+ */
+function resolveCpuRoot(configured: string | undefined, base: string): { root: string } | { error: string } {
   if (!configured) {
     return { error: "vela.cpuSimulatorPath must be configured before running the CPU simulator" };
   }
-  const configuredPath = resolve(projectRoot, configured);
+  const configuredPath = resolve(base, configured);
   if (!existsSync(configuredPath)) {
     return { error: `vela.cpuSimulatorPath does not exist: ${configured}` };
   }
@@ -1600,14 +1602,11 @@ function resolveCpuSimulator(projectRoot = index.projectRoot(), commandScopedPat
   if (!stats) {
     return { error: `could not inspect vela.cpuSimulatorPath: ${configured}` };
   }
-  const scriptPath = stats.isDirectory() ? resolve(configuredPath, "run.py") : configuredPath;
-  if (!existsSync(scriptPath)) {
-    return { error: `CPU simulator entrypoint not found at ${scriptPath}; set vela.cpuSimulatorPath to the CPU repository directory or run.py` };
+  const root = stats.isDirectory() ? configuredPath : basename(configuredPath).toLowerCase() === "run.py" ? dirname(configuredPath) : undefined;
+  if (!root || !existsSync(join(root, "src", "cpu", "simulation", "runner.py"))) {
+    return { error: `vela.cpuSimulatorPath must point to the CPU repository root (the directory containing src/cpu/simulation/runner.py) or to a run.py inside it: ${configured}` };
   }
-  if (!scriptPath.toLowerCase().endsWith(".py")) {
-    return { error: `vela.cpuSimulatorPath must point to the CPU repository directory or a Python run.py entrypoint: ${configured}` };
-  }
-  return { scriptPath, cwd: stats.isDirectory() ? configuredPath : dirname(scriptPath) };
+  return { root };
 }
 
 async function showVirtualDocument(uri: string): Promise<{ success: boolean } | undefined> {
@@ -1792,23 +1791,9 @@ function validatePathSettings(projectRoot: string | undefined, stdlibPath: strin
   } else if (workspaceEntry && !existsSync(resolve(index.projectRoot(), workspaceEntry))) {
     warnings.push(`vela.workspaceEntry was not found under project root: ${workspaceEntry}`);
   }
-  if (cpuSimulatorPath) {
-    const resolved = resolve(index.projectRoot(), cpuSimulatorPath);
-    if (!existsSync(resolved)) {
-      warnings.push(`vela.cpuSimulatorPath does not exist: ${cpuSimulatorPath}`);
-    } else {
-      const stats = statForPath(resolved);
-      if (!stats) {
-        warnings.push(`could not inspect vela.cpuSimulatorPath: ${cpuSimulatorPath}`);
-        return;
-      }
-      const scriptPath = stats.isDirectory() ? resolve(resolved, "run.py") : resolved;
-      if (!existsSync(scriptPath)) {
-        warnings.push(`vela.cpuSimulatorPath must point to the CPU repository directory containing run.py or to run.py: ${cpuSimulatorPath}`);
-      } else if (!scriptPath.toLowerCase().endsWith(".py")) {
-        warnings.push(`vela.cpuSimulatorPath must point to a Python run.py entrypoint: ${cpuSimulatorPath}`);
-      }
-    }
+  const cpuRoot = cpuSimulatorPath ? resolveCpuRoot(cpuSimulatorPath, index.projectRoot()) : undefined;
+  if (cpuRoot && "error" in cpuRoot) {
+    warnings.push(cpuRoot.error);
   }
 }
 

@@ -541,6 +541,18 @@ class TestStatements:
         assert asm.inputs == []
         assert asm.outputs == []
 
+    @pytest.mark.parametrize(("tag", "message"), [
+        ("in", r"ASM binding \[\[in\]\] must be declared inside ASM\(\.\.\.\), not in the raw body"),
+        ("out", r"ASM binding \[\[out\]\] must be declared inside ASM\(\.\.\.\), not in the raw body"),
+        ("bogus", r"tags are not valid inside the raw ASM body"),
+    ])
+    def test_asm_body_rejects_tag_syntax(self, tag, message):
+        # The body is raw DE1, which has no [[...]]; the compiler used to copy it verbatim.
+        source = f"I16 f() {{ I16 x = 1; ASM() {{\n    MOV R1, R0\n    [[{tag}]] R0 = x;\n}} ret x; }}"
+        with pytest.raises(ParseError, match=message) as error:
+            parse_func_body(source)
+        assert (error.value.location.line, error.value.location.column) == (3, 5)
+
     def test_asm_parser_requotes_string_and_char_literals_canonically(self):
         stmts = parse_func_body(r'''
             I16 f() {

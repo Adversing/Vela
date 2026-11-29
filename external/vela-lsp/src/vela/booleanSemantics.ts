@@ -31,8 +31,8 @@ export function moduleNeedsCanonicalBool(module: ModuleDeclNode, importedNames: 
     }
     if (node.kind === "ClassDecl") {
       const classNames = new Set([...names, ...node.fields.map((field: { name: string }) => field.name)]);
-      return visit(node.fields, names) || visit(node.methods, classNames)
-        || visit(node.onAlloc, classNames) || visit(node.onFree, classNames);
+      // As _module_uses_booleans: only the methods and lifecycle hooks are walked, not the fields.
+      return visit(node.methods, classNames) || visit(node.onAlloc, classNames) || visit(node.onFree, classNames);
     }
     if (node.kind === "CallExpr") return visit(node.args, names);
     return Object.entries(node).some(([key, child]) => !["range", "nameRange", "inferredType", "declaredType", "documentation"].includes(key) && visit(child, names));

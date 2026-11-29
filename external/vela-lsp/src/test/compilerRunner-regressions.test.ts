@@ -1,9 +1,9 @@
-import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCompiler } from "../compilerRunner.js";
+import { findPythonCommand } from "./python.js";
 
 describe("compiler process robustness", () => {
   const temporaryRoots: string[] = [];
@@ -115,23 +115,6 @@ def compile_source(source, input_file, **_kwargs):
     return root;
   }
 });
-
-function findPythonCommand(): string {
-  const candidates: { command: string; args: string[] }[] = process.platform === "win32"
-    ? [{ command: "py", args: ["-3"] }, { command: "python", args: [] }]
-    : [{ command: "python3", args: [] }, { command: "python", args: [] }];
-  for (const candidate of candidates) {
-    try {
-      return execFileSync(candidate.command, [...candidate.args, "-c", "import sys; print(sys.executable)"], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-      }).trim();
-    } catch {
-      // Try the next conventional Python launcher.
-    }
-  }
-  throw new Error("Python 3 is required for compiler process regression tests");
-}
 
 async function expectProcessGone(pid: number): Promise<void> {
   expect(Number.isInteger(pid) && pid > 0).toBe(true);

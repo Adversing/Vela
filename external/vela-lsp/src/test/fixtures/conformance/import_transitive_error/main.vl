@@ -1,0 +1,4 @@
+module app {
+    import lib::{middle};
+    I16 main() { ret Twice(); }
+}

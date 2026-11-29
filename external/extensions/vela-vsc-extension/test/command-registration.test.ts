@@ -82,7 +82,9 @@ describe("command registration", () => {
     expect(source).toContain("Vela Run requires Icarus Verilog tools on PATH");
     expect(source).toContain("restart VS Code or Cursor so the workspace extension host inherits PATH");
     expect(source).toContain("const error = commandErrorMessage(command, result)");
-    expect(source).toContain('command !== "vela.runCurrentProgram" || !error || !stderr');
+    // PROMPT 3.4: the stderr rule moved to a vscode-free module so it can be unit-tested.
+    expect(source).toContain('import { commandErrorMessage, stringField } from "./command-result";');
+    expect(readFileSync(join(root, "src", "command-result.ts"), "utf8")).toContain('command !== "vela.runCurrentProgram" || !error || !stderr');
   });
 
   it("registers status and task UX locally while leaving server commands to languageclient", () => {

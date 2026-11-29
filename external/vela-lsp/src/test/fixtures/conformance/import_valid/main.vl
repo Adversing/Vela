@@ -1,0 +1,9 @@
+module app {
+    import lib::{shapes};
+    I16 main() {
+        Box b = Init<Box>(side: 2);
+        I16 size = b.Size();
+        Free(b);
+        ret size;
+    }
+}

@@ -283,7 +283,8 @@ describe("semantic regressions", () => {
     const tagDiagnostics = analysis.diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.unknownTag");
 
     expect(tagDiagnostics).toHaveLength(1);
-    expect(tagDiagnostics[0]?.severity).toBe(DiagnosticSeverity.Hint);
+    // PROMPT 3.9: a Warning, not a Hint, so a mistyped tag is visible; still not an Error.
+    expect(tagDiagnostics[0]?.severity).toBe(DiagnosticSeverity.Warning);
     expect(tagDiagnostics.some((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error)).toBe(false);
   });
 

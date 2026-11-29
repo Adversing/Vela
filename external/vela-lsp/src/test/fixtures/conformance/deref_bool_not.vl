@@ -1,0 +1,9 @@
+module app {
+    import stdlib::types::{bool};
+    I16 main() {
+        if (!*false) {
+            ret 1;
+        }
+        ret 0;
+    }
+}

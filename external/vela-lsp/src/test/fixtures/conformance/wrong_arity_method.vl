@@ -1,0 +1,10 @@
+module app {
+    class Box {
+        I16 size;
+        I16 Grow(I16 by) { ret size + by; }
+    }
+    I16 main() {
+        Box b = Init<Box>();
+        ret b.Grow(1, 2);
+    }
+}

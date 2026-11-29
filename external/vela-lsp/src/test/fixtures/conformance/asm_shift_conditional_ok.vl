@@ -1,0 +1,9 @@
+module app {
+    I16 main() {
+        ASM() {
+            LSLEQ R0, R1, #4
+            ADD R0, R1, R2, ASR #+7
+        }
+        ret 0;
+    }
+}

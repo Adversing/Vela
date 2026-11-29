@@ -1,0 +1,10 @@
+module app {
+    I16 main() {
+        ASM() {
+            LSL R0, R1, #31
+            LSR R0, R1, #+3
+            ASR R0, R1, #0
+        }
+        ret 0;
+    }
+}

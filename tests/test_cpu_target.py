@@ -306,6 +306,25 @@ def test_local_runtime_lookalike_does_not_pull_runtime_and_duplicate_or_ambiguou
         compile_source("module t{I16 main(){ASM(){B x}ASM(){x:}ASM(){x:}ret 0;}}")
 
 
+@pytest.mark.parametrize(("source", "message"), [
+    ("module t{U0 unused(){ASM(){B x}} I16 main(){ASM(){x:}ASM(){x:}ret 0;}}",
+     "ambiguous nonlocal inline ASM label 'x'"),
+    ("module t{I16 main(){ASM(){x:}ASM(){x:}ret 0;ASM(){B x}}}",
+     "ambiguous nonlocal inline ASM label 'x'"),
+    ("module t{I16 main(){ret 0;ASM(){x:\nx:}}}",
+     "duplicate inline ASM label 'x' in one block"),
+])
+def test_inline_label_errors_do_not_depend_on_reachability(source, message):
+    # Pruning and dead-code elimination drop these blocks before codegen binds labels.
+    with pytest.raises(CodeGenError, match=re.escape(message)):
+        compile_source(source, project_root=ROOT)
+
+
+def test_unreachable_blocks_keep_valid_unique_and_local_labels():
+    compile_source("module t{U0 unused(){ASM(){B x}} I16 main(){ASM(){x:}ret 0;}}", project_root=ROOT)
+    compile_source("module t{I16 main(){ASM(){x:\nB x}ret 0;ASM(){x:\nB x}}}", project_root=ROOT)
+
+
 def test_native_runtime_data_and_expression_references_bind_without_alias_definitions():
     source = """module t{I16 main(){I16 value=0;
         ASM([[out]]R0=value;){MOVM R0,[__heap_start]\nMOV R1,V(__heap_start + 0)}

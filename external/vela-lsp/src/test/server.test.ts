@@ -165,13 +165,10 @@ describe("language server process", () => {
     const server = new ServerProcess(root);
 
     try {
-      mkdirSync(cpuRoot, { recursive: true });
-      writeFileSync(join(cpuRoot, "run.py"), [
-        "import sys",
-        "from pathlib import Path",
-        "asm = Path(sys.argv[1])",
-        "print(f'fake simulator ran {asm.name}')",
-        "print('assembly exists', asm.exists())",
+      mkdirSync(join(cpuRoot, "src", "cpu", "simulation"), { recursive: true });
+      writeFileSync(join(cpuRoot, "src", "cpu", "simulation", "runner.py"), [
+        "def run_snapshot(program_text, mem_start=0, mem_end=255):",
+        "    return {'registers': {'R0': {'dec': 7}}, 'log': 'fake simulator ran'}",
       ].join("\n"));
       writeFileSync(sourcePath, "module app { U0 main() { ret } }");
       server.setConfiguration({ workspaceEntry: "main.vl", cpuSimulatorPath: "fake-cpu" });
@@ -229,7 +226,8 @@ describe("language server process", () => {
       const run = await server.request("workspace/executeCommand", { command: "vela.runCurrentProgram", arguments: [sourceUri] }, 10000);
       expect(run.result).toMatchObject({ ok: true });
       expect(run.result?.assembly).toMatch(/main\.de1$/);
-      expect(run.result?.stdout).toContain("fake simulator ran main.de1");
+      expect(run.result?.stdout).toMatch(/^--- Running .*main\.de1 ---$/mu);
+      expect(run.result?.stdout).toContain("  fake simulator ran");
     } finally {
       await server.shutdown();
       rmSync(tempRoot, { recursive: true, force: true });
@@ -280,8 +278,8 @@ describe("language server process", () => {
     const server = new ServerProcess(root);
 
     try {
-      mkdirSync(cpuRoot, { recursive: true });
-      writeFileSync(join(cpuRoot, "run.py"), [
+      mkdirSync(join(cpuRoot, "src", "cpu", "simulation"), { recursive: true });
+      writeFileSync(join(cpuRoot, "src", "cpu", "simulation", "runner.py"), [
         "import time",
         "time.sleep(30)",
       ].join("\n"));
@@ -786,6 +784,46 @@ describe("language server process", () => {
       rmSync(tempRoot, { recursive: true, force: true });
     }
   });
+
+  it("accepts a CPU checkout root or a run.py inside one, and explains any other cpuSimulatorPath", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-cpu-root-"));
+    const sourcePath = join(tempRoot, "main.vl");
+    const sourceUri = pathToFileURL(sourcePath).toString();
+    const server = new ServerProcess(root);
+
+    try {
+      mkdirSync(join(tempRoot, "cpu", "src", "cpu", "simulation"), { recursive: true });
+      writeFileSync(join(tempRoot, "cpu", "src", "cpu", "simulation", "runner.py"), "def run_snapshot(program_text, mem_start=0, mem_end=255):\n    return {'registers': {}, 'log': 'checkout runner'}\n");
+      writeFileSync(join(tempRoot, "cpu", "run.py"), "raise SystemExit('run.py must not be executed')\n");
+      mkdirSync(join(tempRoot, "not-cpu"), { recursive: true });
+      writeFileSync(join(tempRoot, "not-cpu", "run.py"), "print('stray run.py')\n");
+      writeFileSync(sourcePath, "module app { U0 main() { ret; } }");
+      server.setConfiguration({ cpuSimulatorPath: "not-cpu" });
+      const expectation = "vela.cpuSimulatorPath must point to the CPU repository root (the directory containing src/cpu/simulation/runner.py) or to a run.py inside it";
+      const warning = server.waitForNotification("window/showMessageRequest", (message) =>
+        message.params?.type === 2
+        && typeof message.params?.message === "string"
+        && message.params.message.includes(expectation));
+      await server.initialize(tempRoot);
+      server.notify("initialized", {});
+      await server.waitForConfigurationRequest();
+      expect((await warning).params?.message).toContain("not-cpu");
+      server.notify("textDocument/didOpen", {
+        textDocument: { uri: sourceUri, languageId: "vela", version: 1, text: "module app { U0 main() { ret; } }" },
+      });
+
+      const rejected = await server.request("workspace/executeCommand", { command: "vela.runCurrentProgram", arguments: [sourceUri] }, 10000);
+      expect(rejected.result).toEqual({ ok: false, error: `${expectation}: not-cpu` });
+      for (const cpuSimulatorPath of ["cpu", join("cpu", "run.py")]) {
+        const run = await server.request("workspace/executeCommand", { command: "vela.runCurrentProgram", arguments: [{ uri: sourceUri, cpuSimulatorPath }] }, 20000);
+        expect(run.result, cpuSimulatorPath).toMatchObject({ ok: true });
+        expect(run.result?.stdout, cpuSimulatorPath).toContain("  checkout runner");
+      }
+    } finally {
+      await server.shutdown();
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   it("publishes a warning when client configuration cannot be read", async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-config-error-"));

@@ -16,7 +16,8 @@ from src.optimizer.devirtualizer import devirtualize
 from src.optimizer.inliner import inline_functions
 from src.optimizer.escape_analysis import escape_analyze
 from src.codegen.asm_emitter import AsmEmitter
-from src.errors import SemanticError, VelaError
+from src.codegen.cpu_target import validate_inline_asm
+from src.errors import DiagnosticCollector, SemanticError, VelaError
 from src.parser.ast_nodes import FunctionDecl, Program
 from src.semantic.inheritance import VtableInfo
 
@@ -78,6 +79,7 @@ def compile_source(
     project_root: str | Path | None = None,
     stdlib_root: str | Path | None = None,
     project_roots: list[str | Path] | None = None,
+    diagnostics: DiagnosticCollector | None = None,
 ) -> str:
     """Compile Vela source code to .de1 assembly text.
 
@@ -87,6 +89,9 @@ def compile_source(
     *stdlib_root* is the directory containing the ``stdlib/`` hierarchy used
     to resolve ``import stdlib::...`` declarations.  When omitted, the
     compiler's bundled standard library is used.
+
+    *diagnostics*, when given, receives the warnings reported during
+    compilation; errors are still raised as :class:`VelaError`.
     """
     if project_root is None:
         project_root = Path(filename).resolve().parent
@@ -107,7 +112,7 @@ def compile_source(
         stdlib_root=configured_stdlib_root,
         project_roots=[Path(root) for root in project_roots or []],
     )
-    checker = TypeChecker(module_resolver=resolver)
+    checker = TypeChecker(module_resolver=resolver, diagnostics=diagnostics)
     checker.check(ast)
     _require_main_function(ast)
 
@@ -125,6 +130,9 @@ def compile_source(
             existing_modules.add(key)
     builder = IRBuilder(checker)
     func_ir = builder.build(ast)
+    # Inline ASM rules hold for the source, not only for the code optimization keeps.
+    validate_inline_asm([instr.asm_lines for body in func_ir.values()
+                         for instr in body if instr.op == IROp.ASM_INLINE])
 
     for name in func_ir:
         ir = func_ir[name]
@@ -198,16 +206,22 @@ def main(argv: list[str] | None = None) -> None:
         print(f"error: file not found: {input_file}")
         raise SystemExit(1)
 
+    diagnostics = DiagnosticCollector()
     try:
         asm = compile_source(
             source,
             str(input_file),
             project_root=args.project_root,
             stdlib_root=args.stdlib_root,
+            diagnostics=diagnostics,
         )
     except VelaError as e:
+        if diagnostics.diagnostics:
+            print(diagnostics.dump())
         print(str(e))
         raise SystemExit(1)
+    if diagnostics.diagnostics:
+        print(diagnostics.dump())
 
     output_file.write_text(asm, encoding="utf-8")
 

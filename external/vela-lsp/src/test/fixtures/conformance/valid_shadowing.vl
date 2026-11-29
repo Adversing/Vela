@@ -1,0 +1,15 @@
+module app {
+    import stdlib::types::{bool};
+    I16 value = 1;
+    I16 Read(I16 value) {
+        ret value;
+    }
+    I16 main() {
+        I16 total = Read(2);
+        if (total > 0) {
+            I16 total = 5;
+            value = total;
+        }
+        ret total + value;
+    }
+}

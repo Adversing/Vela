@@ -1,0 +1,9 @@
+module app {
+    import stdlib::types::{bool};
+    I16 main() {
+        for (I16 i = 0; *false; i++) {
+            ret 1;
+        }
+        ret 0;
+    }
+}

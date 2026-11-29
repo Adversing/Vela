@@ -1,0 +1,9 @@
+module app {
+    I16 main() {
+        I16 x = 0;
+        if (x < 1) {
+            ret 1;
+        }
+        ret 0;
+    }
+}

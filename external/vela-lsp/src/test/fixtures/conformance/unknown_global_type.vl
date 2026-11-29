@@ -1,0 +1,6 @@
+module app {
+    PrivateWord hidden = 0;
+    I16 main() {
+        ret 0;
+    }
+}

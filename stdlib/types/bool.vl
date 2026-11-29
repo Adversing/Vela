@@ -15,7 +15,8 @@ module bool {
     their `Bool` operands without changing or freeing them.
 
     An explicit `Init<Bool>(val: ...)` still creates an independent, mutable
-    heap object. Its owner must call `Free` when finished. Payloads need not be
+    heap object. Its owner must call `Free` when finished. Outside this module
+    the compiler warns about it: programs write `true` or `false`. Payloads need not be
     normalized; `Xor` and `Equals` compare their raw values.
 
     ```vela

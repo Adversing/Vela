@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
+import { DiagnosticSeverity } from "vscode-languageserver/node";
 import { completions, definition, hover, signatureHelp, typeDefinition } from "../lsp/features.js";
 import { Lexer } from "../vela/lexer.js";
 import { TokenKind, typeToString } from "../vela/model.js";
@@ -91,7 +92,10 @@ describe("static Bool objects", () => {
       Bool borrowed = true; borrowed = false; Free(borrowed); Free(true);
       borrowed.value = 2; global = false;
     } }`);
-    try { expect(result.state.analysis.diagnostics).toEqual([]); } finally { result.cleanup(); }
+    // The explicit heap Init<Bool> stays valid; like the compiler, the LSP only warns about it.
+    try {
+      expect(result.state.analysis.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.severity])).toEqual([["vela.sem.explicitBoolInit", DiagnosticSeverity.Warning]]);
+    } finally { result.cleanup(); }
   });
 
   it("accepts generic module static objects and rejects unsupported initializers", () => {
@@ -186,8 +190,10 @@ describe("static Bool objects", () => {
       U0 main() { Bool value = true; Bool invalid = *value; Take(*value); Take(1); }
     }`);
     try {
+      // PROMPT 3.6: `*value` is the Bool class layout, not a Bool reference, so the initializer gets the
+      // compiler's Bool-specific message ("cannot initialise Bool from Bool; use true, false, or a comparison").
       expect(result.state.analysis.diagnostics.map((diagnostic) => diagnostic.code)).toEqual([
-        "vela.sem.incompatibleInitializer", "vela.sem.argumentType", "vela.sem.argumentType",
+        "vela.sem.boolInitializer", "vela.sem.argumentType", "vela.sem.argumentType",
       ]);
     } finally { result.cleanup(); }
   });

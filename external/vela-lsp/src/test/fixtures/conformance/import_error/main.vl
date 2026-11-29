@@ -1,0 +1,4 @@
+module app {
+    import lib::{broken};
+    I16 main() { ret Value(); }
+}

@@ -408,6 +408,138 @@ describe("Vela TextMate grammar", () => {
     expectNoScopeForLine(tokens, "LOAD R0", "comment.line");
     expectNoScopeForLine(tokens, "THING R16", "comment.line");
   });
+
+  // PROMPT 3.2C: scopes the semantic tokens no longer override must come from the grammar itself.
+  it("scopes static tags, generic arguments, base classes, declaration types, member calls and ASM body bindings", () => {
+    const tokens = tokenize([
+      "module demo {",
+      "    import stdlib::types::{int, bool};",
+      "    class Shape {",
+      "        [[get, set]] I16 width;",
+      "        OnAlloc(I16 w) { width = w; }",
+      "    }",
+      "    class Square : Shape {",
+      "        I16 Area() { ret width * width; }",
+      "    }",
+      "    [[static]] Bool ready = Init<Bool>(val: 1);",
+      "    Word Twice(Handle h, Ptr<Shape> p) { ret h.Area(); }",
+      "    I16 main() {",
+      "        Shape s = Init<Shape>(w: 3);",
+      "        Shape view = Cast<Shape>(s);",
+      "        Ptr<U8> bytes = Cast<Ptr<U8>>(Malloc(SizeOf(Shape)));",
+      "        U16 size = SizeOf(I16);",
+      "        I16 total = s.Area();",
+      "        ASM([[in]] R1 = total;) {",
+      "            [[in]] R0 = total;",
+      "            LSL R1, R0, #2",
+      "        }",
+      "        ret total;",
+      "    }",
+      "}",
+    ]);
+
+    // C.1
+    expectTokenOnLine(tokens, "static", "entity.other.attribute-name.vela", "[[static]] Bool ready");
+    // C.2
+    expectTokenOnLine(tokens, "Bool", "entity.name.type.vela", "Init<Bool>(val");
+    expectTokenOnLine(tokens, "Shape", "entity.name.type.vela", "Init<Shape>(w: 3)");
+    expectTokenOnLine(tokens, "Shape", "entity.name.type.vela", "Cast<Shape>(s)");
+    expectTokenOnLine(tokens, "Shape", "entity.name.type.vela", "SizeOf(Shape)");
+    expectTokenOnLine(tokens, "Shape", "entity.name.type.vela", "Ptr<Shape> p");
+    expectTokenOnLine(tokens, "U8", "storage.type.primitive.vela", "Cast<Ptr<U8>>");
+    expectTokenOnLine(tokens, "I16", "storage.type.primitive.vela", "SizeOf(I16)");
+    expectTokenOnLine(tokens, "Init", "support.function.builtin.vela", "Init<Shape>(w: 3)");
+    expectTokenOnLine(tokens, "SizeOf", "support.function.builtin.vela", "SizeOf(I16)");
+    // C.3
+    expectTokenOnLine(tokens, "Shape", "entity.other.inherited-class.vela", "class Square : Shape");
+    expectTokenOnLine(tokens, "Square", "entity.name.type.class.vela", "class Square : Shape");
+    // C.4
+    expectTokenOnLine(tokens, "Shape", "entity.name.type.vela", "Shape s = Init");
+    expectTokenOnLine(tokens, "Word", "entity.name.type.vela", "Word Twice");
+    expectTokenOnLine(tokens, "Handle", "entity.name.type.vela", "Handle h");
+    expectTokenOnLine(tokens, "h", "variable.parameter.vela", "Handle h");
+    expectTokenOnLine(tokens, "Shape", "entity.name.type.vela", "Ptr<Shape> p)");
+    expectTokenOnLine(tokens, "Bool", "entity.name.type.vela", "[[static]] Bool ready");
+    expectTokenOnLine(tokens, "I16", "storage.type.primitive.vela", "I16 total = s.Area()");
+    expectTokenOnLine(tokens, "Ptr", "storage.type.primitive.vela", "Ptr<U8> bytes");
+    expectNoToken(tokens, "Shape", "storage.type.vela", "Shape s = Init");
+    expectTokenOnLine(tokens, "Twice", "entity.name.function.vela", "Word Twice");
+    expectTokenOnLine(tokens, "s", "variable.other.readwrite.vela", "Shape s = Init");
+    // C.5
+    expectTokenOnLine(tokens, "Area", "entity.name.function.member.vela", "I16 total = s.Area()");
+    expectTokenOnLine(tokens, "Area", "entity.name.function.member.vela", "ret h.Area()");
+    // C.6
+    expectTokenOnLine(tokens, "in", "entity.other.attribute-name.vela", "[[in]] R0 = total;");
+    expectTokenOnLine(tokens, "[[", "punctuation.definition.attribute.begin.vela", "[[in]] R0 = total;");
+    expectTokenOnLine(tokens, "]]", "punctuation.definition.attribute.end.vela", "[[in]] R0 = total;");
+    expectTokenOnLine(tokens, "total", "variable.other.readwrite.vela", "[[in]] R0 = total;");
+    expectTokenOnLine(tokens, "R0", "variable.language.register.vela.asm", "[[in]] R0 = total;");
+    expectTokenOnLine(tokens, "total", "variable.other.readwrite.vela", "ASM([[in]] R1 = total;)");
+    expectTokenOnLine(tokens, "LSL", "keyword.mnemonic.vela.asm", "LSL R1, R0, #2");
+  });
+
+  // PROMPT 3.2A: the server no longer emits semantic tokens for lexical categories, so the grammar must colour each one.
+  it("gives every lexical category the server leaves to TextMate a scope", () => {
+    const keywords = ["alias", "class", "else", "for", "if", "import", "module", "OnAlloc", "OnFree", "ret", "skeleton", "type", "while", "ASM"];
+    const tokens = tokenize([
+      "module app {",
+      "    import stdlib::types::{int};",
+      "    // line comment",
+      "    /* block comment */",
+      "    /*@docs documentation comment */",
+      "    alias Word <- I16;",
+      "    type Shape { skeleton I16 Area(); }",
+      "    class Box {",
+      "        Ptr<Box> next;",
+      "        OnAlloc() { next = null; }",
+      "        OnFree() { }",
+      "        I16 Read() { ret self.Read(); }",
+      "    }",
+      "    I16 main() {",
+      "        I16 n = 0x1F + 42 - 0b101;",
+      "        F16 f = 1.5;",
+      "        U8 c = 'x';",
+      "        Ptr<U8> text = \"hello\";",
+      "        if (n == 1 && n != 2 || !(n < 3) && n >= 0 && n <= 9 && n > 1) { n += 1; } else { n -= 1; }",
+      "        for (I16 i = 0; i < 1; i++) { n *= 2; n /= 2; n = n % 3; }",
+      "        while (n > 0) { n--; }",
+      "        Ptr<I16> address = &n;",
+      "        ASM() {",
+      "            LSL R1, R0, #2",
+      "        }",
+      "        ret n;",
+      "    }",
+      "}",
+    ]);
+
+    expectScopeForTextContaining(tokens, "line comment", "comment.line.double-slash.vela");
+    expectScopeForTextContaining(tokens, "block comment", "comment.block.vela");
+    expectScopeForTextContaining(tokens, "documentation comment", "comment.block.documentation.vela");
+    expectScopeForTextContaining(tokens, "hello", "string.quoted.double.vela");
+    expectToken(tokens, "'x'", "string.quoted.single.vela");
+    expectToken(tokens, "0x1F", "constant.numeric.integer.hexadecimal.vela");
+    expectToken(tokens, "42", "constant.numeric.integer.decimal.vela");
+    expectToken(tokens, "0b101", "constant.numeric.integer.binary.vela");
+    expectToken(tokens, "1.5", "constant.numeric.float.vela");
+    expectScopeForTextContaining(tokens, "#2", "constant.numeric");
+    expectToken(tokens, "null", "constant.language.null.vela");
+    expectToken(tokens, "self", "variable.language.self.vela");
+    for (const keyword of keywords) {
+      const token = tokens.find((candidate) => candidate.text === keyword);
+      expect(token, keyword).toBeDefined();
+      expect(token!.scopes.some((scope) => /^(?:keyword|storage\.type)\./u.test(scope)), `${keyword}: ${token!.scopes.join(" ")}`).toBe(true);
+    }
+    for (const operator of ["<-", "+", "-", "==", "!=", "&&", "||", "!", "<", ">=", "<=", ">", "+=", "-=", "*=", "/=", "%", "=", "++", "--", "&"]) {
+      // Generic angle brackets on Ptr<...> lines are type-parameter punctuation, not operators.
+      const token = tokens.find((candidate) => candidate.text === operator && !(["<", ">"].includes(operator) && candidate.lineText.includes("Ptr<")));
+      expect(token, operator).toBeDefined();
+      expect(token!.scopes, operator).toContain("keyword.operator.vela");
+    }
+    // Plain identifiers are coloured by semantic tokens; everything lexical needs a grammar scope.
+    for (const token of tokens.filter((candidate) => !/^\s*[A-Za-z_][A-Za-z0-9_]*\s*$/u.test(candidate.text))) {
+      expect(token.scopes.length, `${JSON.stringify(token.text)} on ${token.lineText}`).toBeGreaterThan(1);
+    }
+  });
 });
 
 interface TokenSummary {

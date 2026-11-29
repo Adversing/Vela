@@ -62,7 +62,8 @@ compiler.
 - Canonical truth objects are read-only; writes through aliases trap. `Free` is
   a safe no-op for static storage, including aliases and interior addresses, and
   skips destructor hooks. An explicit `Init<Bool>(val: ...)` creates an
-  independent mutable heap object that its owner must free. Nonzero payloads
+  independent mutable heap object that its owner must free; outside
+  `bool.vl` the compiler warns about it, so programs use `true`/`false`. Nonzero payloads
   remain truthy; `Bool.Equals` and `Bool.Xor` compare raw payloads.
 - Ownership is explicit. Constructors and methods document whether memory is
   borrowed, allocated, transferred, or released.

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, relative as pathRelative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { Position } from "vscode-languageserver/node";
+import { DiagnosticSeverity, Position } from "vscode-languageserver/node";
 import { Lexer } from "../vela/lexer.js";
 import {
   AnalysisResult,
@@ -326,8 +326,56 @@ export class WorkspaceIndex {
   }
 
   diagnostics(uri: string): VelaDiagnostic[] {
-    const canonicalUri = this.canonicalUri(uri);
-    return this.files.get(canonicalUri)?.analysis.diagnostics ?? this.files.get(canonicalUri)?.parse.diagnostics ?? [];
+    const state = this.files.get(this.canonicalUri(uri));
+    if (!state) {
+      return [];
+    }
+    // A file loaded only to resolve imports (such as an implicitly used stdlib::types::bool) is
+    // analyzed when its diagnostics are first asked for.
+    this.analyzeFile(state.uri);
+    return [...(state.analysis.diagnostics ?? state.parse.diagnostics), ...this.importedModuleErrors(state)];
+  }
+
+  /**
+   * Compiling a file compiles its whole import closure, so an import whose closure has errors
+   * fails this file too. Computed when queried: dependency edits change it without reanalysis.
+   */
+  private importedModuleErrors(state: FileState): VelaDiagnostic[] {
+    const diagnostics: VelaDiagnostic[] = [];
+    for (const imp of state.parse.program.modules.flatMap((module) => module.imports)) {
+      const errors: { file: FileState; diagnostic: VelaDiagnostic }[] = [];
+      this.collectClosureErrors(this.filesForImport(imp), new Set([state.uri]), errors);
+      const first = errors[0];
+      if (!first) {
+        continue;
+      }
+      const moduleName = first.file.parse.program.modules.map((module) => module.name).join(", ");
+      diagnostics.push({
+        code: "vela.sem.importedModuleError",
+        message: `imported module '${moduleName}' has errors: ${first.diagnostic.message}`,
+        severity: DiagnosticSeverity.Error,
+        range: imp.range,
+        related: errors.map(({ diagnostic }) => ({ message: diagnostic.message, range: diagnostic.range })),
+      });
+    }
+    return diagnostics;
+  }
+
+  private collectClosureErrors(files: FileState[], visited: Set<string>, errors: { file: FileState; diagnostic: VelaDiagnostic }[]): void {
+    for (const file of files) {
+      if (visited.has(file.uri)) {
+        continue;
+      }
+      visited.add(file.uri);
+      // A dependency loaded only to resolve imports may not have been analyzed yet.
+      this.analyzeFile(file.uri);
+      for (const diagnostic of file.analysis.diagnostics) {
+        if (diagnostic.severity === DiagnosticSeverity.Error) {
+          errors.push({ file, diagnostic });
+        }
+      }
+      this.collectClosureErrors(file.parse.program.modules.flatMap((module) => module.imports).flatMap((imp) => this.filesForImport(imp)), visited, errors);
+    }
   }
 
   lspDiagnostics(uri: string) {
@@ -380,6 +428,12 @@ export class WorkspaceIndex {
     }
     refs.push(...(this.referencesBySymbolId.get(symbolId) ?? []));
     return refs;
+  }
+
+  /** Whether edits to `uri` belong to the user: an open buffer or a workspace file, never the stdlib. */
+  isEditableUri(uri: string): boolean {
+    const state = this.files.get(this.canonicalUri(uri));
+    return !!state && !state.defaultLibrary && (state.open || this.workspaceRoots().some((root) => isPathInside(root, state.path)));
   }
 
   symbolById(symbolId: string): VelaSymbol | undefined {

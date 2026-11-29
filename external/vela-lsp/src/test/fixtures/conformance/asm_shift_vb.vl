@@ -1,0 +1,9 @@
+module app {
+    I16 main() {
+        ASM() {
+            MOV R0, R1
+            LSL R0, R1, #VB100000
+        }
+        ret 0;
+    }
+}

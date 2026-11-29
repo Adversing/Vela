@@ -1,0 +1,17 @@
+module app {
+    class Shape {
+        I16 width;
+        OnAlloc(I16 w) { width = w; }
+        I16 Area() { ret width; }
+    }
+    class Square : Shape {
+        I16 Area() { ret width * width; }
+    }
+    I16 main() {
+        Square q = Init<Square>();
+        Shape s = Cast<Shape>(q);
+        I16 area = s.Area();
+        Free(q);
+        ret area;
+    }
+}

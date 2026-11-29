@@ -262,7 +262,8 @@ For static storage, `Free(p)` is a safe no-op, including aliases and interior
 addresses; it skips both `OnFree` and allocator deallocation. The raw `__free`
 path also protects static storage. Static truth results therefore need no
 cleanup. An explicit `Init<Bool>(val: ...)` remains an ordinary owned, mutable
-heap object.
+heap object. Outside `stdlib/types/bool.vl` the type checker reports a warning
+for it (not an error), pointing programs to `true` and `false`.
 
 For heap class pointers, `Free(p)` first calls the resolved `OnFree` path. If that
 path is `Storeable_OnFree`, it already performs raw deallocation. Otherwise the

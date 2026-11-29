@@ -1,0 +1,29 @@
+module app {
+    import stdlib::types::{int};
+    alias Handle <- Shape;
+    alias Word <- I16;
+    I16 counter = 0;
+    class Shape {
+        [[get, set]] I16 width;
+        Ptr<Shape> next;
+        OnAlloc(I16 w) { width = w; next = null; }
+        I16 Area() { ret width; }
+    }
+    class Square : Shape {
+        I16 Area() { ret width * width; }
+    }
+    I16 Measure(Handle h, Ptr<Shape> p) { ret h.Area() + p.Area(); }
+    Word Twice(Word value) { ret value + value; }
+    I16 main() {
+        Shape s = Init<Shape>(w: 3);
+        Square q = Init<Square>();
+        Shape alias_view = Cast<Shape>(q);
+        {s, alias_view}.Area();
+        s.SetWidth(4);
+        counter += Measure(s, s) + s.GetWidth() + Twice(2);
+        Int boxed = counter;
+        I16 total = boxed.Abs();
+        Free(boxed);
+        ret total;
+    }
+}

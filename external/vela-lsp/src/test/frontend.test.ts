@@ -164,10 +164,10 @@ describe("Vela lexer", () => {
   it("does not let semantic comment tokens consume CRLF characters", () => {
     const source = "// 😀\r\nmodule app {}";
     const { state } = fixtureIndex(source);
-    const [deltaLine, deltaCharacter, length, tokenType] = semanticTokens(state).data;
+    const tokens = decodedSemanticTokens(source, semanticTokens(state).data);
 
-    expect({ deltaLine, deltaCharacter, length }).toEqual({ deltaLine: 0, deltaCharacter: 0, length: 5 });
-    expect(semanticTokenTypes[tokenType!]).toBe("comment");
+    expect(tokens.some((token) => token.line === 0)).toBe(false);
+    expect(tokens.find((token) => token.text === "app")).toMatchObject({ line: 1, character: 7, tokenType: "namespace" });
   });
 
   it("tokenizes the full prompt keyword, builtin, operator, and punctuation inventory", () => {
@@ -3437,7 +3437,7 @@ module second {
     expect(fieldReferences).toHaveLength(5);
     const tokens = decodedSemanticTokens(source, semanticTokens(state).data);
     const selfToken = tokens.find((token) => token.line === selfPosition.line && token.character === selfPosition.character);
-    expect(selfToken).toMatchObject({ text: "self", tokenType: "keyword" });
+    expect(selfToken).toBeUndefined();
     const retValueToken = tokens.find((token) => token.line === fieldPosition.line && token.character === fieldPosition.character);
     expect(retValueToken).toMatchObject({ text: "value", tokenType: "property" });
 
@@ -4581,7 +4581,7 @@ module second {
 
     const nullPosition = positionAt(source, "null");
     const truePosition = positionAt(source, "true");
-    expect(tokens.find((token) => token.line === nullPosition.line && token.character === nullPosition.character)).toMatchObject({ text: "null", tokenType: "keyword" });
+    expect(tokens.find((token) => token.line === nullPosition.line && token.character === nullPosition.character)).toBeUndefined();
     expect(tokens.find((token) => token.line === truePosition.line && token.character === truePosition.character)).toMatchObject({ text: "true", tokenType: "variable", tokenModifiers: expect.arrayContaining(["readonly", "defaultLibrary"]) });
 
     const intState = index.allFiles().find((file) => file.path.replaceAll("\\", "/").endsWith("stdlib/types/int.vl"));
@@ -4615,7 +4615,8 @@ module second {
       ["++", positionAt(source, "++")],
       ["&", positionAt(source, "&global")],
     ] as const) {
-      expect(tokens.find((token) => token.line === position.line && token.character === position.character)).toMatchObject({ text, tokenType: "operator" });
+      expect(state.parse.allTokens.some((token) => token.lexeme === text && token.range.start.line === position.line + 1)).toBe(true);
+      expect(tokens.find((token) => token.line === position.line && token.character === position.character)).toBeUndefined();
     }
   });
 
@@ -4738,10 +4739,11 @@ start:
 
     for (const needle of ["#5", "# V+5"] as const) {
       const position = positionAt(source, needle);
-      expect(tokens.find((token) => token.line === position.line && token.character === position.character)).toMatchObject({
-        text: needle,
-        tokenType: "number",
+      expect(state.parse.allTokens.find((token) => token.range.start.offset === source.indexOf(needle))).toMatchObject({
+        kind: TokenKind.AsmImmediate,
+        lexeme: needle,
       });
+      expect(tokens.find((token) => token.line === position.line && token.character === position.character)).toBeUndefined();
     }
 
     const invalidImmediate = positionAt(source, "MOV R3, #6", "MOV R3, ".length);

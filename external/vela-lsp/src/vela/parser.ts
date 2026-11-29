@@ -842,9 +842,11 @@ export class Parser {
     try {
       if (this.at(TokenKind.LBrace) && !this.isMultiDispatchStatementStart()) {
         const start = this.current();
+        // The compiler parses `{` as a multi-dispatch target list and fails on the token after it.
+        const culprit = this.peek(1).kind === TokenKind.Eof ? start : this.peek(1);
         const end = this.skipBalancedBlock();
         this.error(
-          start,
+          culprit,
           "vela.parse.unexpectedBlockStatement",
           "unexpected block statement",
           "Vela uses braces for function, control-flow, ASM, and multi-dispatch bodies; standalone nested blocks are not supported by the compiler",
@@ -1128,6 +1130,7 @@ export class Parser {
         inputs,
         outputs,
         body: [],
+        bodyTokens: [],
         range: start.range,
       };
     }
@@ -1164,23 +1167,23 @@ export class Parser {
       this.ensureProgress(before);
     }
     const close = this.consumeExpected(TokenKind.RParen);
-    const body: string[] = [];
+    const bodyTokens: Token[][] = [];
     let end = close ?? this.peek(-1);
     if (this.consumeExpected(TokenKind.LBrace)) {
       let currentLine = -1;
-      let currentTokens: string[] = [];
+      let currentTokens: Token[] = [];
       while (!this.at(TokenKind.RBrace, TokenKind.Eof)) {
         const token = this.advance();
         const line = token.range.start.line;
         if (currentLine !== -1 && line !== currentLine && currentTokens.length > 0) {
-          body.push(currentTokens.join(" "));
+          bodyTokens.push(currentTokens);
           currentTokens = [];
         }
         currentLine = line;
-        currentTokens.push(token.lexeme);
+        currentTokens.push(token);
       }
       if (currentTokens.length > 0) {
-        body.push(currentTokens.join(" "));
+        bodyTokens.push(currentTokens);
       }
       end = this.expect(TokenKind.RBrace);
     }
@@ -1189,7 +1192,8 @@ export class Parser {
       bindings,
       inputs,
       outputs,
-      body,
+      body: bodyTokens.map((tokens) => tokens.map((token) => token.lexeme).join(" ")),
+      bodyTokens,
       range: combineRanges(start.range, end.range),
     };
   }

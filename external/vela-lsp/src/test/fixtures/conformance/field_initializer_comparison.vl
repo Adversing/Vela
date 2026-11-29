@@ -1,0 +1,8 @@
+module app {
+    class Box {
+        I16 size = 1 < 2;
+    }
+    I16 main() {
+        ret 0;
+    }
+}

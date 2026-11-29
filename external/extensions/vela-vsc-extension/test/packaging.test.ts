@@ -49,6 +49,7 @@ describe("packaged LSP layout", () => {
       join(root, "dist", "src", "cancellation.js").replaceAll("\\", "/"),
       join(root, "dist", "src", "client-lifecycle.js").replaceAll("\\", "/"),
       join(root, "dist", "src", "command-recovery.js").replaceAll("\\", "/"),
+      join(root, "dist", "src", "command-result.js").replaceAll("\\", "/"),
       join(root, "dist", "src", "extension.js").replaceAll("\\", "/"),
       join(root, "dist", "src", "probe-cache.js").replaceAll("\\", "/"),
       join(root, "dist", "src", "runtime.js").replaceAll("\\", "/"),

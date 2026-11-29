@@ -1,0 +1,15 @@
+module app {
+    class Node {
+        [[get, set]] Node next;
+        I16 value;
+        OnAlloc(Node tail) { next = tail; }
+        Node Echo(Node p) { ret p; }
+    }
+    I16 Read(Node p) { ret p.value; }
+    I16 main() {
+        Node node = Init<Node>(tail: null);
+        Node other = Init<Node>(tail: node);
+        node.SetNext(other);
+        ret Read(node.Echo(other)) + Read(other.GetNext());
+    }
+}

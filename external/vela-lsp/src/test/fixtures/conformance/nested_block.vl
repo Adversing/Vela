@@ -1,0 +1,9 @@
+module app {
+    I16 main() {
+        I16 total = 1;
+        {
+            I16 inner = 5;
+        }
+        ret total;
+    }
+}

@@ -301,7 +301,7 @@
           "type": "string",
           "default": "",
           "scope": "resource",
-          "description": "Optional path to the CPU repository directory containing run.py, or directly to run.py, used by Vela: Run Current Program."
+          "description": "Optional path to the CPU repository root (the directory containing src/cpu/simulation/runner.py) used by Vela: Run Current Program. A run.py inside that checkout is also accepted."
         }
       }
     }

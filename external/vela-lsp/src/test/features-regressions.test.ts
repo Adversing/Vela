@@ -367,20 +367,22 @@ ret value;
     const alpha = multiline.state.parse.allTokens.find((token) => token.lexeme === "alpha")!;
     const beta = multiline.state.parse.allTokens.find((token) => token.lexeme === "beta")!;
     const multilineRange: VelaRange = { uri: multiline.uri, start: alpha.range.start, end: beta.range.end };
-    const multilineComment: Token = {
+    // Comments are left to the TextMate grammar (PROMPT 3.2A); a synthetic multi-line identifier
+    // still exercises the per-line segment splitting.
+    const multilineIdentifier: Token = {
       ...alpha,
-      kind: TokenKind.Comment,
+      kind: TokenKind.Identifier,
       value: "alpha\r\nbeta",
       lexeme: "alpha\r\nbeta",
       range: multilineRange,
     };
     multiline.state.parse.allTokens = multiline.state.parse.allTokens
       .filter((token) => token !== alpha && token !== beta)
-      .concat(multilineComment)
+      .concat(multilineIdentifier)
       .sort((left, right) => left.range.start.offset - right.range.start.offset);
 
     const multilineFull = decodeSemanticTokens(multilineSource, semanticTokens(multiline.state).data)
-      .filter((token) => token.tokenType === "comment");
+      .filter((token) => token.tokenType === "variable");
     expect(multilineFull).toEqual([
       expect.objectContaining({ line: 1, character: 0, length: 5, text: "alpha" }),
       expect.objectContaining({ line: 2, character: 0, length: 4, text: "beta" }),
@@ -388,7 +390,7 @@ ret value;
     const multilineRangeTokens = decodeSemanticTokens(multilineSource, semanticTokens(multiline.state, {
       start: { line: 1, character: 2 },
       end: { line: 2, character: 2 },
-    }).data).filter((token) => token.tokenType === "comment");
+    }).data).filter((token) => token.tokenType === "variable");
     expect(multilineRangeTokens).toEqual([
       expect.objectContaining({ line: 1, character: 2, length: 3, text: "pha" }),
       expect.objectContaining({ line: 2, character: 0, length: 2, text: "be" }),

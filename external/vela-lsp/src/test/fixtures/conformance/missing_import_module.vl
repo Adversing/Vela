@@ -1,0 +1,6 @@
+module app {
+    import stdlib::types::{nosuch};
+    I16 main() {
+        ret 0;
+    }
+}

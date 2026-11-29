@@ -1,5 +1,5 @@
-import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
+import { pythonInvocation, runProcess, type ProcessCancellationToken } from "./pythonProcess.js";
 
 export interface CpuRunResult {
   ok: boolean;
@@ -9,104 +9,63 @@ export interface CpuRunResult {
   cancelled?: boolean;
 }
 
-interface ProcessCancellationToken {
-  readonly isCancellationRequested: boolean;
-  readonly onCancellationRequested?: (listener: () => void) => { dispose(): void };
-}
-
+/**
+ * Runs a compiled `.de1` on the RTL simulator of a CPU checkout (`cpuRoot` contains
+ * `src/cpu/simulation/runner.py`). The output keeps the format of the CPU's local `run.py`.
+ */
 export async function runCpuSimulator(
-  scriptPath: string,
+  cpuRoot: string,
   assemblyPath: string,
-  cwd: string,
   timeoutMs = 60_000,
   token?: ProcessCancellationToken,
   pythonCommand?: string,
 ): Promise<CpuRunResult> {
-  if (!existsSync(scriptPath)) {
-    return { ok: false, stdout: "", stderr: "", error: `CPU simulator entrypoint not found: ${scriptPath}` };
-  }
   if (!existsSync(assemblyPath)) {
     return { ok: false, stdout: "", stderr: "", error: `compiled assembly file not found: ${assemblyPath}` };
   }
   const python = pythonInvocation(pythonCommand);
-  const result = await runProcess(python.command, [...python.args, scriptPath, assemblyPath], cwd, timeoutMs, token);
+  const result = await runProcess(python.command, [...python.args, "-c", simulateScript(), assemblyPath], cpuRoot, "CPU simulator", timeoutMs, undefined, token);
   return {
-    ok: result.code === 0 && !result.cancelled,
+    ok: result.code === 0 && !result.cancelled && !result.timedOut && !result.failure,
     stdout: result.stdout,
     stderr: result.stderr,
     error: result.cancelled
       ? "CPU simulator cancelled"
-      : result.code === 0
-        ? undefined
-        : result.timedOut
-          ? `CPU simulator timed out after ${timeoutMs}ms`
-          : result.code === -1
-            ? `could not start Python command '${python.command}'; set vela.pythonPath to a compatible Python interpreter`
-            : `CPU simulator exited with code ${result.code}`,
+      : result.timedOut
+        ? `CPU simulator timed out after ${timeoutMs}ms`
+        : result.failure
+          ? result.failure
+          : result.code === 0
+            ? undefined
+            : result.code === -1
+              ? `could not start Python command '${python.command}'; set vela.pythonPath to a compatible Python interpreter`
+              : `CPU simulator exited with code ${result.code}`,
     cancelled: result.cancelled,
   };
 }
 
-function pythonInvocation(configured?: string): { command: string; args: string[] } {
-  const command = configured?.trim() || process.env.VELA_PYTHON?.trim() || (process.platform === "win32" ? "py" : "python3");
-  const executable = command.replaceAll("\\", "/").split("/").at(-1)?.toLowerCase();
-  return { command, args: executable === "py" || executable === "py.exe" ? ["-3"] : [] };
-}
-
-function runProcess(
-  command: string,
-  args: string[],
-  cwd: string,
-  timeoutMs: number,
-  token?: ProcessCancellationToken,
-): Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean; cancelled: boolean }> {
-  return new Promise((resolvePromise) => {
-    if (token?.isCancellationRequested) {
-      resolvePromise({ code: null, stdout: "", stderr: "", timedOut: false, cancelled: true });
-      return;
-    }
-    const child = spawn(command, args, { cwd, shell: false });
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    let cancelled = false;
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      if (settled) {
-        return;
-      }
-      timedOut = true;
-      child.kill();
-    }, timeoutMs);
-    const cancellation = token?.onCancellationRequested?.(() => {
-      if (settled) {
-        return;
-      }
-      cancelled = true;
-      clearTimeout(timer);
-      child.kill();
-    });
-    const settle = (code: number | null, nextStderr = stderr) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clearTimeout(timer);
-      cancellation?.dispose();
-      resolvePromise({ code, stdout, stderr: nextStderr, timedOut, cancelled });
-    };
-
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString();
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString();
-    });
-    child.on("error", (error) => {
-      settle(-1, `${stderr}${error.message}`);
-    });
-    child.on("close", (code) => {
-      settle(code);
-    });
-  });
+function simulateScript(): string {
+  return [
+    "import sys",
+    "from pathlib import Path",
+    "sys.stdout.reconfigure(encoding='utf-8')",
+    "sys.stderr.reconfigure(encoding='utf-8')",
+    "path = sys.argv[1]",
+    "try:",
+    "    from src.cpu.simulation.runner import run_snapshot",
+    "    program = Path(path).read_text(encoding='utf-8')",
+    "    print(f'--- Running {path} ---', flush=True)",
+    "    snapshot = run_snapshot(program, mem_start=0, mem_end=128)",
+    "except Exception as error:",
+    "    print(f'Error: {error}', file=sys.stderr)",
+    "    sys.exit(1)",
+    "print('Simulation Finished!')",
+    "print('\\nRegisters:')",
+    "for reg, val in snapshot.get('registers', {}).items():",
+    "    print(f\"  {reg}: {val['dec']}\")",
+    "print('\\nLogs:')",
+    "log = snapshot.get('log', '')",
+    "for line in (log.splitlines() if isinstance(log, str) else list(log)):",
+    "    print('  ' + line)",
+  ].join("\n");
 }

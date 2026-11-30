@@ -9,12 +9,52 @@ import { WorkspaceIndex } from "../workspace/workspaceIndex.js";
 import { lspRoot, velaRoot } from "./conformance.js";
 import { findPythonCommand } from "./python.js";
 
-// The compiler warns on an explicit Init<Bool> outside stdlib/types/bool.vl; the LSP must report the same warning.
+// The LSP must report exactly the compiler's warnings: an explicit Init<Bool> outside
+// stdlib/types/bool.vl, an ignored non-U0 call result, and a statement with no effect.
+// Each program's name ends with the number of warnings the compiler reports for it.
 const PROGRAMS: Record<string, string> = {
-  "local heap Bool": "module app {\n    import stdlib::types::{bool};\n    I16 main() {\n        Bool owned = Init<Bool>(val: 2);\n        Free(owned);\n        ret 0;\n    }\n}\n",
-  "static Bool": "module app {\n    import stdlib::types::{bool};\n    [[static]] Bool ready = Init<Bool>(val: 1);\n    I16 main() {\n        if (ready) {\n            ret 1;\n        }\n        ret 0;\n    }\n}\n",
-  "canonical values": "module app {\n    import stdlib::types::{bool};\n    I16 main() {\n        Bool flag = true;\n        I16 x = 1;\n        if (flag && x < 2) {\n            ret 1;\n        }\n        ret 0;\n    }\n}\n",
-  "same-named class": "module app {\n    class Bool {\n        I8 v;\n    }\n    I16 main() {\n        Bool b = Init<Bool>();\n        Free(b);\n        ret 0;\n    }\n}\n",
+  "local heap Bool: 1": "module app {\n    import stdlib::types::{bool};\n    I16 main() {\n        Bool owned = Init<Bool>(val: 2);\n        Free(owned);\n        ret 0;\n    }\n}\n",
+  "static Bool: 1": "module app {\n    import stdlib::types::{bool};\n    [[static]] Bool ready = Init<Bool>(val: 1);\n    I16 main() {\n        if (ready) {\n            ret 1;\n        }\n        ret 0;\n    }\n}\n",
+  "canonical values: 0": "module app {\n    import stdlib::types::{bool};\n    I16 main() {\n        Bool flag = true;\n        I16 x = 1;\n        if (flag && x < 2) {\n            ret 1;\n        }\n        ret 0;\n    }\n}\n",
+  "same-named class: 0": "module app {\n    class Bool {\n        I8 v;\n    }\n    I16 main() {\n        Bool b = Init<Bool>();\n        Free(b);\n        ret 0;\n    }\n}\n",
+  "ignored call results: 4": [
+    "module app {",
+    "    class Persona {",
+    "        [[get]] I16 eta;",
+    "        OnAlloc() { eta = 3; }",
+    "        U0 Saluta() { ret; }",
+    "    }",
+    "    I16 Doppio(I16 x) { ret x + x; }",
+    "    U0 main() {",
+    "        Persona mario = Init<Persona>();",
+    "        Ptr<Persona> p = mario;",
+    "        mario.GetEta();",
+    "        p.GetEta();",
+    "        mario.Saluta();",
+    "        Doppio(2);",
+    "        I16 kept = Doppio(1);",
+    "        {mario, p}.Saluta();",
+    "        Init<Persona>();",
+    "    }",
+    "}",
+    "",
+  ].join("\n"),
+  "statements with no effect: 3": [
+    "module app {",
+    "    I16 Doppio(I16 x) { ret x + x; }",
+    "    U0 main() {",
+    "        I16 i = 0;",
+    "        Ptr<I16> cell = Malloc(2);",
+    "        i + 1;",
+    "        i;",
+    "        *cell;",
+    "        i++;",
+    "        i + Doppio(i);",
+    "        for (I16 j = 0; j < 2; j++) { i += j; }",
+    "    }",
+    "}",
+    "",
+  ].join("\n"),
 };
 
 const roots: string[] = [];
@@ -48,15 +88,15 @@ function lspWarnings(entry: string, projectRoot: string): Warning[] {
     .map((diagnostic) => ({ message: diagnostic.message, line: diagnostic.range.start.line, column: diagnostic.range.start.column }));
 }
 
-describe("explicit Init<Bool> warning", () => {
+describe("compiler warnings", () => {
   it.each(Object.entries(PROGRAMS))("matches the compiler for %s", (name, program) => {
-    const projectRoot = mkdtempSync(join(tmpdir(), "vela-bool-init-"));
+    const projectRoot = mkdtempSync(join(tmpdir(), "vela-warnings-"));
     roots.push(projectRoot);
     const entry = join(projectRoot, "main.vl");
     writeFileSync(entry, program);
 
     const compiler = compilerWarnings(entry, projectRoot);
     expect(lspWarnings(entry, projectRoot)).toEqual(compiler);
-    expect(compiler.length).toBe(name.endsWith("Bool") ? 1 : 0);
+    expect(compiler.length).toBe(Number(name.split(": ")[1]));
   }, 60_000);
 });

@@ -913,6 +913,53 @@ class TypeChecker:
                 hint="use the same return type and parameter types as the skeleton method",
             )
 
+    def _warn_unused_value(self, expr: Expr, ty: VelaType) -> None:
+        """Warn about an expression statement whose value is thrown away.
+
+        A call whose result is not U0 has its return value ignored; an expression with
+        no call, Init, Malloc or increment anywhere inside it does nothing at all.
+        """
+        if isinstance(expr, (CallExpr, MethodCallExpr, InitExpr, MallocExpr)):
+            if not isinstance(ty, VoidType):
+                self.diagnostics.warn(
+                    f"return value of {self._call_display(expr)} is ignored",
+                    expr.location,
+                    hint="store the result in a variable, or remove the call if it is not needed",
+                )
+        elif not self._has_side_effect(expr):
+            self.diagnostics.warn(
+                "statement has no effect",
+                expr.location,
+                hint="the expression computes a value that is never used",
+            )
+
+    def _has_side_effect(self, expr: Expr) -> bool:
+        if isinstance(expr, (CallExpr, MethodCallExpr, MultiDispatchExpr, InitExpr, MallocExpr)):
+            return True
+        if isinstance(expr, UnaryExpr) and expr.op in ("post++", "post--"):
+            return True
+        return any(
+            self._has_side_effect(child)
+            for child in vars(expr).values()
+            if isinstance(child, Expr)
+        )
+
+    @staticmethod
+    def _call_display(expr: Expr) -> str:
+        if isinstance(expr, MethodCallExpr):
+            receiver = getattr(expr.obj, "inferred_type", None)
+            if isinstance(receiver, PtrType_):
+                receiver = receiver.inner
+            prefix = f"{receiver.name}." if isinstance(receiver, ClassType) else ""
+            return f"{prefix}{expr.method}()"
+        if isinstance(expr, CallExpr) and isinstance(expr.callee, IdentifierExpr):
+            return f"{expr.callee.name}()"
+        if isinstance(expr, InitExpr):
+            return f"Init<{expr.class_name}>()"
+        if isinstance(expr, MallocExpr):
+            return "Malloc()"
+        return "the call"
+
     def _check_stmt(self, stmt: Stmt) -> None:
         if isinstance(stmt, VarDecl):
             if self._current_class is not None and stmt.name == _IMPLICIT_RECEIVER_NAME:
@@ -1049,7 +1096,7 @@ class TypeChecker:
             self._check_scoped_statements(stmt.body, "while")
         elif isinstance(stmt, ExprStmt):
             if stmt.expr:
-                self._check_expr(stmt.expr)
+                self._warn_unused_value(stmt.expr, self._check_expr(stmt.expr))
         elif isinstance(stmt, FreeStmt):
             if stmt.expr:
                 expr_ty = self._check_expr(stmt.expr)

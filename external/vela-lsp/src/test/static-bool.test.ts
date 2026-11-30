@@ -53,7 +53,7 @@ describe("static Bool objects", () => {
     }`;
     const result = fixture(source);
     try {
-      expect(result.state.analysis.diagnostics).toEqual([]);
+      expect(result.state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error)).toEqual([]);
       const truth = result.state.analysis.visibleSymbols.find((symbol) => symbol.name === "true")!;
       expect(truth).toMatchObject({ kind: "global", staticObject: true, moduleName: "bool" });
       expect(typeToString(truth.type)).toBe("Ptr<Bool>");

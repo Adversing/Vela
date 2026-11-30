@@ -519,6 +519,22 @@ statement:
     asm-block
 ```
 
+### Expression Statements
+
+An expression statement evaluates its expression and discards the value. The
+compiler warns when that value is lost:
+
+- a call, `Init<T>`, or `Malloc` whose type is not `U0` reports
+  `return value of Persona.GetNome() is ignored` (the name is the callee's);
+- an expression with no call, `Init`, `Malloc`, or `++`/`--` anywhere inside it,
+  such as `x + 1;` or `x;`, reports `statement has no effect`.
+
+```vl
+mario.GetNome();          // warning: the String result is discarded
+String nome = mario.GetNome();
+mario.Saluta();           // U0 method: no warning
+```
+
 ### Return
 
 `ret;` is valid in `U0` functions. `ret expression;` returns a value from a

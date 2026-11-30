@@ -1441,7 +1441,7 @@ class Analyzer {
         this.popScope();
         break;
       case "ExprStmt":
-        this.checkExpr(stmt.expr);
+        this.warnUnusedValue(stmt.expr, this.checkExpr(stmt.expr));
         break;
       case "FreeStmt": {
         const type = this.checkExpr(stmt.expr);
@@ -1644,6 +1644,39 @@ class Analyzer {
       }
     }
     return this.asmLabelDefinitions;
+  }
+
+  /**
+   * Compiler warning for an expression statement whose value is thrown away: a call whose
+   * result is not U0 has its return value ignored; an expression with no call, Init, Malloc
+   * or increment anywhere inside it does nothing at all. Unknown types stay silent, since
+   * the expression already has an error or is still being typed.
+   */
+  private warnUnusedValue(expr: ExprNode, type: VelaType): void {
+    if (type.kind === "unknown") {
+      return;
+    }
+    if (expr.kind === "CallExpr" || expr.kind === "MethodCallExpr" || expr.kind === "InitExpr" || expr.kind === "MallocExpr") {
+      if (type.kind !== "void") {
+        this.addDiagnostic(
+          "vela.sem.unusedResult",
+          `return value of ${callDisplay(expr)} is ignored`,
+          expr.range,
+          "store the result in a variable, or remove the call if it is not needed",
+          undefined,
+          DiagnosticSeverity.Warning,
+        );
+      }
+    } else if (!hasSideEffect(expr)) {
+      this.addDiagnostic(
+        "vela.sem.noEffect",
+        "statement has no effect",
+        expr.range,
+        "the expression computes a value that is never used",
+        undefined,
+        DiagnosticSeverity.Warning,
+      );
+    }
   }
 
   private checkExpr(expr: ExprNode, write = false): VelaType {
@@ -3202,4 +3235,45 @@ function levenshtein(left: string, right: string): number {
     previous = current;
   }
   return previous[right.length]!;
+}
+
+function hasSideEffect(expr: ExprNode): boolean {
+  switch (expr.kind) {
+    case "CallExpr":
+    case "MethodCallExpr":
+    case "MultiDispatchExpr":
+    case "InitExpr":
+    case "MallocExpr":
+    case "MissingExpr":
+      return true;
+    case "UnaryExpr":
+      return expr.op === "post++" || expr.op === "post--" || hasSideEffect(expr.operand);
+    case "BinaryExpr":
+      return hasSideEffect(expr.left) || hasSideEffect(expr.right);
+    case "FieldAccessExpr":
+      return hasSideEffect(expr.obj);
+    case "IndexExpr":
+      return hasSideEffect(expr.obj) || hasSideEffect(expr.index);
+    case "DerefExpr":
+    case "AddressOfExpr":
+    case "CastExpr":
+      return hasSideEffect(expr.operand);
+    default:
+      return false;
+  }
+}
+
+function callDisplay(expr: CallExprNode | MethodCallExprNode | InitExprNode | MallocExprNode): string {
+  switch (expr.kind) {
+    case "MethodCallExpr": {
+      const receiver = expr.obj.inferredType?.kind === "ptr" ? expr.obj.inferredType.inner : expr.obj.inferredType;
+      return `${receiver?.kind === "class" ? `${receiver.name}.` : ""}${expr.method}()`;
+    }
+    case "CallExpr":
+      return expr.callee.kind === "IdentifierExpr" ? `${expr.callee.name}()` : "the call";
+    case "InitExpr":
+      return `Init<${expr.className}>()`;
+    case "MallocExpr":
+      return "Malloc()";
+  }
 }

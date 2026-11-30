@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
+import { DiagnosticSeverity } from "vscode-languageserver/node";
 import { codeActions, completions, hover, signatureHelp } from "../lsp/features.js";
 import { Lexer } from "../vela/lexer.js";
 import { typeToString, type ModuleDeclNode } from "../vela/model.js";
@@ -71,7 +72,7 @@ describe("class-reference declarations", () => {
         Free(h); Free(b);
       }
     }`);
-    expect(result.diagnostics).toEqual([]);
+    expect(result.diagnostics.filter((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error)).toEqual([]);
     const echo = result.symbols.find((symbol) => symbol.kind === "function" && symbol.name === "Echo")!;
     expect(typeToString(echo.type)).toBe("Ptr<Box>");
     expect(echo.declaredType).toMatchObject({ kind: "NamedType", name: "Box" });
@@ -201,9 +202,9 @@ describe("class-reference declarations", () => {
       import pkg::{api};
       U0 main() { Service s = Init<Service>(p: Make()); s.Echo(Make()); s.item = Make(); }
     }`;
-    expect(analyze(source, dependencies).diagnostics).toEqual([]);
+    expect(analyze(source, dependencies).diagnostics.filter((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error)).toEqual([]);
     const leaked = analyze(source.replace("s.item = Make();", "Hidden leaked = Make();"), dependencies);
-    expect(leaked.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(["vela.sem.unknownType"]);
+    expect(leaked.diagnostics.filter((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error).map((diagnostic) => diagnostic.code)).toEqual(["vela.sem.unknownType"]);
   });
 
   it("completes recursive class metadata and aliases used by fields before their declaration", () => {
@@ -326,7 +327,7 @@ describe("source-facing class-reference editor types", () => {
 
   it("shows declared free-function, method and constructor signatures on every editor surface", () => {
     const { index, uri, state } = fixture(source);
-    expect(state.analysis.diagnostics).toEqual([]);
+    expect(state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error)).toEqual([]);
     for (const [needle, callLabel, detail] of [
       ["Echo(b);", "Box Echo(Box p)", "Box Echo(Box p)"],
       ["h.Echo(b)", "Box Holder.Echo(Box p)", "Box Echo(Box p)"],
@@ -385,16 +386,16 @@ describe("source-facing class-reference editor types", () => {
       writeFileSync(apiPath, api);
       index.indexWorkspace();
       index.updateOpenDocument(appUri, app);
-      expect(index.get(appUri)?.analysis.diagnostics).toEqual([]);
+      expect(index.get(appUri)?.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error)).toEqual([]);
       const call = positionAt(app, "s.Echo(Make())", "s.Echo(".length);
       expect(signatureHelp(index, appUri, call)?.signatures[0]?.label).toBe("Hidden Service.Echo(Hidden p)");
       index.updateOpenDocument(apiUri, api.replaceAll("Hidden p", "Ptr<Ptr<Hidden>> p"), 2);
-      expect(index.get(appUri)?.analysis.diagnostics.map((diagnostic) => diagnostic.code)).toEqual([
+      expect(index.get(appUri)?.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error).map((diagnostic) => diagnostic.code)).toEqual([
         "vela.sem.initArgType", "vela.sem.argumentType",
       ]);
       expect(signatureHelp(index, appUri, call)?.signatures[0]?.label).toBe("Hidden Service.Echo(Ptr<Ptr<Hidden>> p)");
       index.updateOpenDocument(apiUri, api, 3);
-      expect(index.get(appUri)?.analysis.diagnostics).toEqual([]);
+      expect(index.get(appUri)?.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error)).toEqual([]);
       expect(signatureHelp(index, appUri, call)?.signatures[0]?.label).toBe("Hidden Service.Echo(Hidden p)");
       const leaked = app.replace("s.Echo(Make());", "Hidden leaked = Make();");
       expect(index.updateOpenDocument(appUri, leaked).analysis.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(["vela.sem.unknownType"]);

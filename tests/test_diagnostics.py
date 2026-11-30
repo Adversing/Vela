@@ -124,3 +124,45 @@ class TestRenderedDiagnostics:
         text = str(exc.value)
         assert "function 'main' returns U0 and must not return a value" in text
         assert "help: use 'ret;' or change the function return type" in text
+
+
+class TestUnusedValueWarnings:
+    SOURCE = """module app {
+    class Persona {
+        [[get]] I16 eta;
+        OnAlloc() { eta = 3; }
+        U0 Saluta() { ret; }
+    }
+    I16 Doppio(I16 x) { ret x + x; }
+    U0 main() {
+        Persona mario = Init<Persona>();
+        Ptr<Persona> p = mario;
+        I16 i = 0;
+        mario.GetEta();
+        p.GetEta();
+        Doppio(2);
+        Init<Persona>();
+        Malloc(4);
+        i + 1;
+        i;
+        mario.Saluta();
+        {mario, p}.Saluta();
+        I16 kept = Doppio(i);
+        i++;
+        i + Doppio(i);
+        for (I16 j = 0; j < 2; j++) { i += j; }
+    }
+}
+"""
+
+    def test_ignored_results_and_no_effect_statements_warn_at_the_expression(self):
+        warnings = [(d.message, d.location.line, d.location.column) for d in check(self.SOURCE).diagnostics.diagnostics]
+        assert warnings == [
+            ("return value of Persona.GetEta() is ignored", 12, 9),
+            ("return value of Persona.GetEta() is ignored", 13, 9),
+            ("return value of Doppio() is ignored", 14, 9),
+            ("return value of Init<Persona>() is ignored", 15, 9),
+            ("return value of Malloc() is ignored", 16, 9),
+            ("statement has no effect", 17, 9),
+            ("statement has no effect", 18, 9),
+        ]

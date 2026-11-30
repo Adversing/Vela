@@ -4872,13 +4872,59 @@ start:
     const memberItems = completions(index, uri, positionAt(source, "c.GetSize", "c.".length));
     const labels = memberItems.map((item) => item.label);
     expect(labels).toEqual(expect.arrayContaining(["root", "leaf", "Foo", "GetSize", "Pointer", "Reference"]));
-    expect(memberItems.find((item) => item.label === "GetSize")?.commitCharacters).toContain("(");
+    // `c.GetSize();` already has its parentheses: complete the name only, with no `(` commit character.
+    const getSize = memberItems.find((item) => item.label === "GetSize");
+    expect(getSize?.insertText).toBeUndefined();
+    expect(getSize?.commitCharacters).toBeUndefined();
 
     const typeReceiverSource = source.replace("ret c.GetSize();", "Child.\n        ret c.GetSize();");
     const { index: typeIndex, uri: typeUri } = fixtureIndex(typeReceiverSource);
     const typeReceiverLabels = completions(typeIndex, typeUri, positionAt(typeReceiverSource, "Child.\n", "Child.".length)).map((item) => item.label);
     expect(typeReceiverLabels).not.toContain("GetSize");
     expect(typeReceiverLabels).not.toContain("leaf");
+  });
+
+  it("completes functions and methods as call snippets unless parentheses already follow", () => {
+    const source = `module app {
+    class Box {
+        I16 value;
+        I16 Add(I16 left, I16 right) { ret left + right; }
+        U0 Reset() { value = 0; }
+    }
+
+    I16 Twice(I16 x) { ret x + x; }
+
+    I16 main() {
+        Box box = Init<Box>(value: 1);
+        box.Ad
+        box.Reset();
+        Twi
+        ret Twice(2);
+    }
+}`;
+    // `box.Ad` and `Twi` are the half-typed names being completed, so the fixture is not error-free.
+    const { index, uri } = fixtureIndex(source);
+    const item = (needle: string, offset: number, label: string) => completions(index, uri, positionAt(source, needle, offset)).find((candidate) => candidate.label === label);
+
+    for (const [completed, snippet] of [
+      [item("box.Ad\n", "box.Ad".length, "Add"), "Add(${1:left}, ${2:right})"],
+      [item("box.Ad\n", "box.Ad".length, "Reset"), "Reset()"],
+      [item("Twi\n", "Twi".length, "Twice"), "Twice(${1:x})"],
+    ] as const) {
+      expect(completed?.insertText).toBe(snippet);
+      expect(completed?.insertTextFormat).toBe(InsertTextFormat.Snippet);
+      expect(completed?.commitCharacters).toBeUndefined();
+    }
+
+    for (const completed of [
+      item("box.Reset();", "box.Re".length, "Reset"),
+      item("box.Reset();", "box.".length, "Reset"),
+      item("ret Twice(2);", "ret Tw".length, "Twice"),
+    ]) {
+      expect(completed).toBeDefined();
+      expect(completed?.insertText).toBeUndefined();
+      expect(completed?.commitCharacters).toBeUndefined();
+    }
   });
 
   it("offers member completions for class-valued receiver expressions", () => {

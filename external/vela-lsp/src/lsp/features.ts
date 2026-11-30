@@ -1522,6 +1522,7 @@ function visibleSymbolCompletion(index: WorkspaceIndex, state: FileState, offset
     documentation: symbol.documentation === undefined ? undefined : documentationMarkdown(symbol.documentation),
     sortText: `${symbol.defaultLibrary ? "4" : "2"}_${symbol.name}`,
     commitCharacters: symbolCompletionCommitCharacters(symbol.kind),
+    ...callCompletionInsert(symbol, state.text, offset),
   };
   if (symbol.defaultLibrary) {
     const importDecl = index.stdlibImportForSymbol(symbol.name);
@@ -1541,6 +1542,7 @@ function visibleValueCompletions(index: WorkspaceIndex, state: FileState, offset
     documentation: symbol.documentation === undefined ? undefined : documentationMarkdown(symbol.documentation),
     sortText: `${symbol.kind === "field" ? "2" : "1"}_${symbol.name}`,
     commitCharacters: symbolCompletionCommitCharacters(symbol.kind),
+    ...callCompletionInsert(symbol, state.text, offset),
   }));
 }
 
@@ -1813,7 +1815,7 @@ function memberCompletions(index: WorkspaceIndex, state: FileState, dotOffset: n
     };
   });
   const methods = (classSymbol ? methodSymbolsForClassSymbol(index, classSymbol, lookups) : methodSymbolsForClass(index, actual.name, lookups))
-    .map((method) => ({ label: method.name, kind: CompletionItemKind.Method, detail: symbolDetail(method), documentation: method.documentation === undefined ? undefined : documentationMarkdown(method.documentation), sortText: `2_${method.name}`, commitCharacters: ["("] }));
+    .map((method) => ({ label: method.name, kind: CompletionItemKind.Method, detail: symbolDetail(method), documentation: method.documentation === undefined ? undefined : documentationMarkdown(method.documentation), sortText: `2_${method.name}`, ...callCompletionInsert(method, state.text, dotOffset + 1) }));
   return [...fields, ...methods];
 }
 
@@ -2122,10 +2124,21 @@ function completionKind(kind: string): CompletionItemKind {
   }
 }
 
-function symbolCompletionCommitCharacters(kind: string): string[] | undefined {
-  if (kind === "function" || kind === "method") {
-    return ["("];
+/**
+ * Functions and methods complete as a call snippet with one placeholder per parameter,
+ * like the builtins. When the call's parentheses already follow the completed name
+ * (`obj.Me|thod(x)`), only the name is inserted so editing a call never doubles them.
+ * Callables carry no commit characters: committing with `(` would type a second one.
+ */
+function callCompletionInsert(symbol: VelaSymbol, text: string, offset: number): Pick<CompletionItem, "insertText" | "insertTextFormat"> {
+  if ((symbol.kind !== "function" && symbol.kind !== "method") || /^\w*\s*\(/.test(text.slice(offset))) {
+    return {};
   }
+  const params = (symbol.params ?? []).map((param, index) => `\${${index + 1}:${param.name}}`).join(", ");
+  return { insertText: `${symbol.name}(${params})`, insertTextFormat: InsertTextFormat.Snippet };
+}
+
+function symbolCompletionCommitCharacters(kind: string): string[] | undefined {
   if (kind === "field" || kind === "local" || kind === "param" || kind === "global") {
     return [".", ",", ";", ")", "]"];
   }

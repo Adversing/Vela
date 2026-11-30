@@ -2,7 +2,7 @@
   "name": "vela-vsc-extension",
   "displayName": "Vela",
   "description": "Official Visual Studio Code extension for the Vela language.",
-  "version": "0.1.3",
+  "version": "0.1.0",
   "publisher": "vela-lang",
   "private": true,
   "license": "MIT",

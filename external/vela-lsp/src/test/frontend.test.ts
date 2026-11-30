@@ -6097,5 +6097,6 @@ module second {
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
-  }, 30000);
+    // One Python compiler process per case, run in sequence: about 30 s on a typical machine.
+  }, 120_000);
 });

@@ -2143,6 +2143,7 @@ function symbolDetail(symbol: VelaSymbol): string {
   return `${symbol.kind} ${symbol.name}: ${sourceTypeToString(symbol.type, symbol.declaredType)}`;
 }
 
+/** Hover Markdown; the code fence names the registered language id `vela` so clients highlight it. */
 function symbolMarkdown(index: WorkspaceIndex, symbol: VelaSymbol, lookups: RequestLookups): string {
   const docs = symbol.documentation ? `\n\n${symbol.documentation}` : "";
   if (symbol.kind === "class" && symbol.type.kind === "class") {
@@ -2157,12 +2158,12 @@ function symbolMarkdown(index: WorkspaceIndex, symbol: VelaSymbol, lookups: Requ
       const slotText = slot === undefined ? "" : ` // vtable slot ${slot}`;
       lines.push(`${symbolDetail(method)}${slotText}`);
     }
-    return `\`\`\`vl\n${lines.join("\n")}\n\`\`\`${docs}`;
+    return `\`\`\`vela\n${lines.join("\n")}\n\`\`\`${docs}`;
   }
   if (symbol.kind === "function" || symbol.kind === "method") {
-    return `\`\`\`vl\n${symbolDetail(symbol)}\n\`\`\`${docs}`;
+    return `\`\`\`vela\n${symbolDetail(symbol)}\n\`\`\`${docs}`;
   }
-  return `\`\`\`vl\n${symbolDetail(symbol)}\n\`\`\`${docs}`;
+  return `\`\`\`vela\n${symbolDetail(symbol)}\n\`\`\`${docs}`;
 }
 
 function symbolHoverMarkdown(index: WorkspaceIndex, symbols: VelaSymbol[], lookups: RequestLookups): string {

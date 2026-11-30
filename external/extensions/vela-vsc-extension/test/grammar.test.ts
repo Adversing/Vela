@@ -97,7 +97,7 @@ describe("Vela TextMate grammar", () => {
     expectToken(tokens, "get", "entity.other.attribute-name.vela");
     expectToken(tokens, "set", "entity.other.attribute-name.vela");
     expectToken(tokens, "self", "variable.language.self.vela");
-    expectToken(tokens, "I16", "storage.type");
+    expectToken(tokens, "I16", "entity.name.type.primitive.vela");
     expectToken(tokens, "0xFF", "constant.numeric.integer.hexadecimal.vela");
     expectToken(tokens, "0x_CA", "constant.numeric.integer.hexadecimal.vela");
     expectToken(tokens, "0b_1010", "constant.numeric.integer.binary.vela");
@@ -446,8 +446,8 @@ describe("Vela TextMate grammar", () => {
     expectTokenOnLine(tokens, "Shape", "entity.name.type.vela", "Cast<Shape>(s)");
     expectTokenOnLine(tokens, "Shape", "entity.name.type.vela", "SizeOf(Shape)");
     expectTokenOnLine(tokens, "Shape", "entity.name.type.vela", "Ptr<Shape> p");
-    expectTokenOnLine(tokens, "U8", "storage.type.primitive.vela", "Cast<Ptr<U8>>");
-    expectTokenOnLine(tokens, "I16", "storage.type.primitive.vela", "SizeOf(I16)");
+    expectTokenOnLine(tokens, "U8", "entity.name.type.primitive.vela", "Cast<Ptr<U8>>");
+    expectTokenOnLine(tokens, "I16", "entity.name.type.primitive.vela", "SizeOf(I16)");
     expectTokenOnLine(tokens, "Init", "support.function.builtin.vela", "Init<Shape>(w: 3)");
     expectTokenOnLine(tokens, "SizeOf", "support.function.builtin.vela", "SizeOf(I16)");
     // C.3
@@ -460,8 +460,8 @@ describe("Vela TextMate grammar", () => {
     expectTokenOnLine(tokens, "h", "variable.parameter.vela", "Handle h");
     expectTokenOnLine(tokens, "Shape", "entity.name.type.vela", "Ptr<Shape> p)");
     expectTokenOnLine(tokens, "Bool", "entity.name.type.vela", "[[static]] Bool ready");
-    expectTokenOnLine(tokens, "I16", "storage.type.primitive.vela", "I16 total = s.Area()");
-    expectTokenOnLine(tokens, "Ptr", "storage.type.primitive.vela", "Ptr<U8> bytes");
+    expectTokenOnLine(tokens, "I16", "entity.name.type.primitive.vela", "I16 total = s.Area()");
+    expectTokenOnLine(tokens, "Ptr", "entity.name.type.primitive.vela", "Ptr<U8> bytes");
     expectNoToken(tokens, "Shape", "storage.type.vela", "Shape s = Init");
     expectTokenOnLine(tokens, "Twice", "entity.name.function.vela", "Word Twice");
     expectTokenOnLine(tokens, "s", "variable.other.readwrite.vela", "Shape s = Init");
@@ -541,6 +541,40 @@ describe("Vela TextMate grammar", () => {
     // Plain identifiers are coloured by semantic tokens; everything lexical needs a grammar scope.
     for (const token of tokens.filter((candidate) => !/^\s*[A-Za-z_][A-Za-z0-9_]*\s*$/u.test(candidate.text))) {
       expect(token.scopes.length, `${JSON.stringify(token.text)} on ${token.lineText}`).toBeGreaterThan(1);
+    }
+  });
+
+  it("never reads a keyword as the type of a declaration", () => {
+    const tokens = tokenize([
+      "module app {",
+      "    I16 Twice(I16 x) { ret x + x; }",
+      "    I16 main() {",
+      "        I16 result = 1;",
+      "        if (result > 0) { ret Twice(result); } else if (result < 0) { ret 1; } else result = 2;",
+      "        ret result;",
+      "    }",
+      "}",
+    ]);
+    for (const lineText of ["ret Twice(result);", "else if (result < 0)", "else result = 2;", "        ret result;"]) {
+      const keyword = lineText.trim().split(/\s/u)[0]!;
+      expectTokenOnLine(tokens, keyword, "keyword.control.vela", lineText);
+      expectNoToken(tokens, keyword, "entity.name.type", lineText);
+    }
+    expectNoToken(tokens, "Twice", "entity.name.function.vela", "ret Twice(result);");
+    expectNoToken(tokens, "if", "entity.name.function.vela", "else if (result < 0)");
+    // Declarations themselves keep their scopes.
+    expectTokenOnLine(tokens, "I16", "entity.name.type.primitive.vela", "I16 result = 1;");
+    expectTokenOnLine(tokens, "result", "variable.other.readwrite.vela", "I16 result = 1;");
+    expectTokenOnLine(tokens, "Twice", "entity.name.function.vela", "I16 Twice(I16 x)");
+  });
+
+  it("scopes primitive types like the language server's `type` semantic tokens", () => {
+    // Hovers are coloured only by this grammar; `entity.name.type` is the TextMate fallback
+    // of the `type` semantic token, so hover and editor agree in every theme.
+    const tokens = tokenize(["module app { U0 f(Ptr<U8> p, F16 x) { } I8 a = 1; U16 b = 2; }"]);
+    for (const primitive of ["U0", "Ptr", "U8", "F16", "I8", "U16"]) {
+      expectToken(tokens, primitive, "entity.name.type.primitive.vela");
+      expectNoToken(tokens, primitive, "storage.type", "module app");
     }
   });
 });

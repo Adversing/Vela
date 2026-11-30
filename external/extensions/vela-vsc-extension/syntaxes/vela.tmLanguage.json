@@ -243,7 +243,7 @@
         },
         {
           "name": "meta.invalid.reserved-name.vela",
-          "match": "\\b((?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<\\s*(?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<[^>]+>)?\\s*>)?)\\s+(this)\\s*(?=\\()",
+          "match": "\\b(?!(?:alias|class|else|for|if|import|module|ret|skeleton|type|while|ASM|OnAlloc|OnFree|true|false|null|self)\\b)((?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<\\s*(?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<[^>]+>)?\\s*>)?)\\s+(this)\\s*(?=\\()",
           "captures": {
             "1": {
               "patterns": [
@@ -259,7 +259,7 @@
         },
         {
           "name": "meta.invalid.reserved-name.vela",
-          "match": "\\b((?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<\\s*(?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<[^>]+>)?\\s*>)?)\\s+(this)\\s*(?=[=;])",
+          "match": "\\b(?!(?:alias|class|else|for|if|import|module|ret|skeleton|type|while|ASM|OnAlloc|OnFree|true|false|null|self)\\b)((?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<\\s*(?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<[^>]+>)?\\s*>)?)\\s+(this)\\s*(?=[=;])",
           "captures": {
             "1": {
               "patterns": [
@@ -372,7 +372,7 @@
         },
         {
           "name": "meta.function.vela",
-          "match": "\\b((?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<\\s*(?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<[^>]+>)?\\s*>)?)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "match": "\\b(?!(?:alias|class|else|for|if|import|module|ret|skeleton|type|while|ASM|OnAlloc|OnFree|true|false|null|self)\\b)((?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<\\s*(?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<[^>]+>)?\\s*>)?)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
           "captures": {
             "1": {
               "patterns": [
@@ -388,7 +388,7 @@
         },
         {
           "name": "meta.variable.vela",
-          "match": "\\b((?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<\\s*(?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<[^>]+>)?\\s*>)?)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?=[=;])",
+          "match": "\\b(?!(?:alias|class|else|for|if|import|module|ret|skeleton|type|while|ASM|OnAlloc|OnFree|true|false|null|self)\\b)((?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<\\s*(?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<[^>]+>)?\\s*>)?)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?=[=;])",
           "captures": {
             "1": {
               "patterns": [
@@ -404,7 +404,7 @@
         },
         {
           "name": "meta.parameter.vela",
-          "match": "\\b((?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<\\s*(?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<[^>]+>)?\\s*>)?)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?=[,)])",
+          "match": "\\b(?!(?:alias|class|else|for|if|import|module|ret|skeleton|type|while|ASM|OnAlloc|OnFree|true|false|null|self)\\b)((?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<\\s*(?:U0|U8|I8|U16|I16|F16|Ptr|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*<[^>]+>)?\\s*>)?)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?=[,)])",
           "captures": {
             "1": {
               "patterns": [
@@ -439,7 +439,7 @@
     "primitives": {
       "patterns": [
         {
-          "name": "storage.type.primitive.vela",
+          "name": "entity.name.type.primitive.vela",
           "match": "\\b(?:U0|U8|I8|U16|I16|F16|Ptr)\\b"
         }
       ]
@@ -613,7 +613,7 @@
               "name": "support.function.builtin.vela"
             },
             "2": {
-              "name": "storage.type.primitive.vela"
+              "name": "entity.name.type.primitive.vela"
             },
             "3": {
               "name": "punctuation.definition.typeparameters.begin.vela"

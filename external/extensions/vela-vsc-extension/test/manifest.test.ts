@@ -37,7 +37,8 @@ describe("VS Code manifest", () => {
       expect.arrayContaining([
         expect.objectContaining({
           id: "vela",
-          aliases: expect.arrayContaining(["Vela"]),
+          // `vl` lets ```vl fences (the spelling docs/language.md uses) highlight in hovers and docblocks.
+          aliases: expect.arrayContaining(["Vela", "vela", "vl"]),
           extensions: [".vl"],
           configuration: "./language-configuration.json",
           icon: {

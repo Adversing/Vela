@@ -105,7 +105,7 @@ describe("packaged source-only documentation", () => {
             }
           }
         } else {
-          expect(hovered?.contents.value).toBe(`\`\`\`vl\nI16 ${name}()\n\`\`\``);
+          expect(hovered?.contents.value).toBe(`\`\`\`vela\nI16 ${name}()\n\`\`\``);
           expect(completion?.documentation).toBeUndefined();
           expect(signature?.documentation).toBeUndefined();
         }

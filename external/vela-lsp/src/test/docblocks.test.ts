@@ -344,7 +344,7 @@ module app {
         const signature = `I16 ${name}()`;
         expect(hover(index, uri, positionAt(source, call, receiver.length))?.contents).toEqual({
           kind: MarkupKind.Markdown,
-          value: `\`\`\`vl\n${signature}\n\`\`\`${docs ? `\n\n${docs}` : ""}`,
+          value: `\`\`\`vela\n${signature}\n\`\`\`${docs ? `\n\n${docs}` : ""}`,
         });
         const completion = completions(index, uri, positionAt(source, call, receiver.length))
           .find((item) => item.label === name);
@@ -365,7 +365,7 @@ module app {
       expect(index.symbolById(refreshedGetter.id)?.documentation).toBeUndefined();
       expect(hover(index, uri, positionAt(source, "box.GetValue", "box.".length))?.contents).toEqual({
         kind: MarkupKind.Markdown,
-        value: "```vl\nI16 GetValue()\n```",
+        value: "```vela\nI16 GetValue()\n```",
       });
       const refreshedCompletion = completions(index, uri, positionAt(source, "box.GetValue", "box.".length))
         .find((item) => item.label === "GetValue");

@@ -55,6 +55,10 @@ other code positions: in particular, `MOV R0, #5` is not a valid generic
 immediate and `# text` is not a comment. Hashes inside strings, character
 literals, `//` comments, and `/* ... */` comments remain data.
 
+ASM bindings such as `[[in]] R0 = x;` belong only in the `ASM(...)` list. The
+body is raw DE1 assembly, so `[[...]]` written there is reported as an error,
+as the compiler does.
+
 The external CPU project retains its own assembler syntax. Vela targets its
 current assembler with legal symbols, removes source slash comments, and
 normalizes optional shift prefixes. Literal hashes and other string bytes are

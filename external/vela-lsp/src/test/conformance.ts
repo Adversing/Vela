@@ -16,8 +16,10 @@ export const velaRoot = resolve("..", "..");
 export interface CompilerVerdict {
   ok: boolean;
   message?: string;
+  hint?: string;
   file?: string;
   line?: number;
+  column?: number;
 }
 
 export interface LspVerdict {
@@ -56,10 +58,18 @@ export async function compilerVerdict(testCase: ConformanceCase): Promise<Compil
     }
     const message = /^error: (.*)$/mu.exec(result.stderr)?.[1]?.trim();
     const location = /^ --> (.*):(\d+):(\d+)\s*$/mu.exec(result.stderr);
+    const hint = /^help: (.*)$/mu.exec(result.stderr)?.[1]?.trim();
     if (!message) {
       throw new Error(`compiler failed without a diagnostic (${result.error}): ${result.stderr}`);
     }
-    return { ok: false, message, file: location ? pathKey(location[1]!) : undefined, line: location ? Number(location[2]) : undefined };
+    return {
+      ok: false,
+      message,
+      hint,
+      file: location ? pathKey(location[1]!) : undefined,
+      line: location ? Number(location[2]) : undefined,
+      column: location ? Number(location[3]) : undefined,
+    };
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }

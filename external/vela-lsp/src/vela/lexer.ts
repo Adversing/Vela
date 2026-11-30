@@ -410,10 +410,23 @@ export class Lexer {
     const unexpected = this.advanceCodePoint();
     this.addDiagnostic(
       "vela.lex.unexpectedCharacter",
-      `unexpected character ${JSON.stringify(unexpected)}`,
+      `unexpected character ${pythonCharRepr(unexpected)}`,
       start,
       "remove the character or replace it with a valid Vela token",
     );
+    if (unexpected === "#" && this.asmState === "body") {
+      this.skipAsmOperandRest();
+    }
+  }
+
+  /**
+   * The rest of an ASM operand whose `#` was rejected belongs to that one error: lexing it again
+   * would report the same operand twice (as a shift amount or as a malformed number).
+   */
+  private skipAsmOperandRest(): void {
+    while (!this.atEnd() && !",}]\r\n".includes(this.peek()) && !(this.peek() === "/" && (this.peek(1) === "/" || this.peek(1) === "*"))) {
+      this.advanceCodePoint();
+    }
   }
 
   private scanString(start: VelaPosition): void {
@@ -598,6 +611,23 @@ export class Lexer {
     const text = this.text.slice(begin, this.pos);
     this.pushToken(KEYWORDS[text] ?? TokenKind.Identifier, text, text, start);
   }
+}
+
+/** Python's `repr()` of one character, as the compiler prints it in `unexpected character {ch!r}`. */
+function pythonCharRepr(ch: string): string {
+  if (ch === "'") {
+    return `"'"`;
+  }
+  if (ch === "\\") {
+    return "'\\\\'";
+  }
+  // str.isprintable() is false for these categories (every separator except the ASCII space).
+  if (/^(?:[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}]|(?! )\p{Zs})$/u.test(ch)) {
+    const code = ch.codePointAt(0)!;
+    const [prefix, width]: [string, number] = code < 0x100 ? ["x", 2] : code < 0x10000 ? ["u", 4] : ["U", 8];
+    return `'\\${prefix}${code.toString(16).padStart(width, "0")}'`;
+  }
+  return `'${ch}'`;
 }
 
 function isDigit(ch: string): boolean {

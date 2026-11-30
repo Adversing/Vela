@@ -1,0 +1,8 @@
+module app {
+    I16 main() {
+        ASM() {
+            LSL R0, R1, #VB2
+        }
+        ret 0;
+    }
+}

@@ -99,6 +99,24 @@ export interface WorkspaceIndexResult {
   errors: WorkspaceIndexError[];
 }
 
+export interface SymbolLookup {
+  /** Every symbol with each name. */
+  byName: Map<string, VelaSymbol[]>;
+  /** Methods and fields of each class, keyed by `classMemberKey`. */
+  membersByClass: Map<string, VelaSymbol[]>;
+}
+
+/** Owner identity of a class member: the class's uri, module and name. */
+export function classMemberKey(uri: string, moduleName: string | undefined, className: string): string {
+  return JSON.stringify([uri, moduleName ?? null, className]);
+}
+
+function appendTo<T>(map: Map<string, T[]>, key: string, value: T): void {
+  const values = map.get(key);
+  if (values) values.push(value);
+  else map.set(key, [value]);
+}
+
 export class WorkspaceIndex {
   private readonly files = new Map<string, FileState>();
   private readonly pathToUri = new Map<string, string>();
@@ -108,6 +126,7 @@ export class WorkspaceIndex {
   private readonly wildcardImportDirToUris = new Map<string, Set<string>>();
   private readonly importDependenciesByUri = new Map<string, ImportDependencySet>();
   private readonly symbolsById = new Map<string, VelaSymbol>();
+  private symbolLookupCache: SymbolLookup | undefined;
   private readonly symbolContributionsById = new Map<string, Map<string, VelaSymbol>>();
   private readonly symbolIdsByUri = new Map<string, Set<string>>();
   private readonly referencesBySymbolId = new Map<string, VelaReference[]>();
@@ -384,6 +403,21 @@ export class WorkspaceIndex {
 
   allSymbols(): VelaSymbol[] {
     return [...this.symbolsById.values()];
+  }
+
+  /** `allSymbols()` grouped by name and by owner class, in its order; rebuilt after the analysis mappings change. */
+  symbolLookup(): SymbolLookup {
+    if (!this.symbolLookupCache) {
+      const lookup: SymbolLookup = { byName: new Map(), membersByClass: new Map() };
+      for (const symbol of this.symbolsById.values()) {
+        appendTo(lookup.byName, symbol.name, symbol);
+        if ((symbol.kind === "method" || symbol.kind === "field") && symbol.className !== undefined) {
+          appendTo(lookup.membersByClass, classMemberKey(symbol.uri, symbol.moduleName, symbol.className), symbol);
+        }
+      }
+      this.symbolLookupCache = lookup;
+    }
+    return this.symbolLookupCache;
   }
 
   visibleSymbols(uri: string): VelaSymbol[] {
@@ -915,6 +949,7 @@ export class WorkspaceIndex {
   }
 
   private registerAnalysisMappings(state: FileState): void {
+    this.symbolLookupCache = undefined;
     const symbolIds = new Set<string>();
     for (const symbol of state.analysis.symbols) {
       const contributions = this.symbolContributionsById.get(symbol.id) ?? new Map<string, VelaSymbol>();
@@ -936,6 +971,7 @@ export class WorkspaceIndex {
   }
 
   private removeAnalysisMappings(uri: string): void {
+    this.symbolLookupCache = undefined;
     for (const symbolId of this.symbolIdsByUri.get(uri) ?? []) {
       const contributions = this.symbolContributionsById.get(symbolId);
       contributions?.delete(uri);

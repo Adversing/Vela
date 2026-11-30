@@ -1,0 +1,10 @@
+module app {
+    I16 main() {
+        I16 x = 1;
+        ASM() {
+            [[bogus]] R0 = x;
+            MOV R1, R0
+        }
+        ret x;
+    }
+}

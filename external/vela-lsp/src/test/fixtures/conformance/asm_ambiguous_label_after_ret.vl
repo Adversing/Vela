@@ -1,0 +1,1 @@
+module t{I16 main(){ASM(){x:}ASM(){x:}ret 0;ASM(){B x}}}

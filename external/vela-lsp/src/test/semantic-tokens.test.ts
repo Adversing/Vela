@@ -24,8 +24,8 @@ const COLOR_SAMPLE = `module demo {
         for (I16 i = 0; i < 10; i++) { Print(i); }
         F16 f = 1.5;
         Ptr<U8> p = Cast<Ptr<U8>>(Malloc(SizeOf(I16)));
-        ASM() {
-            [[in]] R0 = i;
+        I16 n = 3;
+        ASM([[in]] R0 = n;) {
             LSL R1, R0, #2
         loop:
             B loop
@@ -132,7 +132,8 @@ describe("semantic token classification (PROMPT 3.2)", () => {
       ["Print(i)", 0, "macro"],
       ["stdlib::", 0, "namespace"],
       ["get, set", 0, "enumMember"],
-      ["R0 = i", 0, "enumMember"],
+      ["R0 = n", 0, "enumMember"],
+      ["n;) {", 0, "variable"],
       ["loop:", 0, "function"],
       ["LSL", 0, "macro"],
       ["main()", 0, "function"],
@@ -157,6 +158,18 @@ describe("semantic token classification (PROMPT 3.2)", () => {
     const bindingTokens = decode(bindings, semanticTokens(fixture(bindings).state).data);
     expect(tokenAt(bindingTokens, at(bindings, "[[in]]", 2))).toMatchObject({ text: "in", tokenType: tagType });
     expect(tokenAt(bindingTokens, at(bindings, "[[out]]", 2))).toMatchObject({ text: "out", tokenType: tagType });
+  });
+
+  it("does not colour a binding written in the ASM body as a tag (PROMPT 3.1)", () => {
+    const source = "module demo {\n    I16 main() {\n        I16 i = 1;\n        ASM() {\n            [[in]] R0 = i;\n            MOV R1, R0\n        }\n        ret i;\n    }\n}\n";
+    const { state } = fixture(source);
+    const tokens = decode(source, semanticTokens(state).data);
+    const tagType = tokenAt(decode(COLOR_SAMPLE, semanticTokens(fixture(COLOR_SAMPLE).state).data), at(COLOR_SAMPLE, "get, set"))!.tokenType;
+    const bodyLine = at(source, "[[in]]").line;
+    expect(tokens.filter((token) => token.line === bodyLine && ["[[", "in", "]]"].includes(token.text) && token.tokenType === tagType)).toEqual([]);
+    expect(tokenAt(tokens, at(source, "MOV"))).toMatchObject({ text: "MOV", tokenType: "macro" });
+    expect(state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1).map((diagnostic) => [diagnostic.code, diagnostic.range.start.line - 1, diagnostic.range.start.column - 1]))
+      .toEqual([["vela.parse.asmBodyTag", bodyLine, at(source, "[[in]]").character]]);
   });
 
   it("resolves Init argument names on the OnAlloc parameter", () => {

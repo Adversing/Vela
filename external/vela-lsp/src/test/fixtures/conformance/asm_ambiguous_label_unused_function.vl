@@ -1,0 +1,1 @@
+module t{U0 unused(){ASM(){B x}} I16 main(){ASM(){x:}ASM(){x:}ret 0;}}

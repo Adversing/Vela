@@ -1174,6 +1174,9 @@ export class Parser {
       let currentTokens: Token[] = [];
       while (!this.at(TokenKind.RBrace, TokenKind.Eof)) {
         const token = this.advance();
+        if (token.kind === TokenKind.TagOpen) {
+          this.asmBodyTagError(token);
+        }
         const line = token.range.start.line;
         if (currentLine !== -1 && line !== currentLine && currentTokens.length > 0) {
           bodyTokens.push(currentTokens);
@@ -1196,6 +1199,26 @@ export class Parser {
       bodyTokens,
       range: combineRanges(start.range, end.range),
     };
+  }
+
+  /** `_asm_body_tag_error`: the body is raw DE1, which has no `[[...]]` syntax; bindings belong in ASM(...). */
+  private asmBodyTagError(tagOpen: Token): void {
+    const name = this.current();
+    if (name.kind === TokenKind.Identifier && (name.value === "in" || name.value === "out")) {
+      this.error(
+        tagOpen,
+        "vela.parse.asmBodyTag",
+        `ASM binding [[${name.value}]] must be declared inside ASM(...), not in the raw body`,
+        `write ASM([[${name.value}]] R0 = x;) { ... }; the body is raw DE1 assembly`,
+      );
+      return;
+    }
+    this.error(
+      tagOpen,
+      "vela.parse.asmBodyTag",
+      "tags are not valid inside the raw ASM body",
+      "the body is raw DE1 assembly; tags belong to declarations and ASM(...) bindings",
+    );
   }
 
   private hasAsmBindingListClose(): boolean {

@@ -537,30 +537,6 @@
                   "include": "#comments"
                 },
                 {
-                  "name": "meta.attribute.vela",
-                  "match": "(\\[\\[)\\s*(in|out)\\s*(\\]\\])\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(=)\\s*([A-Za-z_][A-Za-z0-9_]*)",
-                  "captures": {
-                    "1": {
-                      "name": "punctuation.definition.attribute.begin.vela"
-                    },
-                    "2": {
-                      "name": "entity.other.attribute-name.vela"
-                    },
-                    "3": {
-                      "name": "punctuation.definition.attribute.end.vela"
-                    },
-                    "4": {
-                      "name": "variable.language.register.vela.asm"
-                    },
-                    "5": {
-                      "name": "keyword.operator.vela"
-                    },
-                    "6": {
-                      "name": "variable.other.readwrite.vela"
-                    }
-                  }
-                },
-                {
                   "include": "source.vela.asm"
                 },
                 {

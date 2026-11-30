@@ -102,7 +102,7 @@ import {
   sourceTypeToString,
   typeToString,
 } from "../vela/model.js";
-import { FileState, WorkspaceIndex } from "../workspace/workspaceIndex.js";
+import { classMemberKey, FileState, WorkspaceIndex } from "../workspace/workspaceIndex.js";
 import { documentationMarkdown } from "./documentation.js";
 import { moduleNeedsCanonicalBool } from "../vela/booleanSemantics.js";
 
@@ -158,6 +158,7 @@ export function builtinVirtualText(): string {
 }
 
 export function completions(index: WorkspaceIndex, uri: string, position: { line: number; character: number }): CompletionItem[] {
+  const lookups = new RequestLookups();
   const state = index.get(uri);
   if (!state) {
     return [];
@@ -171,44 +172,51 @@ export function completions(index: WorkspaceIndex, uri: string, position: { line
   if (initExpr && offset > initExpr.classNameRange.end.offset) {
     const context = initNamedArgContext(state.parse.allTokens, initExpr, offset);
     if (context) {
-      return finalizeCompletions(initNamedArgCompletions(index, state, initExpr, context.activeName));
+      return finalizeCompletions(initNamedArgCompletions(index, state, initExpr, context.activeName, lookups));
     }
   }
   if (insideTag(state.parse.allTokens, offset)) {
-    const inAsm = nodesAtOffset(state.parse.program, offset).some((node) => node.kind === "AsmBlock");
+    const asmBlock = innermostNodeAt<AsmBlockNode>(state.parse.program, offset, "AsmBlock");
+    const asmBody = asmBlock ? asmBodyFor(state.parse.allTokens, asmBlock) : undefined;
+    // The ASM body is raw DE1 assembly: tags belong only to the ASM(...) binding list.
+    if (asmBody && offset >= asmBody.start && offset <= asmBody.end) {
+      return [];
+    }
+    const inAsm = asmBlock !== undefined;
     const inClass = nodesAtOffset(state.parse.program, offset).some((node) => node.kind === "ClassDecl");
     return finalizeCompletions((inAsm ? ASM_TAG_NAMES : inClass ? TAG_NAMES : MODULE_TAG_NAMES).map((label) => tagCompletion(label, inAsm)));
   }
   const memberDotOffset = memberCompletionDotOffset(state.parse.allTokens, offset);
   if (memberDotOffset !== undefined) {
-    return finalizeCompletions(memberCompletions(index, state, memberDotOffset));
+    return finalizeCompletions(memberCompletions(index, state, memberDotOffset, lookups));
   }
   if (nodesAtOffset(state.parse.program, offset).some((node) => node.kind === "AsmBlock")) {
     return finalizeCompletions([
       ...ASM_REGISTER_NAMES.map(asmRegisterCompletion),
-      ...visibleValueCompletions(index, state, offset),
+      ...visibleValueCompletions(index, state, offset, lookups),
     ]);
   }
   if (isParentTypeCompletionContext(state, offset)) {
-    return finalizeCompletions(typeContextCompletions(index, state, offset));
+    return finalizeCompletions(typeContextCompletions(index, state, offset, lookups));
   }
   const scope = completionScopeAtOffset(state, offset);
   const declarationScope = scope === "module" || scope === "class" || scope === "type" || scope === "signature";
   const items: CompletionItem[] = [
-    ...classBodyCompletions(index, state, offset),
+    ...classBodyCompletions(index, state, offset, lookups),
     ...keywordsForCompletionScope(scope).map(keywordCompletion),
     ...(scope === "document" ? [] : PRIMITIVE_NAMES.map(primitiveCompletion)),
     ...(scope === "statement" ? BUILTIN_NAMES.map(builtinCompletion) : []),
     ...(scope === "statement"
-      ? visibleSymbolCompletions(index, state, offset)
+      ? visibleSymbolCompletions(index, state, offset, lookups)
       : declarationScope
-        ? visibleTypeSymbolCompletions(index, state, offset)
+        ? visibleTypeSymbolCompletions(index, state, offset, lookups)
         : []),
   ];
   return finalizeCompletions(items);
 }
 
 export function hover(index: WorkspaceIndex, uri: string, position: { line: number; character: number }): Hover | null {
+  const lookups = new RequestLookups();
   const state = index.get(uri);
   const offset = state ? lspPositionToOffset(state.text, position) : undefined;
   if (state) {
@@ -234,7 +242,7 @@ export function hover(index: WorkspaceIndex, uri: string, position: { line: numb
   if (isSymbolHoverToken(token)) {
     const symbols = symbolsAtPosition(index, uri, position);
     if (symbols.length > 0) {
-      return { contents: documentationMarkdown(symbolHoverMarkdown(index, symbols)), range: lspRange(token.range) };
+      return { contents: documentationMarkdown(symbolHoverMarkdown(index, symbols, lookups)), range: lspRange(token.range) };
     }
   }
   const expressionType = state ? expressionTypeAtOffset(state, offset ?? token.range.start.offset) : undefined;
@@ -248,6 +256,7 @@ export function hover(index: WorkspaceIndex, uri: string, position: { line: numb
 }
 
 export function signatureHelp(index: WorkspaceIndex, uri: string, position: { line: number; character: number }): SignatureHelp | null {
+  const lookups = new RequestLookups();
   const state = index.get(uri);
   if (!state) {
     return null;
@@ -255,7 +264,7 @@ export function signatureHelp(index: WorkspaceIndex, uri: string, position: { li
   const offset = lspPositionToOffset(state.text, position);
   const call = nearestCall(state.parse.program, state.parse.allTokens, offset);
   if (call) {
-    const signature = signatureForCall(index, state, call.node);
+    const signature = signatureForCall(index, state, call.node, lookups);
     if (signature) {
       return {
         signatures: [signature.info],
@@ -302,14 +311,16 @@ function symbolLocation(index: WorkspaceIndex, symbol: VelaSymbol): Location {
 }
 
 export function declaration(index: WorkspaceIndex, uri: string, position: { line: number; character: number }): Location[] {
-  const declarations = uniqueLocations(symbolsAtPosition(index, uri, position).flatMap((symbol) => declarationTargets(index, symbol)));
+  const lookups = new RequestLookups();
+  const declarations = uniqueLocations(symbolsAtPosition(index, uri, position).flatMap((symbol) => declarationTargets(index, symbol, lookups)));
   return declarations.length > 0 ? declarations : definition(index, uri, position);
 }
 
 export function typeDefinition(index: WorkspaceIndex, uri: string, position: { line: number; character: number }): Location[] {
+  const lookups = new RequestLookups();
   const symbol = symbolsAtPosition(index, uri, position)[0];
   if (symbol) {
-    const declaredType = declaredTypeSymbol(index, uri, symbol, position);
+    const declaredType = declaredTypeSymbol(index, uri, symbol, position, lookups);
     if (declaredType) {
       return [symbolLocation(index, declaredType)];
     }
@@ -321,14 +332,14 @@ export function typeDefinition(index: WorkspaceIndex, uri: string, position: { l
     if (!typeName) {
       return [];
     }
-    const typeSymbol = typeSymbolByName(index, uri, typeName, position);
+    const typeSymbol = typeSymbolByName(index, uri, typeName, position, lookups);
     return typeSymbol ? [symbolLocation(index, typeSymbol)] : [];
   }
   const state = index.get(uri);
   const offset = state ? lspPositionToOffset(state.text, position) : undefined;
   const token = state && offset !== undefined ? navigationTokenAtOffset(state.parse.allTokens, offset) : index.tokenAt(uri, position);
   if (token?.kind === TokenKind.Identifier) {
-    const tokenTypeSymbol = typeSymbolByName(index, uri, token.value, position);
+    const tokenTypeSymbol = typeSymbolByName(index, uri, token.value, position, lookups);
     if (tokenTypeSymbol) {
       return [symbolLocation(index, tokenTypeSymbol)];
     }
@@ -337,12 +348,13 @@ export function typeDefinition(index: WorkspaceIndex, uri: string, position: { l
 }
 
 export function implementation(index: WorkspaceIndex, uri: string, position: { line: number; character: number }): Location[] {
+  const lookups = new RequestLookups();
   const typeMethod = typeMethodAtPosition(index, uri, position);
   if (typeMethod) {
     return index
       .allSymbols()
-      .filter((candidate) => candidate.kind === "class" && parentIsSymbol(index, candidate, typeMethod.typeSymbol))
-      .flatMap((cls) => methodSymbolsForClassSymbol(index, cls).filter((candidate) => candidate.name === typeMethod.method.name))
+      .filter((candidate) => candidate.kind === "class" && parentIsSymbol(index, candidate, typeMethod.typeSymbol, lookups))
+      .flatMap((cls) => methodSymbolsForClassSymbol(index, cls, lookups).filter((candidate) => candidate.name === typeMethod.method.name))
       .map((candidate) => symbolLocation(index, candidate));
   }
   const symbol = symbolsAtPosition(index, uri, position)[0];
@@ -351,16 +363,16 @@ export function implementation(index: WorkspaceIndex, uri: string, position: { l
   }
   return index
     .allSymbols()
-    .filter((candidate) => candidate.kind === "class" && parentIsSymbol(index, candidate, symbol))
+    .filter((candidate) => candidate.kind === "class" && parentIsSymbol(index, candidate, symbol, lookups))
     .map((candidate) => symbolLocation(index, candidate));
 }
 
-function declaredTypeSymbol(index: WorkspaceIndex, uri: string, symbol: VelaSymbol, position?: { line: number; character: number }): VelaSymbol | undefined {
+function declaredTypeSymbol(index: WorkspaceIndex, uri: string, symbol: VelaSymbol, position: { line: number; character: number } | undefined, lookups: RequestLookups): VelaSymbol | undefined {
   if (["alias", "class", "type"].includes(symbol.kind)) {
     return symbol;
   }
   const typeName = typeExprReferenceName(typeExprForSymbol(symbol));
-  return typeName ? typeSymbolByName(index, uri, typeName, position) : undefined;
+  return typeName ? typeSymbolByName(index, uri, typeName, position, lookups) : undefined;
 }
 
 function typeExprForSymbol(symbol: VelaSymbol): TypeExprNode | undefined {
@@ -390,11 +402,11 @@ function typeExprReferenceName(typeExpr: TypeExprNode | undefined): string | und
   return typeExpr.kind === "NamedType" && !PRIMITIVE_NAMES.includes(typeExpr.name as (typeof PRIMITIVE_NAMES)[number]) ? typeExpr.name : undefined;
 }
 
-function typeSymbolByName(index: WorkspaceIndex, uri: string, name: string, position?: { line: number; character: number }): VelaSymbol | undefined {
+function typeSymbolByName(index: WorkspaceIndex, uri: string, name: string, position: { line: number; character: number } | undefined, lookups: RequestLookups): VelaSymbol | undefined {
   const state = index.get(uri);
   if (state && position) {
     const module = moduleAtOffset(state, lspPositionToOffset(state.text, position));
-    return visibleTopLevelSymbolByName(index, state, module, name, new Set(["alias", "class", "type"]));
+    return visibleTopLevelSymbolByName(index, state, module, name, new Set(["alias", "class", "type"]), lookups);
   }
   return index.visibleSymbols(uri).find((symbol) => ["alias", "class", "type"].includes(symbol.kind) && symbol.name === name)
     ?? index.allSymbols().find((symbol) => ["alias", "class", "type"].includes(symbol.kind) && symbol.name === name);
@@ -423,12 +435,12 @@ function typeMethodAtPosition(index: WorkspaceIndex, uri: string, position: { li
   return undefined;
 }
 
-function declarationTargets(index: WorkspaceIndex, symbol: VelaSymbol): Location[] {
+function declarationTargets(index: WorkspaceIndex, symbol: VelaSymbol, lookups: RequestLookups): Location[] {
   if (symbol.kind !== "method" || !symbol.className) {
     return [];
   }
   const owner = classSymbolForMemberSymbol(index, symbol);
-  const parent = owner ? parentSymbolFor(index, owner) : undefined;
+  const parent = owner ? parentSymbolFor(index, owner, lookups) : undefined;
   if (!parent) {
     return [];
   }
@@ -437,14 +449,14 @@ function declarationTargets(index: WorkspaceIndex, symbol: VelaSymbol): Location
     return method ? [Location.create(navigationUri(index, parent.uri), lspRange(method.nameRange))] : [];
   }
   if (parent.kind === "class") {
-    const method = methodSymbolInHierarchy(index, parent, symbol.name);
+    const method = methodSymbolInHierarchy(index, parent, symbol.name, lookups);
     return method ? [symbolLocation(index, method)] : [];
   }
   return [];
 }
 
-function methodSymbolInHierarchy(index: WorkspaceIndex, classSymbol: VelaSymbol, methodName: string): VelaSymbol | undefined {
-  for (const cls of classHierarchySymbolsForSymbol(index, classSymbol)) {
+function methodSymbolInHierarchy(index: WorkspaceIndex, classSymbol: VelaSymbol, methodName: string, lookups: RequestLookups): VelaSymbol | undefined {
+  for (const cls of classHierarchySymbolsForSymbol(index, classSymbol, lookups)) {
     const method = index.allSymbols().find((symbol) => symbol.kind === "method" && symbol.className === cls.name && symbol.uri === cls.uri && symbol.moduleName === cls.moduleName && symbol.name === methodName);
     if (method) {
       return method;
@@ -466,8 +478,9 @@ function uniqueLocations(locations: Location[]): Location[] {
 }
 
 export function references(index: WorkspaceIndex, uri: string, position: { line: number; character: number }, includeDeclaration: boolean): Location[] {
+  const lookups = new RequestLookups();
   const locations = symbolsAtPosition(index, uri, position)
-    .flatMap((symbol) => referenceSymbolsForSymbol(index, symbol))
+    .flatMap((symbol) => referenceSymbolsForSymbol(index, symbol, lookups))
     .flatMap((symbol) => index.referencesFor(symbol.id, includeDeclaration))
     .map((ref) => Location.create(navigationUri(index, ref.uri), lspRange(ref.range)));
   const seen = new Set<string>();
@@ -505,10 +518,11 @@ function symbolsAtPosition(index: WorkspaceIndex, uri: string, position: { line:
 }
 
 export function highlights(index: WorkspaceIndex, uri: string, position: { line: number; character: number }): DocumentHighlight[] {
+  const lookups = new RequestLookups();
   const state = index.get(uri);
   const currentUri = state?.uri ?? uri;
   const candidates = symbolsAtPosition(index, uri, position)
-    .flatMap((symbol) => referenceSymbolsForSymbol(index, symbol))
+    .flatMap((symbol) => referenceSymbolsForSymbol(index, symbol, lookups))
     .flatMap((symbol) => index.referencesFor(symbol.id, true))
     .filter((ref) => ref.uri === currentUri)
     .map((ref) => DocumentHighlight.create(lspRange(ref.range), ref.write ? DocumentHighlightKind.Write : DocumentHighlightKind.Read));
@@ -888,6 +902,7 @@ export function formatting(state: FileState, range?: Range, options?: Formatting
 }
 
 export function codeActions(index: WorkspaceIndex, state: FileState, diagnostics: Diagnostic[]): CodeAction[] {
+  const lookups = new RequestLookups();
   const actions: CodeAction[] = [];
   const organize = organizeImportsAction(state);
   if (organize) {
@@ -895,7 +910,7 @@ export function codeActions(index: WorkspaceIndex, state: FileState, diagnostics
   }
   actions.push(...importRefactorActions(index, state));
   actions.push(...unusedImportActions(index, state));
-  actions.push(...overrideMethodActions(index, state));
+  actions.push(...overrideMethodActions(index, state, lookups));
   actions.push(...fieldTagActions(state));
   for (const diagnostic of diagnostics) {
     const message = diagnosticMessage(diagnostic.message);
@@ -925,7 +940,7 @@ export function codeActions(index: WorkspaceIndex, state: FileState, diagnostics
         actions.push(createTypeAction(state, name, diagnostic));
       }
     }
-    const renameAction = renameConflictingDeclarationAction(index, state, diagnostic);
+    const renameAction = renameConflictingDeclarationAction(index, state, diagnostic, lookups);
     if (renameAction) {
       actions.push(renameAction);
     }
@@ -936,10 +951,10 @@ export function codeActions(index: WorkspaceIndex, state: FileState, diagnostics
       }
     }
     if (diagnostic.code === "vela.sem.initArgName") {
-      actions.push(...fixInitArgumentActions(index, state, diagnostic));
+      actions.push(...fixInitArgumentActions(index, state, diagnostic, lookups));
     }
     if (diagnostic.code === "vela.sem.missingSkeleton") {
-      const action = implementSkeletonAction(index, state, diagnostic);
+      const action = implementSkeletonAction(index, state, diagnostic, lookups);
       if (action) {
         actions.push(action);
       }
@@ -951,7 +966,7 @@ export function codeActions(index: WorkspaceIndex, state: FileState, diagnostics
     if (castAction) {
       actions.push(castAction);
     }
-    const boxedAction = boxedPrimitiveMethodAction(index, state, diagnostic);
+    const boxedAction = boxedPrimitiveMethodAction(index, state, diagnostic, lookups);
     if (boxedAction) {
       actions.push(boxedAction);
     }
@@ -964,6 +979,7 @@ export function codeActions(index: WorkspaceIndex, state: FileState, diagnostics
 }
 
 export function prepareRename(index: WorkspaceIndex, uri: string, position: { line: number; character: number }): PrepareRenameResult | null {
+  const lookups = new RequestLookups();
   const symbol = singleSymbolAtPosition(index, uri, position);
   if (!symbol || symbol.kind === "builtin" || symbol.kind === "module" || symbol.defaultLibrary) {
     return null;
@@ -971,13 +987,14 @@ export function prepareRename(index: WorkspaceIndex, uri: string, position: { li
   if (symbol.generated && !isGeneratedAccessorMethod(index, symbol)) {
     return null;
   }
-  if (!renameFamilyEditable(index, symbol)) {
+  if (!renameFamilyEditable(index, symbol, lookups)) {
     return null;
   }
   return { range: renameRangeAtPosition(index, uri, position, symbol), placeholder: symbol.name };
 }
 
 export function rename(index: WorkspaceIndex, params: RenameParams): WorkspaceEdit {
+  const lookups = new RequestLookups();
   if (!validIdentifier(params.newName)) {
     return {};
   }
@@ -986,12 +1003,12 @@ export function rename(index: WorkspaceIndex, params: RenameParams): WorkspaceEd
     return {};
   }
   if (symbol.generated) {
-    return generatedAccessorRenameEdit(index, symbol, params.newName) ?? {};
+    return generatedAccessorRenameEdit(index, symbol, params.newName, lookups) ?? {};
   }
   if (symbol.kind === "builtin") {
     return {};
   }
-  if (!renameFamilyEditable(index, symbol) || !canRenameTo(index, symbol, params.newName)) {
+  if (!renameFamilyEditable(index, symbol, lookups) || !canRenameTo(index, symbol, params.newName, lookups)) {
     return {};
   }
   const taggedFieldEdit = taggedFieldRenameEdit(index, symbol, params.newName);
@@ -1000,7 +1017,7 @@ export function rename(index: WorkspaceIndex, params: RenameParams): WorkspaceEd
   }
   const changes: Record<string, TextEdit[]> = {};
   const seen = new Set<string>();
-  for (const target of renameSymbolsForSymbol(index, symbol)) {
+  for (const target of renameSymbolsForSymbol(index, symbol, lookups)) {
     for (const ref of index.referencesFor(target.id, true)) {
       const key = `${ref.uri}:${ref.range.start.offset}:${ref.range.end.offset}`;
       if (seen.has(key)) {
@@ -1029,17 +1046,25 @@ function renameRangeAtPosition(index: WorkspaceIndex, uri: string, position: { l
   return lspRange(ref?.range ?? symbol.selectionRange);
 }
 
-function referenceSymbolsForSymbol(index: WorkspaceIndex, symbol: VelaSymbol): VelaSymbol[] {
-  return renameSymbolsForSymbol(index, symbol);
+function referenceSymbolsForSymbol(index: WorkspaceIndex, symbol: VelaSymbol, lookups: RequestLookups): VelaSymbol[] {
+  return renameSymbolsForSymbol(index, symbol, lookups);
 }
 
-export function inlayHints(index: WorkspaceIndex, state: FileState): InlayHint[] {
+/**
+ * Inlay hints positioned in `range` (the whole file when omitted). Only the AST nodes that intersect the range are
+ * visited, so a request for the visible lines costs what those lines contain.
+ */
+export function inlayHints(index: WorkspaceIndex, state: FileState, range?: Range): InlayHint[] {
   const settings = index.settingsSnapshot().inlayHints;
   const hints: InlayHint[] = [];
-  const visible: VisibleTopLevelCache = new Map();
+  const lookups = new RequestLookups();
+  const startOffset = range ? lspPositionToOffset(state.text, range.start) : 0;
+  const endOffset = range ? lspPositionToOffset(state.text, range.end) : state.text.length;
+  const intersects = (candidate: VelaRange) => candidate.start.offset <= endOffset && candidate.end.offset >= startOffset;
+  const nodes = range ? allNodes(state.parse.program, (node) => intersects(node.range)) : allNodes(state.parse.program);
   if (settings.parameterNames) {
-    for (const item of callNodes(state.parse.program)) {
-      const signature = signatureForCall(index, state, item, visible);
+    for (const item of nodes.filter((node): node is CallExprNode | MethodCallExprNode => node.kind === "CallExpr" || node.kind === "MethodCallExpr")) {
+      const signature = signatureForCall(index, state, item, lookups);
       if (!signature) {
         continue;
       }
@@ -1050,8 +1075,8 @@ export function inlayHints(index: WorkspaceIndex, state: FileState): InlayHint[]
         }
       });
     }
-    for (const item of allNodes(state.parse.program).filter((node): node is InitExprNode => node.kind === "InitExpr")) {
-      const signature = signatureForCall(index, state, item, visible);
+    for (const item of nodes.filter((node): node is InitExprNode => node.kind === "InitExpr")) {
+      const signature = signatureForCall(index, state, item, lookups);
       if (!signature) {
         continue;
       }
@@ -1071,7 +1096,7 @@ export function inlayHints(index: WorkspaceIndex, state: FileState): InlayHint[]
         }
       });
     }
-    for (const item of allNodes(state.parse.program)) {
+    for (const item of nodes) {
       if (item.kind === "MallocExpr") {
         hints.push(InlayHint.create(lspRange((item as MallocExprNode).size.range).start, "size:", InlayHintKind.Parameter));
       } else if (item.kind === "SizeOfExpr") {
@@ -1086,7 +1111,7 @@ export function inlayHints(index: WorkspaceIndex, state: FileState): InlayHint[]
     }
   }
   if (settings.inferredTypes) {
-    const usefulRanges = usefulInferredTypeRanges(state);
+    const usefulRanges = usefulInferredTypeRanges(nodes);
     for (const item of state.analysis.expressionTypes.filter((candidate) =>
       candidate.range.uri === state.uri && usefulRanges.has(velaRangeKey(candidate.range)))) {
       if (!isUsefulInlayType(item.type)) {
@@ -1096,7 +1121,7 @@ export function inlayHints(index: WorkspaceIndex, state: FileState): InlayHint[]
     }
   }
   if (settings.layout) {
-    for (const symbol of state.analysis.symbols.filter((symbol) => symbol.uri === state.uri)) {
+    for (const symbol of state.analysis.symbols.filter((symbol) => symbol.uri === state.uri && intersects(symbol.selectionRange))) {
       if (symbol.kind === "class" && symbol.type.kind === "class") {
         hints.push(InlayHint.create(lspRange(symbol.selectionRange).end, ` size ${symbol.type.size}`, InlayHintKind.Type));
       }
@@ -1124,7 +1149,18 @@ export function inlayHints(index: WorkspaceIndex, state: FileState): InlayHint[]
       }
     }
   }
-  return hints;
+  return range ? hints.filter((hint) => positionInRange(hint.position, range)) : hints;
+}
+
+/** `position` in the half-open `range` the client asked hints for. */
+function positionInRange(position: { line: number; character: number }, range: Range): boolean {
+  if (position.line < range.start.line || position.line > range.end.line) {
+    return false;
+  }
+  if (position.line === range.start.line && position.character < range.start.character) {
+    return false;
+  }
+  return !(position.line === range.end.line && position.character >= range.end.character);
 }
 
 function isUsefulInlayType(type: VelaType | undefined): boolean {
@@ -1134,9 +1170,9 @@ function isUsefulInlayType(type: VelaType | undefined): boolean {
   return type.kind !== "ptr" || type.inner.kind !== "unknown";
 }
 
-function usefulInferredTypeRanges(state: FileState): Set<string> {
+function usefulInferredTypeRanges(nodes: BaseNode[]): Set<string> {
   const ranges = new Set<string>();
-  for (const node of allNodes(state.parse.program)) {
+  for (const node of nodes) {
     if (node.kind === "VarDecl" && (node as VarDeclNode).initializer) {
       ranges.add(velaRangeKey((node as VarDeclNode).initializer!.range));
     }
@@ -1287,21 +1323,23 @@ export function prepareTypeHierarchy(index: WorkspaceIndex, uri: string, positio
 }
 
 export function supertypes(index: WorkspaceIndex, item: TypeHierarchyItem): TypeHierarchyItem[] {
+  const lookups = new RequestLookups();
   const symbol = index.symbolById(String(item.data));
   if (!symbol || !["class", "type"].includes(symbol.kind)) {
     return [];
   }
-  const parent = parentSymbolFor(index, symbol);
+  const parent = parentSymbolFor(index, symbol, lookups);
   return parent ? [typeHierarchyItem(index, parent)] : [];
 }
 
 export function subtypes(index: WorkspaceIndex, item: TypeHierarchyItem): TypeHierarchyItem[] {
+  const lookups = new RequestLookups();
   const symbol = index.symbolById(String(item.data));
   if (!symbol) {
     return [];
   }
   return index.allSymbols()
-    .filter((candidate) => candidate.kind === "class" && parentIsSymbol(index, candidate, symbol))
+    .filter((candidate) => candidate.kind === "class" && parentIsSymbol(index, candidate, symbol, lookups))
     .map((candidate) => typeHierarchyItem(index, candidate));
 }
 
@@ -1359,8 +1397,8 @@ function isParentTypeCompletionContext(state: FileState, offset: number): boolea
     && (declarationKeyword?.kind === TokenKind.KwClass || declarationKeyword?.kind === TokenKind.KwType);
 }
 
-function typeContextCompletions(index: WorkspaceIndex, state: FileState, offset: number): CompletionItem[] {
-  return completionVisibleSymbols(index, state, offset, false)
+function typeContextCompletions(index: WorkspaceIndex, state: FileState, offset: number, lookups: RequestLookups): CompletionItem[] {
+  return completionVisibleSymbols(index, state, offset, false, lookups)
     .filter((symbol) => symbol.kind === "class" || symbol.kind === "type")
     .map((symbol) => visibleSymbolCompletion(index, state, offset, symbol));
 }
@@ -1465,13 +1503,13 @@ function asmRegisterCompletion(label: string): CompletionItem {
   };
 }
 
-function visibleSymbolCompletions(index: WorkspaceIndex, state: FileState, offset: number): CompletionItem[] {
-  return completionVisibleSymbols(index, state, offset, false)
+function visibleSymbolCompletions(index: WorkspaceIndex, state: FileState, offset: number, lookups: RequestLookups): CompletionItem[] {
+  return completionVisibleSymbols(index, state, offset, false, lookups)
     .map((symbol) => visibleSymbolCompletion(index, state, offset, symbol));
 }
 
-function visibleTypeSymbolCompletions(index: WorkspaceIndex, state: FileState, offset: number): CompletionItem[] {
-  return completionVisibleSymbols(index, state, offset, false)
+function visibleTypeSymbolCompletions(index: WorkspaceIndex, state: FileState, offset: number, lookups: RequestLookups): CompletionItem[] {
+  return completionVisibleSymbols(index, state, offset, false, lookups)
     .filter((symbol) => symbol.kind === "alias" || symbol.kind === "class" || symbol.kind === "type")
     .map((symbol) => visibleSymbolCompletion(index, state, offset, symbol));
 }
@@ -1495,8 +1533,8 @@ function visibleSymbolCompletion(index: WorkspaceIndex, state: FileState, offset
   return item;
 }
 
-function visibleValueCompletions(index: WorkspaceIndex, state: FileState, offset: number): CompletionItem[] {
-  return completionVisibleSymbols(index, state, offset, true).map((symbol) => ({
+function visibleValueCompletions(index: WorkspaceIndex, state: FileState, offset: number, lookups: RequestLookups): CompletionItem[] {
+  return completionVisibleSymbols(index, state, offset, true, lookups).map((symbol) => ({
     label: symbol.name,
     kind: completionKind(symbol.kind),
     detail: symbolDetail(symbol),
@@ -1506,14 +1544,14 @@ function visibleValueCompletions(index: WorkspaceIndex, state: FileState, offset
   }));
 }
 
-function completionVisibleSymbols(index: WorkspaceIndex, state: FileState, offset: number, valuesOnly: boolean): VelaSymbol[] {
+function completionVisibleSymbols(index: WorkspaceIndex, state: FileState, offset: number, valuesOnly: boolean, lookups: RequestLookups): VelaSymbol[] {
   const currentFn = functionAtOffset(state, offset);
   const currentClass = classAtOffset(state, offset);
   const currentModule = moduleAtOffset(state, offset);
   const visibleTopLevelIds = topLevelSymbolIdsVisibleFromModule(index, state, currentModule);
-  const currentClassSymbol = currentClass ? classSymbolVisibleAtOffset(index, state, currentClass.name, offset) : undefined;
+  const currentClassSymbol = currentClass ? classSymbolVisibleAtOffset(index, state, currentClass.name, offset, lookups) : undefined;
   const currentClassHierarchy = currentClassSymbol
-    ? new Set(classHierarchySymbolsForSymbol(index, currentClassSymbol).map(classSymbolKey))
+    ? new Set(classHierarchySymbolsForSymbol(index, currentClassSymbol, lookups).map(classSymbolKey))
     : new Set<string>();
   const candidates: VelaSymbol[] = [];
   const seen = new Set<string>();
@@ -1648,9 +1686,9 @@ function visibleTopLevelSymbolByName(
   module: ModuleDeclNode | undefined,
   name: string,
   kinds: Set<string>,
-  cache: VisibleTopLevelCache = new Map(),
+  lookups: RequestLookups,
 ): VelaSymbol | undefined {
-  let byName = cache.get(module);
+  let byName = lookups.visibleByModule.get(module);
   if (!byName) {
     const ids = topLevelSymbolIdsVisibleFromModule(index, state, module);
     byName = new Map();
@@ -1659,29 +1697,56 @@ function visibleTopLevelSymbolByName(
         byName.set(symbol.name, [...(byName.get(symbol.name) ?? []), symbol]);
       }
     }
-    cache.set(module, byName);
+    lookups.visibleByModule.set(module, byName);
   }
   return byName.get(name)?.find((symbol) => kinds.has(symbol.kind));
 }
 
-/** Request-scoped memo of the top-level symbols visible from each module, keyed by name in index order. */
-type VisibleTopLevelCache = Map<ModuleDeclNode | undefined, Map<string, VelaSymbol[]>>;
+/**
+ * Symbol lookups memoized for one LSP request. Every request builds one and passes it down, so each module's visible
+ * symbols, each class's methods and each parent class are computed once per request; the workspace cannot change
+ * while a request runs.
+ */
+class RequestLookups {
+  /** Top-level symbols visible from each module, keyed by name in index order. */
+  readonly visibleByModule = new Map<ModuleDeclNode | undefined, Map<string, VelaSymbol[]>>();
+  /** `methodSymbolsForClassSymbol` of each class symbol id. */
+  readonly methodsByClass = new Map<string, readonly VelaSymbol[]>();
+  /** `parentSymbolFor` of each symbol id. */
+  readonly parentBySymbol = new Map<string, VelaSymbol | undefined>();
+  private readonly classesByTypeOfFile = new Map<FileState, Map<VelaType, VelaSymbol>>();
 
-function visibleClassSymbolForInit(index: WorkspaceIndex, state: FileState, initExpr: InitExprNode, cache?: VisibleTopLevelCache): VelaSymbol | undefined {
-  return visibleTopLevelSymbolByName(index, state, moduleAtOffset(state, initExpr.range.start.offset), initExpr.className, new Set(["class"]), cache);
+  /** First class symbol of each resolved class type in the file's analysis. */
+  classSymbolsByType(state: FileState): Map<VelaType, VelaSymbol> {
+    let byType = this.classesByTypeOfFile.get(state);
+    if (!byType) {
+      byType = new Map();
+      for (const symbol of state.analysis.symbols) {
+        if (symbol.kind === "class" && !byType.has(symbol.type)) {
+          byType.set(symbol.type, symbol);
+        }
+      }
+      this.classesByTypeOfFile.set(state, byType);
+    }
+    return byType;
+  }
 }
 
-function visibleOnAllocSymbolForInit(index: WorkspaceIndex, state: FileState, initExpr: InitExprNode, cache?: VisibleTopLevelCache): VelaSymbol | undefined {
-  const cls = visibleClassSymbolForInit(index, state, initExpr, cache);
+function visibleClassSymbolForInit(index: WorkspaceIndex, state: FileState, initExpr: InitExprNode, lookups: RequestLookups): VelaSymbol | undefined {
+  return visibleTopLevelSymbolByName(index, state, moduleAtOffset(state, initExpr.range.start.offset), initExpr.className, new Set(["class"]), lookups);
+}
+
+function visibleOnAllocSymbolForInit(index: WorkspaceIndex, state: FileState, initExpr: InitExprNode, lookups: RequestLookups): VelaSymbol | undefined {
+  const cls = visibleClassSymbolForInit(index, state, initExpr, lookups);
   return cls ? directLifecycleSymbolForClassSymbol(index, cls, "OnAlloc") : undefined;
 }
 
-function classBodyCompletions(index: WorkspaceIndex, state: FileState, offset: number): CompletionItem[] {
+function classBodyCompletions(index: WorkspaceIndex, state: FileState, offset: number, lookups: RequestLookups): CompletionItem[] {
   const cls = classBodyAtOffset(state, offset);
   if (!cls?.parent) {
     return [];
   }
-  const parent = visibleTopLevelSymbolByName(index, state, moduleAtOffset(state, offset), cls.parent, new Set(["class", "type"]));
+  const parent = visibleTopLevelSymbolByName(index, state, moduleAtOffset(state, offset), cls.parent, new Set(["class", "type"]), lookups);
   const implemented = new Set([
     ...cls.methods.map((method) => method.name),
     ...(cls.onAlloc ? [cls.onAlloc.name] : []),
@@ -1700,7 +1765,7 @@ function classBodyCompletions(index: WorkspaceIndex, state: FileState, offset: n
       }));
   }
   if (parent?.kind === "class") {
-    return methodSymbolsForClassSymbol(index, parent)
+    return methodSymbolsForClassSymbol(index, parent, lookups)
       .filter((method) => !implemented.has(method.name) && method.name !== "OnAlloc" && method.name !== "OnFree")
       .map((method) => ({
         label: method.name,
@@ -1729,15 +1794,15 @@ function classAtOffset(state: FileState, offset: number): ClassDeclNode | undefi
     .sort((left, right) => (left.range.end.offset - left.range.start.offset) - (right.range.end.offset - right.range.start.offset))[0];
 }
 
-function memberCompletions(index: WorkspaceIndex, state: FileState, dotOffset: number): CompletionItem[] {
+function memberCompletions(index: WorkspaceIndex, state: FileState, dotOffset: number, lookups: RequestLookups): CompletionItem[] {
   const receiverType = memberReceiverTypeAtDot(index, state, dotOffset);
   const actual = receiverType?.kind === "ptr" ? receiverType.inner : receiverType;
   if (!actual || actual.kind !== "class") {
     return [];
   }
-  const classSymbol = classSymbolForResolvedType(index, state, actual, dotOffset);
+  const classSymbol = classSymbolForResolvedType(index, state, actual, dotOffset, lookups);
   const fields = actual.fields.map((field) => {
-    const symbol = classSymbol ? fieldSymbolForClassSymbol(index, classSymbol, field.name) : undefined;
+    const symbol = classSymbol ? fieldSymbolForClassSymbol(index, classSymbol, field.name, lookups) : undefined;
     return {
       label: field.name,
       kind: CompletionItemKind.Field,
@@ -1747,7 +1812,7 @@ function memberCompletions(index: WorkspaceIndex, state: FileState, dotOffset: n
       commitCharacters: [".", ",", ";", ")", "]"],
     };
   });
-  const methods = (classSymbol ? methodSymbolsForClassSymbol(index, classSymbol) : methodSymbolsForClass(index, actual.name))
+  const methods = (classSymbol ? methodSymbolsForClassSymbol(index, classSymbol, lookups) : methodSymbolsForClass(index, actual.name, lookups))
     .map((method) => ({ label: method.name, kind: CompletionItemKind.Method, detail: symbolDetail(method), documentation: method.documentation === undefined ? undefined : documentationMarkdown(method.documentation), sortText: `2_${method.name}`, commitCharacters: ["("] }));
   return [...fields, ...methods];
 }
@@ -1780,28 +1845,35 @@ function memberReceiverTypeAtDot(index: WorkspaceIndex, state: FileState, dotOff
   return symbol && ["local", "param", "global", "field"].includes(symbol.kind) ? symbol.type : undefined;
 }
 
-function methodSymbolsForClass(index: WorkspaceIndex, className: string): VelaSymbol[] {
+function methodSymbolsForClass(index: WorkspaceIndex, className: string, lookups: RequestLookups): readonly VelaSymbol[] {
   const cls = classSymbolForName(index, className);
-  return cls ? methodSymbolsForClassSymbol(index, cls) : [];
+  return cls ? methodSymbolsForClassSymbol(index, cls, lookups) : [];
 }
 
-function methodSymbolsForClassSymbol(index: WorkspaceIndex, classSymbol: VelaSymbol): VelaSymbol[] {
-  const symbols = index.allSymbols();
+function classMembers(index: WorkspaceIndex, classSymbol: VelaSymbol): VelaSymbol[] {
+  return index.symbolLookup().membersByClass.get(classMemberKey(classSymbol.uri, classSymbol.moduleName, classSymbol.name)) ?? [];
+}
+
+function methodSymbolsForClassSymbol(index: WorkspaceIndex, classSymbol: VelaSymbol, lookups: RequestLookups): readonly VelaSymbol[] {
+  const cached = lookups.methodsByClass.get(classSymbol.id);
+  if (cached) {
+    return cached;
+  }
   const methods = new Map<string, VelaSymbol>();
-  for (const cls of classHierarchySymbolsForSymbol(index, classSymbol)) {
-    for (const method of symbols.filter((symbol) =>
-      symbol.kind === "method"
-      && !isLifecycleName(symbol.name)
-      && symbol.className === cls.name
-      && symbol.uri === cls.uri
-      && symbol.moduleName === cls.moduleName)) {
+  for (const cls of classHierarchySymbolsForSymbol(index, classSymbol, lookups)) {
+    for (const method of classMembers(index, cls)) {
+      if (method.kind !== "method" || isLifecycleName(method.name)) {
+        continue;
+      }
       const overloadKey = symbolCallableKey(method);
       if (!methods.has(overloadKey)) {
         methods.set(overloadKey, method);
       }
     }
   }
-  return [...methods.values()];
+  const result = [...methods.values()];
+  lookups.methodsByClass.set(classSymbol.id, result);
+  return result;
 }
 
 function directLifecycleSymbolForClassSymbol(
@@ -1809,44 +1881,45 @@ function directLifecycleSymbolForClassSymbol(
   classSymbol: VelaSymbol,
   lifecycleName: "OnAlloc" | "OnFree",
 ): VelaSymbol | undefined {
-  return index.allSymbols().find((symbol) =>
-    symbol.kind === "method"
-    && symbol.name === lifecycleName
-    && symbol.className === classSymbol.name
-    && symbol.uri === classSymbol.uri
-    && symbol.moduleName === classSymbol.moduleName);
+  return classMembers(index, classSymbol).find((symbol) => symbol.kind === "method" && symbol.name === lifecycleName);
 }
 
-function fieldSymbolForClassSymbol(index: WorkspaceIndex, classSymbol: VelaSymbol, fieldName: string): VelaSymbol | undefined {
-  return classHierarchySymbolsForSymbol(index, classSymbol)
-    .flatMap((cls) => index.allSymbols().filter((symbol) =>
-      symbol.kind === "field"
-      && symbol.className === cls.name
-      && symbol.uri === cls.uri
-      && symbol.moduleName === cls.moduleName
-      && symbol.name === fieldName))
-    [0];
+function fieldSymbolForClassSymbol(index: WorkspaceIndex, classSymbol: VelaSymbol, fieldName: string, lookups: RequestLookups): VelaSymbol | undefined {
+  for (const cls of classHierarchySymbolsForSymbol(index, classSymbol, lookups)) {
+    const field = classMembers(index, cls).find((symbol) => symbol.kind === "field" && symbol.name === fieldName);
+    if (field) {
+      return field;
+    }
+  }
+  return undefined;
 }
 
-function classHierarchySymbols(index: WorkspaceIndex, className: string): VelaSymbol[] {
+function classHierarchySymbols(index: WorkspaceIndex, className: string, lookups: RequestLookups): VelaSymbol[] {
   const cls = classSymbolForName(index, className);
-  return cls ? classHierarchySymbolsForSymbol(index, cls) : [];
+  return cls ? classHierarchySymbolsForSymbol(index, cls, lookups) : [];
 }
 
-function classHierarchySymbolsForSymbol(index: WorkspaceIndex, classSymbol: VelaSymbol): VelaSymbol[] {
+function classHierarchySymbolsForSymbol(index: WorkspaceIndex, classSymbol: VelaSymbol, lookups: RequestLookups): VelaSymbol[] {
   const result: VelaSymbol[] = [];
   const seen = new Set<string>();
   let current: VelaSymbol | undefined = classSymbol;
   while (current && !seen.has(current.id)) {
     result.push(current);
     seen.add(current.id);
-    const parent = parentSymbolFor(index, current);
+    const parent = parentSymbolFor(index, current, lookups);
     current = parent?.kind === "class" ? parent : undefined;
   }
   return result;
 }
 
-function parentSymbolFor(index: WorkspaceIndex, symbol: VelaSymbol): VelaSymbol | undefined {
+function parentSymbolFor(index: WorkspaceIndex, symbol: VelaSymbol, lookups: RequestLookups): VelaSymbol | undefined {
+  if (!lookups.parentBySymbol.has(symbol.id)) {
+    lookups.parentBySymbol.set(symbol.id, resolveParentSymbol(index, symbol, lookups));
+  }
+  return lookups.parentBySymbol.get(symbol.id);
+}
+
+function resolveParentSymbol(index: WorkspaceIndex, symbol: VelaSymbol, lookups: RequestLookups): VelaSymbol | undefined {
   const parentName = parentNameFor(symbol);
   if (!parentName) {
     return undefined;
@@ -1854,16 +1927,16 @@ function parentSymbolFor(index: WorkspaceIndex, symbol: VelaSymbol): VelaSymbol 
   const state = index.get(symbol.uri);
   if (state) {
     const module = moduleAtOffset(state, symbol.selectionRange.start.offset);
-    const visibleParent = visibleTopLevelSymbolByName(index, state, module, parentName, new Set(["class", "type"]));
+    const visibleParent = visibleTopLevelSymbolByName(index, state, module, parentName, new Set(["class", "type"]), lookups);
     if (visibleParent) {
       return visibleParent;
     }
   }
-  return index.allSymbols().find((candidate) => ["class", "type"].includes(candidate.kind) && candidate.name === parentName);
+  return index.symbolLookup().byName.get(parentName)?.find((candidate) => ["class", "type"].includes(candidate.kind));
 }
 
-function parentIsSymbol(index: WorkspaceIndex, child: VelaSymbol, parent: VelaSymbol): boolean {
-  return parentSymbolFor(index, child)?.id === parent.id;
+function parentIsSymbol(index: WorkspaceIndex, child: VelaSymbol, parent: VelaSymbol, lookups: RequestLookups): boolean {
+  return parentSymbolFor(index, child, lookups)?.id === parent.id;
 }
 
 function parentNameFor(symbol: VelaSymbol): string | undefined {
@@ -1877,11 +1950,11 @@ function parentNameFor(symbol: VelaSymbol): string | undefined {
 }
 
 function classSymbolForName(index: WorkspaceIndex, className: string): VelaSymbol | undefined {
-  return index.allSymbols().find((symbol) => symbol.kind === "class" && symbol.name === className);
+  return index.symbolLookup().byName.get(className)?.find((symbol) => symbol.kind === "class");
 }
 
-function classSymbolVisibleAtOffset(index: WorkspaceIndex, state: FileState, className: string, offset: number): VelaSymbol | undefined {
-  return visibleTopLevelSymbolByName(index, state, moduleAtOffset(state, offset), className, new Set(["class"]));
+function classSymbolVisibleAtOffset(index: WorkspaceIndex, state: FileState, className: string, offset: number, lookups: RequestLookups): VelaSymbol | undefined {
+  return visibleTopLevelSymbolByName(index, state, moduleAtOffset(state, offset), className, new Set(["class"]), lookups);
 }
 
 function classSymbolKey(symbol: VelaSymbol): string {
@@ -1908,8 +1981,8 @@ function initNamedArgContext(tokens: Token[], initExpr: InitExprNode, offset: nu
   return undefined;
 }
 
-function initNamedArgCompletions(index: WorkspaceIndex, state: FileState, initExpr: InitExprNode, activeName?: string): CompletionItem[] {
-  const onAlloc = visibleOnAllocSymbolForInit(index, state, initExpr);
+function initNamedArgCompletions(index: WorkspaceIndex, state: FileState, initExpr: InitExprNode, activeName: string | undefined, lookups: RequestLookups): CompletionItem[] {
+  const onAlloc = visibleOnAllocSymbolForInit(index, state, initExpr, lookups);
   const used = new Set(initExpr.kwargs.map((arg) => arg.name));
   return (onAlloc?.params ?? [])
     .filter((param) => !used.has(param.name) || param.name === activeName)
@@ -2070,7 +2143,7 @@ function symbolDetail(symbol: VelaSymbol): string {
   return `${symbol.kind} ${symbol.name}: ${sourceTypeToString(symbol.type, symbol.declaredType)}`;
 }
 
-function symbolMarkdown(index: WorkspaceIndex, symbol: VelaSymbol): string {
+function symbolMarkdown(index: WorkspaceIndex, symbol: VelaSymbol, lookups: RequestLookups): string {
   const docs = symbol.documentation ? `\n\n${symbol.documentation}` : "";
   if (symbol.kind === "class" && symbol.type.kind === "class") {
     const parent = symbol.type.parent ? ` : ${symbol.type.parent}` : "";
@@ -2079,7 +2152,7 @@ function symbolMarkdown(index: WorkspaceIndex, symbol: VelaSymbol): string {
       const offset = field.offset === undefined ? "" : ` // offset ${field.offset}`;
       lines.push(`field ${sourceTypeToString(field.type, field.declaredType)} ${field.name}${offset}`);
     }
-    for (const method of methodSymbolsForClassSymbol(index, symbol)) {
+    for (const method of methodSymbolsForClassSymbol(index, symbol, lookups)) {
       const slot = symbol.type.vtable[method.name];
       const slotText = slot === undefined ? "" : ` // vtable slot ${slot}`;
       lines.push(`${symbolDetail(method)}${slotText}`);
@@ -2092,10 +2165,10 @@ function symbolMarkdown(index: WorkspaceIndex, symbol: VelaSymbol): string {
   return `\`\`\`vl\n${symbolDetail(symbol)}\n\`\`\`${docs}`;
 }
 
-function symbolHoverMarkdown(index: WorkspaceIndex, symbols: VelaSymbol[]): string {
+function symbolHoverMarkdown(index: WorkspaceIndex, symbols: VelaSymbol[], lookups: RequestLookups): string {
   return symbols.map((symbol) => {
     const owner = symbols.length > 1 && symbol.className ? `**${symbol.className}.${symbol.name}**\n\n` : "";
-    return `${owner}${symbolMarkdown(index, symbol)}`;
+    return `${owner}${symbolMarkdown(index, symbol, lookups)}`;
   }).join("\n\n---\n\n");
 }
 
@@ -2341,14 +2414,7 @@ function tokenClassContext(state: FileState): TokenClassContext {
     } else if (node.kind === "AsmBlock") {
       const body = asmBodyFor(tokens, node as AsmBlockNode);
       if (!body) continue;
-      body.tokens.forEach((token, position) => {
-        asmBodyByToken.set(token, { body, position });
-        // `[[in]]`/`[[out]]` written inside the braces is raw assembly to the compiler; colour it like a binding tag.
-        if (token.kind === TokenKind.Identifier && ASM_TAG_NAMES.includes(token.value as (typeof ASM_TAG_NAMES)[number])
-          && body.tokens[position - 1]?.kind === TokenKind.TagOpen && body.tokens[position + 1]?.kind === TokenKind.TagClose) {
-          tagNameTokens.add(token);
-        }
-      });
+      body.tokens.forEach((token, position) => asmBodyByToken.set(token, { body, position }));
     }
   }
   return { state, symbolByToken, importPathTokens, asmRegisterBindingTokens, asmBodyByToken, tagNameTokens, initArgumentTokens };
@@ -3061,14 +3127,14 @@ function lineStartOffset(text: string, offset: number): number {
   return text.lastIndexOf("\n", Math.max(0, offset - 1)) + 1;
 }
 
-function overrideMethodActions(index: WorkspaceIndex, state: FileState): CodeAction[] {
+function overrideMethodActions(index: WorkspaceIndex, state: FileState, lookups: RequestLookups): CodeAction[] {
   const actions: CodeAction[] = [];
   for (const cls of state.parse.program.modules.flatMap((module) => module.body).filter((node): node is ClassDeclNode => node.kind === "ClassDecl" && !!node.parent)) {
-    const parent = visibleTopLevelSymbolByName(index, state, moduleAtOffset(state, cls.nameRange.start.offset), cls.parent!, new Set(["class"]));
+    const parent = visibleTopLevelSymbolByName(index, state, moduleAtOffset(state, cls.nameRange.start.offset), cls.parent!, new Set(["class"]), lookups);
     if (!parent) {
       continue;
     }
-    const missing = missingOverrideMethods(index, cls, parent);
+    const missing = missingOverrideMethods(index, cls, parent, lookups);
     if (missing.length === 0) {
       continue;
     }
@@ -3078,13 +3144,13 @@ function overrideMethodActions(index: WorkspaceIndex, state: FileState): CodeAct
   return actions;
 }
 
-function missingOverrideMethods(index: WorkspaceIndex, cls: ClassDeclNode, parent: VelaSymbol): VelaSymbol[] {
+function missingOverrideMethods(index: WorkspaceIndex, cls: ClassDeclNode, parent: VelaSymbol, lookups: RequestLookups): VelaSymbol[] {
   const implemented = new Set([
     ...cls.methods.map((method) => method.name),
     ...(cls.onAlloc ? [cls.onAlloc.name] : []),
     ...(cls.onFree ? [cls.onFree.name] : []),
   ]);
-  return methodSymbolsForClassSymbol(index, parent)
+  return methodSymbolsForClassSymbol(index, parent, lookups)
     .filter((method) => !implemented.has(method.name) && method.name !== "OnAlloc" && method.name !== "OnFree");
 }
 
@@ -3116,7 +3182,7 @@ function fieldTagEdit(state: FileState, field: VarDeclNode, missing: string[]): 
   return TextEdit.replace(lspRange(rangeBetween(state.text, state.uri, first.start.offset, last.end.offset)), tags.join(", "));
 }
 
-function renameConflictingDeclarationAction(index: WorkspaceIndex, state: FileState, diagnostic: Diagnostic): CodeAction | undefined {
+function renameConflictingDeclarationAction(index: WorkspaceIndex, state: FileState, diagnostic: Diagnostic, lookups: RequestLookups): CodeAction | undefined {
   const code = String(diagnostic.code ?? "");
   if (!["vela.sem.reservedName", "vela.sem.duplicateTopLevel", "vela.sem.includedTopLevelCollision", "vela.sem.flatAssemblyCollision"].includes(code)) {
     return undefined;
@@ -3130,7 +3196,7 @@ function renameConflictingDeclarationAction(index: WorkspaceIndex, state: FileSt
   if (symbol.kind === "module" && symbol.name !== oldName) {
     return renameConflictingRangeAction(state, diagnostic, oldName, base);
   }
-  const newName = uniqueRenameCandidate(index, symbol, base);
+  const newName = uniqueRenameCandidate(index, symbol, base, lookups);
   if (!newName) {
     return undefined;
   }
@@ -3182,10 +3248,10 @@ function topLevelNameTaken(state: FileState, name: string): boolean {
   return state.analysis.symbols.some((symbol) => symbol.uri === state.uri && isTopLevelSymbol(symbol) && symbol.name === name);
 }
 
-function uniqueRenameCandidate(index: WorkspaceIndex, symbol: VelaSymbol, base: string): string | undefined {
+function uniqueRenameCandidate(index: WorkspaceIndex, symbol: VelaSymbol, base: string, lookups: RequestLookups): string | undefined {
   let candidate = base;
   for (let suffix = 2; suffix < 100; suffix++) {
-    if (candidate !== symbol.name && validIdentifier(candidate) && canRenameTo(index, symbol, candidate)) {
+    if (candidate !== symbol.name && validIdentifier(candidate) && canRenameTo(index, symbol, candidate, lookups)) {
       return candidate;
     }
     candidate = `${base}${suffix}`;
@@ -3241,10 +3307,10 @@ function removePrintFormatAction(state: FileState, diagnostic: Diagnostic): Code
   return action;
 }
 
-function fixInitArgumentActions(index: WorkspaceIndex, state: FileState, diagnostic: Diagnostic): CodeAction[] {
+function fixInitArgumentActions(index: WorkspaceIndex, state: FileState, diagnostic: Diagnostic, lookups: RequestLookups): CodeAction[] {
   return [
     fixInitArgumentNameAction(state, diagnostic),
-    reorderInitArgumentsAction(index, state, diagnostic),
+    reorderInitArgumentsAction(index, state, diagnostic, lookups),
   ].filter((action): action is CodeAction => !!action);
 }
 
@@ -3258,13 +3324,13 @@ function fixInitArgumentNameAction(state: FileState, diagnostic: Diagnostic): Co
   return action;
 }
 
-function reorderInitArgumentsAction(index: WorkspaceIndex, state: FileState, diagnostic: Diagnostic): CodeAction | undefined {
+function reorderInitArgumentsAction(index: WorkspaceIndex, state: FileState, diagnostic: Diagnostic, lookups: RequestLookups): CodeAction | undefined {
   const offset = lspPositionToOffset(state.text, diagnostic.range.start);
   const init = innermostNodeAt<InitExprNode>(state.parse.program, offset, "InitExpr");
   if (!init || init.kwargs.length < 2) {
     return undefined;
   }
-  const expectedNames = visibleOnAllocSymbolForInit(index, state, init)?.params?.map((param) => param.name) ?? [];
+  const expectedNames = visibleOnAllocSymbolForInit(index, state, init, lookups)?.params?.map((param) => param.name) ?? [];
   if (expectedNames.length !== init.kwargs.length) {
     return undefined;
   }
@@ -3382,7 +3448,7 @@ function wrapWithCastAction(state: FileState, diagnostic: Diagnostic, target: st
   return action;
 }
 
-function boxedPrimitiveMethodAction(index: WorkspaceIndex, state: FileState, diagnostic: Diagnostic): CodeAction | undefined {
+function boxedPrimitiveMethodAction(index: WorkspaceIndex, state: FileState, diagnostic: Diagnostic, lookups: RequestLookups): CodeAction | undefined {
   if (diagnostic.code !== "vela.sem.primitiveMethod") {
     return undefined;
   }
@@ -3399,7 +3465,7 @@ function boxedPrimitiveMethodAction(index: WorkspaceIndex, state: FileState, dia
     .filter((node): node is MethodCallExprNode => node.kind === "MethodCallExpr")
     .filter((node) => containsOffset(node.methodRange, offset))
     .sort((left, right) => (left.range.end.offset - left.range.start.offset) - (right.range.end.offset - right.range.start.offset))[0];
-  if (!methodCall || !methodSymbolsForClassSymbol(index, boxedClass).some((method) => method.name === methodCall.method)) {
+  if (!methodCall || !methodSymbolsForClassSymbol(index, boxedClass, lookups).some((method) => method.name === methodCall.method)) {
     return undefined;
   }
   const onAlloc = directLifecycleSymbolForClassSymbol(index, boxedClass, "OnAlloc");
@@ -3445,7 +3511,7 @@ function missingReturnText(state: FileState, fn: FunctionDeclNode): string {
   return `${closingIndent}    ${defaultReturnStatement(fn.returnType, effectiveType)}\n`;
 }
 
-function implementSkeletonAction(index: WorkspaceIndex, state: FileState, diagnostic: Diagnostic): CodeAction | undefined {
+function implementSkeletonAction(index: WorkspaceIndex, state: FileState, diagnostic: Diagnostic, lookups: RequestLookups): CodeAction | undefined {
   const match = /class '([^']+)' must implement skeleton method '([^']+)' from type '([^']+)'/.exec(diagnosticMessage(diagnostic.message));
   if (!match) {
     return undefined;
@@ -3454,7 +3520,7 @@ function implementSkeletonAction(index: WorkspaceIndex, state: FileState, diagno
   const methodName = match[2]!;
   const typeName = match[3]!;
   const cls = state.parse.program.modules.flatMap((module) => module.body).find((node): node is ClassDeclNode => node.kind === "ClassDecl" && node.name === className);
-  const typeSymbol = visibleTopLevelSymbolByName(index, state, cls ? moduleAtOffset(state, cls.nameRange.start.offset) : moduleForRange(state, diagnostic.range), typeName, new Set(["type"]));
+  const typeSymbol = visibleTopLevelSymbolByName(index, state, cls ? moduleAtOffset(state, cls.nameRange.start.offset) : moduleForRange(state, diagnostic.range), typeName, new Set(["type"]), lookups);
   const skeleton = typeSymbol?.decl?.kind === "TypeDecl" ? typeSymbol.decl.methods.find((method) => method.name === methodName) : undefined;
   if (!cls || !skeleton) {
     return undefined;
@@ -3671,14 +3737,14 @@ function validModuleName(name: string): boolean {
     && !PRIMITIVE_NAMES.includes(name as (typeof PRIMITIVE_NAMES)[number]);
 }
 
-function canRenameTo(index: WorkspaceIndex, symbol: VelaSymbol, newName: string): boolean {
+function canRenameTo(index: WorkspaceIndex, symbol: VelaSymbol, newName: string, lookups: RequestLookups): boolean {
   if (symbol.name === newName) {
     return true;
   }
-  return renameSymbolsForSymbol(index, symbol).every((target) => canRenameSingleSymbolTo(index, target, newName));
+  return renameSymbolsForSymbol(index, symbol, lookups).every((target) => canRenameSingleSymbolTo(index, target, newName, lookups));
 }
 
-function canRenameSingleSymbolTo(index: WorkspaceIndex, symbol: VelaSymbol, newName: string): boolean {
+function canRenameSingleSymbolTo(index: WorkspaceIndex, symbol: VelaSymbol, newName: string, lookups: RequestLookups): boolean {
   if (!canRenameFlatAssemblyTo(index, symbol, newName)) {
     return false;
   }
@@ -3686,7 +3752,7 @@ function canRenameSingleSymbolTo(index: WorkspaceIndex, symbol: VelaSymbol, newN
     return canRenameTopLevelTo(index, symbol, newName);
   }
   if (symbol.kind === "field" || symbol.kind === "method") {
-    return canRenameMemberTo(index, symbol, newName);
+    return canRenameMemberTo(index, symbol, newName, lookups);
   }
   if (symbol.kind === "local" || symbol.kind === "param") {
     return canRenameLocalTo(index, symbol, newName);
@@ -3694,52 +3760,52 @@ function canRenameSingleSymbolTo(index: WorkspaceIndex, symbol: VelaSymbol, newN
   return true;
 }
 
-function renameSymbolsForSymbol(index: WorkspaceIndex, symbol: VelaSymbol): VelaSymbol[] {
+function renameSymbolsForSymbol(index: WorkspaceIndex, symbol: VelaSymbol, lookups: RequestLookups): VelaSymbol[] {
   if (symbol.kind !== "method" || !symbol.className) {
     return [symbol];
   }
   const ownerType = typeSymbolForMethodOwner(index, symbol);
   if (ownerType) {
-    return skeletonMethodRenameSymbols(index, ownerType, symbol.name);
+    return skeletonMethodRenameSymbols(index, ownerType, symbol.name, lookups);
   }
   const ownerClass = classSymbolForMemberSymbol(index, symbol);
-  const parent = ownerClass ? parentSymbolFor(index, ownerClass) : undefined;
+  const parent = ownerClass ? parentSymbolFor(index, ownerClass, lookups) : undefined;
   if (parent?.kind === "type" && parent.decl?.kind === "TypeDecl" && parent.decl.methods.some((method) => method.name === symbol.name)) {
-    return skeletonMethodRenameSymbols(index, parent, symbol.name);
+    return skeletonMethodRenameSymbols(index, parent, symbol.name, lookups);
   }
-  return ownerClass ? overrideFamilySymbols(index, ownerClass, symbol.name) : [symbol];
+  return ownerClass ? overrideFamilySymbols(index, ownerClass, symbol.name, lookups) : [symbol];
 }
 
 /**
  * The compiler matches overrides by name along the class chain (inheritance.py), so renaming one
  * member must rename the topmost declaring ancestor and every same-named method below it.
  */
-function overrideFamilySymbols(index: WorkspaceIndex, ownerClass: VelaSymbol, methodName: string): VelaSymbol[] {
+function overrideFamilySymbols(index: WorkspaceIndex, ownerClass: VelaSymbol, methodName: string, lookups: RequestLookups): VelaSymbol[] {
   const declaredBy = (cls: VelaSymbol) => index.allSymbols().find((candidate) =>
     candidate.kind === "method"
     && candidate.className === cls.name
     && candidate.uri === cls.uri
     && candidate.moduleName === cls.moduleName
     && candidate.name === methodName);
-  const root = classHierarchySymbolsForSymbol(index, ownerClass).filter((cls) => declaredBy(cls)).at(-1) ?? ownerClass;
-  return uniqueSymbols([root, ...descendantClassSymbols(index, root)].flatMap((cls) => {
+  const root = classHierarchySymbolsForSymbol(index, ownerClass, lookups).filter((cls) => declaredBy(cls)).at(-1) ?? ownerClass;
+  return uniqueSymbols([root, ...descendantClassSymbols(index, root, lookups)].flatMap((cls) => {
     const method = declaredBy(cls);
     return method ? [method] : [];
   }));
 }
 
 /** Every symbol a rename would edit must live in a writable workspace file, as for stdlib symbols. */
-function renameFamilyEditable(index: WorkspaceIndex, symbol: VelaSymbol): boolean {
-  const family = renameSymbolsForSymbol(index, symbol);
+function renameFamilyEditable(index: WorkspaceIndex, symbol: VelaSymbol, lookups: RequestLookups): boolean {
+  const family = renameSymbolsForSymbol(index, symbol, lookups);
   return family.length === 1 || family.every((member) => !member.defaultLibrary && !member.generated && index.isEditableUri(member.uri));
 }
 
-function skeletonMethodRenameSymbols(index: WorkspaceIndex, typeSymbol: VelaSymbol, methodName: string): VelaSymbol[] {
+function skeletonMethodRenameSymbols(index: WorkspaceIndex, typeSymbol: VelaSymbol, methodName: string, lookups: RequestLookups): VelaSymbol[] {
   return uniqueSymbols([
     ...index.allSymbols().filter((symbol) => symbol.kind === "method" && symbol.className === typeSymbol.name && symbol.uri === typeSymbol.uri && symbol.name === methodName),
     ...index.allSymbols()
-      .filter((symbol) => symbol.kind === "class" && parentIsSymbol(index, symbol, typeSymbol))
-      .flatMap((cls) => methodSymbolsForClassSymbol(index, cls).filter((symbol) => symbol.name === methodName)),
+      .filter((symbol) => symbol.kind === "class" && parentIsSymbol(index, symbol, typeSymbol, lookups))
+      .flatMap((cls) => methodSymbolsForClassSymbol(index, cls, lookups).filter((symbol) => symbol.name === methodName)),
   ]);
 }
 
@@ -3878,7 +3944,7 @@ function canRenameTopLevelTo(index: WorkspaceIndex, symbol: VelaSymbol, newName:
   );
 }
 
-function canRenameMemberTo(index: WorkspaceIndex, symbol: VelaSymbol, newName: string): boolean {
+function canRenameMemberTo(index: WorkspaceIndex, symbol: VelaSymbol, newName: string, lookups: RequestLookups): boolean {
   const directCollision = index.allSymbols().some((candidate) =>
     candidate.id !== symbol.id
     && candidate.kind === symbol.kind
@@ -3891,12 +3957,12 @@ function canRenameMemberTo(index: WorkspaceIndex, symbol: VelaSymbol, newName: s
     return false;
   }
   if (symbol.kind === "field") {
-    return canRenameFieldTo(index, symbol, newName);
+    return canRenameFieldTo(index, symbol, newName, lookups);
   }
   return true;
 }
 
-function canRenameFieldTo(index: WorkspaceIndex, symbol: VelaSymbol, newName: string): boolean {
+function canRenameFieldTo(index: WorkspaceIndex, symbol: VelaSymbol, newName: string, lookups: RequestLookups): boolean {
   if (!symbol.className) {
     return true;
   }
@@ -3905,8 +3971,8 @@ function canRenameFieldTo(index: WorkspaceIndex, symbol: VelaSymbol, newName: st
     return true;
   }
   const relatedClasses = [
-    ...classHierarchySymbolsForSymbol(index, ownerClass).filter((candidate) => candidate.id !== ownerClass.id),
-    ...descendantClassSymbols(index, ownerClass),
+    ...classHierarchySymbolsForSymbol(index, ownerClass, lookups).filter((candidate) => candidate.id !== ownerClass.id),
+    ...descendantClassSymbols(index, ownerClass, lookups),
   ];
   return !relatedClasses.some((cls) => index.allSymbols().some((candidate) =>
     candidate.kind === "field"
@@ -3944,11 +4010,11 @@ function taggedFieldRenameEdit(index: WorkspaceIndex, symbol: VelaSymbol, newNam
   return Object.keys(changes).length > 0 ? { changes } : undefined;
 }
 
-function generatedAccessorRenameEdit(index: WorkspaceIndex, symbol: VelaSymbol, newAccessorName: string): WorkspaceEdit | undefined {
+function generatedAccessorRenameEdit(index: WorkspaceIndex, symbol: VelaSymbol, newAccessorName: string, lookups: RequestLookups): WorkspaceEdit | undefined {
   const field = fieldSymbolForGeneratedAccessor(index, symbol);
   const prefix = generatedAccessorPrefix(symbol.name);
   const newFieldName = prefix ? fieldNameFromAccessorName(prefix, newAccessorName) : undefined;
-  if (!field || !newFieldName || !validIdentifier(newFieldName) || !canRenameTo(index, field, newFieldName)) {
+  if (!field || !newFieldName || !validIdentifier(newFieldName) || !canRenameTo(index, field, newFieldName, lookups)) {
     return undefined;
   }
   return taggedFieldRenameEdit(index, field, newFieldName);
@@ -4052,9 +4118,9 @@ function fieldAccessorName(prefix: "Get" | "Set", fieldName: string): string {
   return `${prefix}${fieldName.charAt(0).toUpperCase()}${fieldName.slice(1)}`;
 }
 
-function descendantClassSymbols(index: WorkspaceIndex, classSymbol: VelaSymbol): VelaSymbol[] {
+function descendantClassSymbols(index: WorkspaceIndex, classSymbol: VelaSymbol, lookups: RequestLookups): VelaSymbol[] {
   const result: VelaSymbol[] = [];
-  const queue = index.allSymbols().filter((symbol) => symbol.kind === "class" && parentIsSymbol(index, symbol, classSymbol));
+  const queue = index.allSymbols().filter((symbol) => symbol.kind === "class" && parentIsSymbol(index, symbol, classSymbol, lookups));
   const seen = new Set<string>();
   while (queue.length > 0) {
     const current = queue.shift()!;
@@ -4063,7 +4129,7 @@ function descendantClassSymbols(index: WorkspaceIndex, classSymbol: VelaSymbol):
     }
     seen.add(current.id);
     result.push(current);
-    queue.push(...index.allSymbols().filter((symbol) => symbol.kind === "class" && parentIsSymbol(index, symbol, current)));
+    queue.push(...index.allSymbols().filter((symbol) => symbol.kind === "class" && parentIsSymbol(index, symbol, current, lookups)));
   }
   return result;
 }
@@ -4409,21 +4475,21 @@ function matchingCloseParenOffset(tokens: Token[], openOffset: number): number |
   return undefined;
 }
 
-function signatureForCall(index: WorkspaceIndex, state: FileState, call: CallableNode, cache?: VisibleTopLevelCache) {
+function signatureForCall(index: WorkspaceIndex, state: FileState, call: CallableNode, lookups: RequestLookups) {
   let symbol: VelaSymbol | undefined;
   if (call.kind === "CallExpr") {
     const callee = call.callee;
     if (callee.kind === "IdentifierExpr") {
-      symbol = visibleTopLevelSymbolByName(index, state, moduleAtOffset(state, call.range.start.offset), callee.name, new Set(["function"]), cache);
+      symbol = visibleTopLevelSymbolByName(index, state, moduleAtOffset(state, call.range.start.offset), callee.name, new Set(["function"]), lookups);
     }
   } else if (call.kind === "MethodCallExpr") {
-    symbol = methodSymbolForCall(index, state, call);
+    symbol = methodSymbolForCall(index, state, call, lookups);
   } else if (call.kind === "InitExpr") {
-    const cls = visibleClassSymbolForInit(index, state, call, cache);
+    const cls = visibleClassSymbolForInit(index, state, call, lookups);
     if (!cls) {
       return undefined;
     }
-    const onAlloc = visibleOnAllocSymbolForInit(index, state, call, cache);
+    const onAlloc = visibleOnAllocSymbolForInit(index, state, call, lookups);
     const params = (onAlloc?.params ?? []).map((param) => ({
       ...param,
       detail: `${param.name}: ${sourceTypeToString(param.type, param.declaredType)}`,
@@ -4467,21 +4533,21 @@ function signatureForDeclaration(decl: FunctionDeclNode) {
   );
 }
 
-function methodSymbolForCall(index: WorkspaceIndex, state: FileState, call: MethodCallExprNode): VelaSymbol | undefined {
+function methodSymbolForCall(index: WorkspaceIndex, state: FileState, call: MethodCallExprNode, lookups: RequestLookups): VelaSymbol | undefined {
   const receiverType = call.obj.inferredType;
   const actual = receiverType?.kind === "ptr" ? receiverType.inner : receiverType;
   if (!actual || actual.kind !== "class") {
     return undefined;
   }
-  const classSymbol = classSymbolForResolvedType(index, state, actual, call.methodRange.start.offset);
-  return (classSymbol ? methodSymbolsForClassSymbol(index, classSymbol) : methodSymbolsForClass(index, actual.name))
+  const classSymbol = classSymbolForResolvedType(index, state, actual, call.methodRange.start.offset, lookups);
+  return (classSymbol ? methodSymbolsForClassSymbol(index, classSymbol, lookups) : methodSymbolsForClass(index, actual.name, lookups))
     .find((method) => method.name === call.method);
 }
 
-function classSymbolForResolvedType(index: WorkspaceIndex, state: FileState, type: Extract<VelaType, { kind: "class" }>, offset: number): VelaSymbol | undefined {
-  const resolved = state.analysis.symbols.find((symbol) => symbol.kind === "class" && symbol.type === type);
+function classSymbolForResolvedType(index: WorkspaceIndex, state: FileState, type: Extract<VelaType, { kind: "class" }>, offset: number, lookups: RequestLookups): VelaSymbol | undefined {
+  const resolved = lookups.classSymbolsByType(state).get(type);
   return resolved ? index.symbolById(resolved.id) ?? resolved
-    : classSymbolVisibleAtOffset(index, state, type.name, offset);
+    : classSymbolVisibleAtOffset(index, state, type.name, offset, lookups);
 }
 
 type SignatureParam = { name: string; type?: VelaType; detail?: string };
@@ -4592,10 +4658,6 @@ function activeParameterForCall(
   return boundedActiveParameter(params, tokens, startOffset, offset);
 }
 
-function callNodes(node: BaseNode): (CallExprNode | MethodCallExprNode)[] {
-  return allNodes(node).filter((item): item is CallExprNode | MethodCallExprNode => item.kind === "CallExpr" || item.kind === "MethodCallExpr");
-}
-
 function callableNodes(node: BaseNode): CallableNode[] {
   return allNodes(node).filter((item): item is CallableNode =>
     item.kind === "CallExpr"
@@ -4627,17 +4689,21 @@ function innermostNodeAt<T extends BaseNode>(node: BaseNode, offset: number, kin
     .sort((left, right) => (left.range.end.offset - left.range.start.offset) - (right.range.end.offset - right.range.start.offset))[0];
 }
 
-function allNodes(root: BaseNode): BaseNode[] {
+/** Pre-order AST nodes; `enter` prunes every node it rejects together with its subtree. */
+function allNodes(root: BaseNode, enter?: (node: BaseNode) => boolean): BaseNode[] {
   const result: BaseNode[] = [];
-  collectNodes(root, result);
+  collectNodes(root, result, enter);
   return result;
 }
 
 // Pre-order walk into one accumulator; callers rely on this exact visit order.
-function collectNodes(node: BaseNode, result: BaseNode[]): void {
+function collectNodes(node: BaseNode, result: BaseNode[], enter: ((node: BaseNode) => boolean) | undefined): void {
+  if (enter && !enter(node)) {
+    return;
+  }
   result.push(node);
   const visit = (child: BaseNode | undefined) => {
-    if (child) collectNodes(child, result);
+    if (child) collectNodes(child, result, enter);
   };
   const visitMany = (children: BaseNode[] | undefined) => children?.forEach(visit);
   switch (node.kind) {

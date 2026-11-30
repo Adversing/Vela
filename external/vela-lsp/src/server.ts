@@ -812,7 +812,7 @@ connection.languages.inlayHint.on((params, token) => {
   return safeResult("textDocument/inlayHint", [], () => {
     flushPendingDocumentAnalysis(params.textDocument.uri, false);
     const state = index.get(params.textDocument.uri);
-    return !state || token.isCancellationRequested ? [] : inlayHints(index, state).filter((hint) => rangeContains(params.range, hint.position));
+    return !state || token.isCancellationRequested ? [] : inlayHints(index, state, params.range);
   });
 });
 
@@ -1725,16 +1725,6 @@ async function createProgress(title: string): Promise<WorkDoneProgressReporter |
   } catch {
     return undefined;
   }
-}
-
-function rangeContains(range: Range, position: { line: number; character: number }): boolean {
-  if (position.line < range.start.line || position.line > range.end.line) {
-    return false;
-  }
-  if (position.line === range.start.line && position.character < range.start.character) {
-    return false;
-  }
-  return !(position.line === range.end.line && position.character >= range.end.character);
 }
 
 function stringSetting(value: unknown, key: string, warnings: string[]): string | undefined {

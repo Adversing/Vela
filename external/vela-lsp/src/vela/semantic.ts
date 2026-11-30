@@ -103,6 +103,11 @@ interface IncludedEntry {
   range: VelaRange;
 }
 
+/** Lookup key of class members with this kind, owner class name and member name. */
+function memberKey(kind: "method" | "field", className: string, name: string): string {
+  return JSON.stringify([kind, className, name]);
+}
+
 export function analyzeVela(parse: ParseResult, env: SemanticEnvironment): AnalysisResult {
   return new Analyzer(parse, env).analyze();
 }
@@ -110,6 +115,12 @@ export function analyzeVela(parse: ParseResult, env: SemanticEnvironment): Analy
 class Analyzer {
   private readonly diagnostics: VelaDiagnostic[] = [];
   private readonly symbols: VelaSymbol[] = [];
+  /** Ids in `symbols`, for constant-time duplicate checks. */
+  private readonly symbolIds = new Set<string>();
+  /** Methods and fields in `symbols` order, keyed by `memberKey` (kind, class name, member name). */
+  private readonly membersByKey = new Map<string, VelaSymbol[]>();
+  /** First class symbol in `symbols` order declared by each class declaration. */
+  private readonly classSymbolsByDecl = new Map<ClassDeclNode, VelaSymbol>();
   private readonly references: VelaReference[] = [];
   private readonly referenceKeys = new Set<string>();
   private readonly expressionTypes: { range: VelaRange; type: VelaType }[] = [];
@@ -2478,7 +2489,20 @@ class Analyzer {
   }
 
   private classSymbolForDecl(cls: ClassDeclNode): VelaSymbol | undefined {
-    return this.symbols.find((symbol) => symbol.kind === "class" && symbol.decl === cls);
+    return this.classSymbolsByDecl.get(cls);
+  }
+
+  /** First member of the class symbol's own declaration (same class name, uri and module) with this kind and name. */
+  private memberOfClassSymbol(kind: "method" | "field", classSymbol: VelaSymbol, name: string): VelaSymbol | undefined {
+    return this.membersByKey.get(memberKey(kind, classSymbol.name, name))
+      ?.find((symbol) => symbol.uri === classSymbol.uri && symbol.moduleName === classSymbol.moduleName);
+  }
+
+  /** First member of any class with this name, preferring the current module's. */
+  private memberOfClassName(kind: "method" | "field", className: string, name: string): VelaSymbol | undefined {
+    const members = this.membersByKey.get(memberKey(kind, className, name));
+    const direct = this.currentModule ? members?.find((symbol) => symbol.moduleName === this.currentModule?.name) : undefined;
+    return direct ?? members?.[0];
   }
 
   private classSymbolForType(type: VelaType): VelaSymbol | undefined {
@@ -2532,12 +2556,7 @@ class Analyzer {
       return undefined;
     }
     seen.add(classSymbol.id);
-    const direct = this.symbols.find((symbol) =>
-      symbol.kind === "method"
-      && symbol.className === classSymbol.name
-      && symbol.uri === classSymbol.uri
-      && symbol.moduleName === classSymbol.moduleName
-      && symbol.name === methodName);
+    const direct = this.memberOfClassSymbol("method", classSymbol, methodName);
     if (direct) {
       return direct;
     }
@@ -2549,12 +2568,7 @@ class Analyzer {
   }
 
   private directLifecycleSymbolForClassSymbol(classSymbol: VelaSymbol, lifecycleName: "OnAlloc" | "OnFree"): VelaSymbol | undefined {
-    return this.symbols.find((symbol) =>
-      symbol.kind === "method"
-      && symbol.className === classSymbol.name
-      && symbol.uri === classSymbol.uri
-      && symbol.moduleName === classSymbol.moduleName
-      && symbol.name === lifecycleName);
+    return this.memberOfClassSymbol("method", classSymbol, lifecycleName);
   }
 
   private symbolForClassFieldSymbol(classSymbol: VelaSymbol, fieldName: string, seen: Set<string> = new Set()): VelaSymbol | undefined {
@@ -2562,12 +2576,7 @@ class Analyzer {
       return undefined;
     }
     seen.add(classSymbol.id);
-    const direct = this.symbols.find((symbol) =>
-      symbol.kind === "field"
-      && symbol.className === classSymbol.name
-      && symbol.uri === classSymbol.uri
-      && symbol.moduleName === classSymbol.moduleName
-      && symbol.name === fieldName);
+    const direct = this.memberOfClassSymbol("field", classSymbol, fieldName);
     if (direct) {
       return direct;
     }
@@ -2648,10 +2657,7 @@ class Analyzer {
   }
 
   private symbolForClassMethod(className: string, methodName: string, seen: Set<string> = new Set()): VelaSymbol | undefined {
-    const direct = this.currentModule
-      ? this.symbols.find((symbol) => symbol.kind === "method" && symbol.className === className && symbol.name === methodName && symbol.moduleName === this.currentModule?.name)
-      : undefined;
-    const fallback = direct ?? this.symbols.find((symbol) => symbol.kind === "method" && symbol.className === className && symbol.name === methodName);
+    const fallback = this.memberOfClassName("method", className, methodName);
     if (fallback) {
       return fallback;
     }
@@ -2672,10 +2678,7 @@ class Analyzer {
   }
 
   private symbolForClassField(className: string, fieldName: string, seen: Set<string> = new Set()): VelaSymbol | undefined {
-    const direct = this.currentModule
-      ? this.symbols.find((symbol) => symbol.kind === "field" && symbol.className === className && symbol.name === fieldName && symbol.moduleName === this.currentModule?.name)
-      : undefined;
-    const fallback = direct ?? this.symbols.find((symbol) => symbol.kind === "field" && symbol.className === className && symbol.name === fieldName);
+    const fallback = this.memberOfClassName("field", className, fieldName);
     if (fallback) {
       return fallback;
     }
@@ -2730,8 +2733,17 @@ class Analyzer {
       : decl?.kind === "ParamDecl" || decl?.kind === "VarDecl" ? decl.typeExpr
       : decl?.kind === "AliasDecl" ? decl.targetType : symbol.declaredType;
     symbol.documentation = sourceDocumentationForSymbol(symbol);
-    if (!this.symbols.some((existing) => existing.id === symbol.id)) {
+    if (!this.symbolIds.has(symbol.id)) {
+      this.symbolIds.add(symbol.id);
       this.symbols.push(symbol);
+      if ((symbol.kind === "method" || symbol.kind === "field") && symbol.className !== undefined) {
+        const key = memberKey(symbol.kind, symbol.className, symbol.name);
+        const members = this.membersByKey.get(key);
+        if (members) members.push(symbol);
+        else this.membersByKey.set(key, [symbol]);
+      } else if (symbol.kind === "class" && decl?.kind === "ClassDecl" && !this.classSymbolsByDecl.has(decl)) {
+        this.classSymbolsByDecl.set(decl, symbol);
+      }
     }
     return symbol;
   }

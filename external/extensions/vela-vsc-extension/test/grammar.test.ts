@@ -410,7 +410,7 @@ describe("Vela TextMate grammar", () => {
   });
 
   // PROMPT 3.2C: scopes the semantic tokens no longer override must come from the grammar itself.
-  it("scopes static tags, generic arguments, base classes, declaration types, member calls and ASM body bindings", () => {
+  it("scopes static tags, generic arguments, base classes, declaration types, member calls and ASM bindings only in ASM(...)", () => {
     const tokens = tokenize([
       "module demo {",
       "    import stdlib::types::{int, bool};",
@@ -468,13 +468,16 @@ describe("Vela TextMate grammar", () => {
     // C.5
     expectTokenOnLine(tokens, "Area", "entity.name.function.member.vela", "I16 total = s.Area()");
     expectTokenOnLine(tokens, "Area", "entity.name.function.member.vela", "ret h.Area()");
-    // C.6
-    expectTokenOnLine(tokens, "in", "entity.other.attribute-name.vela", "[[in]] R0 = total;");
-    expectTokenOnLine(tokens, "[[", "punctuation.definition.attribute.begin.vela", "[[in]] R0 = total;");
-    expectTokenOnLine(tokens, "]]", "punctuation.definition.attribute.end.vela", "[[in]] R0 = total;");
-    expectTokenOnLine(tokens, "total", "variable.other.readwrite.vela", "[[in]] R0 = total;");
-    expectTokenOnLine(tokens, "R0", "variable.language.register.vela.asm", "[[in]] R0 = total;");
+    // C.6: the binding list of ASM(...) keeps its attribute, register and variable scopes.
+    expectTokenOnLine(tokens, "in", "entity.other.attribute-name.vela", "ASM([[in]] R1 = total;)");
+    expectTokenOnLine(tokens, "[[", "punctuation.definition.attribute.begin.vela", "ASM([[in]] R1 = total;)");
+    expectTokenOnLine(tokens, "]]", "punctuation.definition.attribute.end.vela", "ASM([[in]] R1 = total;)");
+    expectTokenOnLine(tokens, "R1", "variable.language.register.vela.asm", "ASM([[in]] R1 = total;)");
     expectTokenOnLine(tokens, "total", "variable.other.readwrite.vela", "ASM([[in]] R1 = total;)");
+    // PROMPT 3.1: the body is raw DE1 assembly, so `[[in]]` written there is not a binding.
+    expectNoToken(tokens, "in", "entity.other.attribute-name.vela", "    [[in]] R0 = total;");
+    expectNoScopeForLine(tokens, "    [[in]] R0 = total;", "meta.attribute.vela");
+    expectNoScopeForLine(tokens, "    [[in]] R0 = total;", "punctuation.definition.attribute");
     expectTokenOnLine(tokens, "LSL", "keyword.mnemonic.vela.asm", "LSL R1, R0, #2");
   });
 

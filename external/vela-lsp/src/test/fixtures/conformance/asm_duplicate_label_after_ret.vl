@@ -1,0 +1,9 @@
+module app {
+    I16 main() {
+        ret 0;
+        ASM() {
+        x:
+        x:
+        }
+    }
+}

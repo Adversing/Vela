@@ -18,24 +18,26 @@ to find each API; it does not duplicate method prototypes.
 
 ## Importing modules
 
-Imports add a module's public declarations to the current Vela module:
+`Bool`, `true`, `false`, `Int`, `Char`, `Float`, `String`, `Array`, `Matrix`,
+`NULL` and `Storeable` form the prelude: every module can use them without an
+import, and their modules are loaded only when used. Other modules are reached
+with a path, either written in place or imported:
 
 ```vl
 module app {
-    import stdlib::{math};
-    import stdlib::types::{bool};
+    import stdlib::math::{InRange};
 
     I16 main() {
         Bool inside = InRange(12, 0, 10);
-        I16 result = inside.ToInt();
+        I16 result = inside.ToInt() + stdlib::math::Abs(-2);
         ret result;
     }
 }
 ```
 
-Import only the modules used by the source file. `Storeable` is also supplied
-automatically as the implicit base of a parentless class when required by the
-compiler.
+`import stdlib::{math};` brings only the module name (`math::Abs(-5)`);
+`import stdlib::math::*;` brings all its elements. `Storeable` is also the
+implicit base of every class.
 
 ## Module index
 

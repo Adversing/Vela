@@ -99,8 +99,12 @@ class IRInstr:
     label: str | None = None
     # for ASM_INLINE: raw assembly lines
     asm_lines: list[str] = field(default_factory=list)
+    # for ASM_INLINE: Vela names used by the block -> their full path identities
+    asm_names: dict[str, str] = field(default_factory=dict)
     # for CALL: number of arguments
     arg_count: int = 0
+    # for VCALL: static class or type of the receiver; its dynamic class is a subtype
+    receiver_class: str | None = None
     # for type info
     type_size: int = 2  # 1 = byte, 2 = word
 

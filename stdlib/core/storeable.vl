@@ -32,7 +32,7 @@ module storeable {
     }
     ```
     */
-    class Storeable {
+    [[visible]] class Storeable {
         /*@docs
         Performs the default zero-argument object initialization.
 
@@ -41,18 +41,15 @@ module storeable {
         OnAlloc() {}
 
         /*@docs
-        Releases the current object's heap allocation.
+        Ends the `OnFree` chain; this root hook has no side effects.
 
-        `Free` resolves this hook for classes that do not provide their own
-        non-empty `OnFree` implementation. A heap object reference is invalid
-        once the hook returns. `Free` skips lifecycle hooks entirely for static
-        object storage, including the canonical `true` and `false` objects;
-        freeing those objects is a safe no-op.
+        `Free` calls the object's `OnFree` through its vtable and then releases
+        the heap allocation itself; no `OnFree` hook deallocates. Classes that do
+        not declare `OnFree` use their parent's. `Free` skips lifecycle hooks
+        entirely for static object storage, including the canonical `true` and
+        `false` objects; freeing those objects is a safe no-op.
         */
-        OnFree {
-            Ptr<U0> raw = Cast<Ptr<U0>>(self);
-            Free(raw);
-        }
+        OnFree {}
 
         /*@docs
         Returns the current object's instance size in bytes as an `I16`.
@@ -61,7 +58,7 @@ module storeable {
         pointer plus inherited and locally declared fields. It does not include
         the heap allocator's block header.
         */
-        I16 GetSize() {
+        [[visible]] I16 GetSize() {
             I16 result = 0;
             ASM(
                 [[in]] R0 = self;
@@ -79,7 +76,7 @@ module storeable {
         The object is not copied or modified. Cast the value explicitly before
         using it as a pointer.
         */
-        I16 Pointer() {
+        [[visible]] I16 Pointer() {
             I16 result = 0;
             ASM(
                 [[in]] R0 = self;
@@ -96,7 +93,7 @@ module storeable {
         does not allocate, create, or copy another object, and it does not
         modify the current instance.
         */
-        I16 Reference() {
+        [[visible]] I16 Reference() {
             I16 result = 0;
             ASM(
                 [[in]] R0 = self;

@@ -120,7 +120,7 @@ def test_pointer_depth_preserves_alias_provenance(spelling, depth):
         assert isinstance(actual, PtrType_)
         actual = actual.inner
     assert isinstance(actual, ClassType)
-    assert actual.name == "Box"
+    assert actual.name == "app::Box"
 
 
 @pytest.mark.parametrize("expected, actual", [
@@ -188,18 +188,22 @@ def test_override_and_skeleton_accept_documented_class_reference_shorthand():
     """)
 
 
-@pytest.mark.parametrize("expected, actual", [("Base", "Child"), ("Child", "Base")])
-def test_inheritance_still_requires_explicit_cast(expected, actual):
-    with pytest.raises(SemanticError, match=f"expects {expected}, got {actual}"):
-        _check(f"""
-            class Base {{}} class Child : Base {{}}
-            U0 Take({expected} p) {{}}
-            I16 main() {{ {actual} value = null; Take(value); ret 0; }}
+def test_inheritance_upcasts_implicitly_and_still_requires_cast_to_downcast():
+    _check("""
+        class Base {} class Child : Base {}
+        U0 Take(Base p) {}
+        I16 main() { Child value = null; Take(value); ret 0; }
+    """)
+    with pytest.raises(SemanticError, match="expects Child, got Base"):
+        _check("""
+            class Base {} class Child : Base {}
+            U0 Take(Child p) {}
+            I16 main() { Base value = null; Take(value); ret 0; }
         """)
 
 
 def test_raw_class_layout_is_not_an_object_reference_argument():
-    with pytest.raises(SemanticError, match="argument 1 of Read expects Box, got Box class value"):
+    with pytest.raises(SemanticError, match="a Box object cannot be used as a value; objects are used by reference"):
         _check("""
             class Box { I16 value; }
             I16 Read(Box p) { ret p.value; }
@@ -229,22 +233,23 @@ def _private_modules(root: Path) -> None:
     package.mkdir()
     (package / "hidden.vl").write_text("""
         module hidden {
-            class Item { I16 value; OnAlloc(I16 v) { value = v; } }
-            alias Private <- Item;
+            [[visible]] class Item { [[visible]] I16 value; OnAlloc(I16 v) { value = v; } }
+            [[visible]] alias Private <- Item;
         }
     """, encoding="utf-8")
     (package / "api.vl").write_text("""
         module api {
-            import lib::{hidden};
-            type Mirror { skeleton Private Echo(Private value); }
-            class Api {
-                Private item;
+            import lib::hidden::{Item, Private};
+            [[visible]] type Mirror { skeleton Private Echo(Private value); }
+            [[visible]] class Api {
+                [[visible]] Private item;
                 OnAlloc(Private value) { item = value; }
-                Private Echo(Private value) { ret value; }
-                Private Get() { ret item; }
-                I16 Read() { ret item.value; }
+                [[visible]] Private Echo(Private value) { ret value; }
+                [[visible]] U0 Store(Private value) { item = value; }
+                [[visible]] Private Get() { ret item; }
+                [[visible]] I16 Read() { ret item.value; }
             }
-            Api Make() { ret Init<Api>(value: Init<Item>(v: 41)); }
+            [[visible]] Api Make() { ret Init<Api>(value: Init<Item>(v: 41)); }
         }
     """, encoding="utf-8")
 
@@ -253,12 +258,12 @@ def _private_modules(root: Path) -> None:
     "Api api = Init<Api>(value: null);",
     "Api api = Make(); api.Echo(api.Get());",
     "Api api = Make(); api.item = api.Get();",
-    "Api api = Make(); {api, api}.Echo(api.Get());",
+    "Api api = Make(); {api, api}.Store(api.Get());",
     "Api api = Make(); api.item.value = 9;",
 ])
 def test_imported_member_types_resolve_in_declaring_module(tmp_path, context):
     _private_modules(tmp_path)
-    _check(f"import lib::{{api}}; I16 main() {{ {context} ret 0; }}", root=tmp_path)
+    _check(f"import lib::api::{{Api, Make}}; I16 main() {{ {context} ret 0; }}", root=tmp_path)
 
 
 def test_imported_private_type_is_not_leaked_to_consumer(tmp_path):
@@ -270,34 +275,36 @@ def test_imported_private_type_is_not_leaked_to_consumer(tmp_path):
 def test_imported_override_reuses_private_parent_signature(tmp_path):
     _private_modules(tmp_path)
     _check("""
-        import lib::{api};
+        import lib::api::{Api};
         class Child : Api { I16 Read() { ret item.value; } }
-        I16 main() { Child value = Init<Child>(); ret 0; }
+        I16 main() { Child value = Init<Child>(value: null); ret 0; }
     """, root=tmp_path)
 
 
 def test_imported_class_and_skeleton_overrides_use_nominal_declaration_types(tmp_path):
     _private_modules(tmp_path)
     _check("""
-        import lib::{api, hidden};
+        import lib::{api::{Api, Mirror}, hidden::{Item}};
         class Child : Api { Item Echo(Item value) { ret value; } }
         class Implementation : Mirror { Item Echo(Item value) { ret value; } }
-        I16 main() { Child child = Init<Child>(); child.Echo(null); ret 0; }
+        I16 main() { Child child = Init<Child>(value: null); child.Echo(null); ret 0; }
     """, root=tmp_path)
 
 
 def test_imported_alias_diagnostic_preserves_declaration_spelling(tmp_path):
     _private_modules(tmp_path)
     with pytest.raises(SemanticError, match="expects Private, got I16"):
-        _check("import lib::{api}; I16 main() { Api api = null; api.Echo(7); ret 0; }", root=tmp_path)
+        _check("import lib::api::{Api}; I16 main() { Api api = null; api.Echo(7); ret 0; }", root=tmp_path)
 
 
 def test_duplicate_class_names_remain_errors_with_nominal_identity():
     with pytest.raises(SemanticError, match="duplicate top-level declaration 'Box'"):
         _check("class Box {} class Box {}")
+    # Same names in different modules are distinct entities (full path identity).
     program = Parser(Lexer("module one { class Box {} } module two { class Box {} }").tokenize()).parse()
-    with pytest.raises(SemanticError, match="conflicts with included class 'Box'"):
-        TypeChecker().check(program)
+    checker = TypeChecker()
+    checker.check(program)
+    assert {"one::Box", "two::Box"} <= set(checker.class_types)
 
 
 @pytest.mark.parametrize("body, missing", [
@@ -337,9 +344,9 @@ def test_type_resolution_cache_is_owned_by_the_checker():
     first, second = TypeChecker(), TypeChecker()
     first.check(program)
     second.check(program)
-    assert first.class_types["Box"] is not second.class_types["Box"]
-    assert first.globals[0][1].inner is first.class_types["Box"]
-    assert second.globals[0][1].inner is second.class_types["Box"]
+    assert first.class_types["app::Box"] is not second.class_types["app::Box"]
+    assert first.globals[0][1].inner is first.class_types["app::Box"]
+    assert second.globals[0][1].inner is second.class_types["app::Box"]
 
 
 def test_constructor_argument_names_and_order_stay_checked():
@@ -372,7 +379,7 @@ def test_existing_declaration_autobox_and_boolean_safety_are_preserved():
     "Bool Get() { ret true; }",
     "I16 main() { Bool flag = true; flag = false; ret 0; }",
     "I16 main() { Bool flag = true; flag.And(1 < 2); ret 0; }",
-    "I16 main() { Bool flag = true; {flag, flag}.And(true); ret 0; }",
+    "class Sink { U0 Take(Bool p) {} } I16 main() { Sink s = Init<Sink>(); {s, s}.Take(true); ret 0; }",
     "class Holder { OnAlloc(Bool flag) {} } I16 main() { Holder holder = Init<Holder>(flag: true); ret 0; }",
 ])
 def test_source_static_bool_objects_cross_every_reference_boundary(body):
@@ -478,7 +485,7 @@ def test_imported_private_member_program_executes_on_cpu_rtl(tmp_path):
     _private_modules(tmp_path)
     assembly = compile_source("""
         module app {
-            import lib::{api};
+            import lib::api::{Api, Make};
             I16 main() {
                 Api api = Make();
                 api.Echo(api.Get()).value += 1;

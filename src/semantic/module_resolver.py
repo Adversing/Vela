@@ -9,12 +9,11 @@ from src.errors import VelaError
 
 
 class ModuleResolver:
-    """Resolves import pkg1::pkg2::{mod1, mod2} declarations.
+    """Maps import paths onto folders and files of the project and stdlib roots.
 
-    Resolution rule:
-        import stdlib::types::{int} -> <project_root>/stdlib/types/int.vl
-    Wildcard:
-        import stdlib::types::{*} -> all .vl files in <project_root>/stdlib/types/
+    ``pkg::sub::mod`` names ``<root>/pkg/sub/mod.vl``; ``pkg::sub`` alone names
+    the folder ``<root>/pkg/sub``. Paths starting with ``stdlib`` also search
+    the bundled (or configured) standard library root.
     """
 
     def __init__(
@@ -24,90 +23,75 @@ class ModuleResolver:
         project_roots: list[Path] | None = None,
     ) -> None:
         self.root = project_root
-        self.roots = list(dict.fromkeys([project_root, *(project_roots or [])]))
+        self.roots: list[Path] = list(dict.fromkeys([project_root, *(project_roots or [])]))
         self.stdlib_root = stdlib_root or Path(__file__).resolve().parents[2]
-        self._cache: dict[tuple[tuple[str, ...], str], ModuleDecl] = {}
-        self._resolving: set[tuple[tuple[str, ...], str]] = set()
+        self._cache: dict[tuple[str, ...], ModuleDecl] = {}
 
-    def _build_path(self, package: list[str], module_name: str, root: Path | None = None) -> Path:
-        base = root or self.root
-        for seg in package:
-            base = base / seg
-        return base / f"{module_name}.vl"
-
-    def _candidate_roots(self, package: list[str]) -> list[Path]:
+    def _candidate_roots(self, segments: list[str]) -> list[Path]:
         roots = list(self.roots)
-        if package and package[0] == "stdlib" and self.stdlib_root not in roots:
+        if segments and segments[0] == "stdlib" and self.stdlib_root not in roots:
             roots.append(self.stdlib_root)
         return roots
 
-    def _parse_file(self, vl_path: Path) -> ModuleDecl:
-        source = vl_path.read_text(encoding="utf-8")
-        lexer = Lexer(source, str(vl_path))
-        tokens = lexer.tokenize()
-        parser = Parser(tokens, str(vl_path))
-        program: Program = parser.parse()
-        if not program.modules:
-            raise VelaError(
-                f"imported file {vl_path} does not contain a module"
-            )
-        return program.modules[0]
+    def _file(self, segments: list[str]) -> Path | None:
+        for root in self._candidate_roots(segments):
+            path = root.joinpath(*segments[:-1], f"{segments[-1]}.vl")
+            if path.is_file():
+                return path
+        return None
 
-    def resolve(self, package: list[str], module_name: str) -> ModuleDecl:
-        """Return the parsed ``ModuleDecl`` for a specific module."""
-        key = (tuple(package), module_name)
+    def _folder(self, segments: list[str]) -> Path | None:
+        for root in self._candidate_roots(segments):
+            path = root.joinpath(*segments)
+            if path.is_dir():
+                return path
+        return None
 
+    def find(self, segments: list[str]) -> str | None:
+        """``"file"`` for a module file, ``"folder"`` for a folder, else ``None``."""
+        if self._file(segments) is not None:
+            return "file"
+        if self._folder(segments) is not None:
+            return "folder"
+        return None
+
+    def folder_modules(self, segments: list[str]) -> list[str]:
+        """Module names (file stems) of the ``.vl`` files directly in a folder."""
+        folder = self._folder(segments)
+        if folder is None:
+            raise VelaError(f"folder '{'::'.join(segments)}' not found under: {self._searched(segments)}")
+        return [path.stem for path in sorted(folder.glob("*.vl"))]
+
+    def _searched(self, segments: list[str]) -> str:
+        return ", ".join(str(root) for root in self._candidate_roots(segments))
+
+    def load(self, segments: list[str]) -> ModuleDecl:
+        """Parse the file named by ``segments``: exactly one top-level module, named like the file."""
+        key = tuple(segments)
         if key in self._cache:
             return self._cache[key]
-
-        if key in self._resolving:
-            pkg_str = "::".join(package)
+        path = self._file(segments)
+        if path is None:
             raise VelaError(
-                f"circular import detected: {pkg_str}::{module_name}"
+                f"cannot resolve import {'::'.join(segments)}: "
+                f"file not found under: {self._searched(segments)}"
             )
-
-        self._resolving.add(key)
-        try:
-            vl_path = next(
-                (path for root in self._candidate_roots(package)
-                 if (path := self._build_path(package, module_name, root)).exists()),
-                None,
-            )
-            if vl_path is None:
-                pkg_str = "::".join(package)
-                searched = ", ".join(str(root) for root in self._candidate_roots(package))
-                raise VelaError(
-                    f"cannot resolve import {pkg_str}::{module_name}: "
-                    f"file not found under: {searched}"
-                )
-
-            mod = self._parse_file(vl_path)
-            self._cache[key] = mod
-            return mod
-        finally:
-            self._resolving.discard(key)
-
-    def resolve_all(self, package: list[str]) -> list[ModuleDecl]:
-        """Wildcard import: resolve every .vl file in the package directory."""
-        base = None
-        for root in self._candidate_roots(package):
-            candidate = root
-            for seg in package:
-                candidate = candidate / seg
-            if candidate.is_dir():
-                base = candidate
-                break
-
-        if base is None:
-            pkg_str = "::".join(package)
-            searched = ", ".join(str(root) for root in self._candidate_roots(package))
+        source = path.read_text(encoding="utf-8")
+        program: Program = Parser(Lexer(source, str(path)).tokenize(), str(path)).parse()
+        if len(program.modules) != 1:
             raise VelaError(
-                f"cannot resolve wildcard import {pkg_str}::{{*}}: "
-                f"directory not found under: {searched}"
+                f"imported file {path} must declare exactly one top-level module "
+                f"named '{segments[-1]}', found {len(program.modules)}"
             )
+        module = program.modules[0]
+        if module.name != segments[-1]:
+            raise VelaError(
+                f"imported file {path} declares module '{module.name}'; "
+                f"a file's module must be named like the file ('{segments[-1]}')"
+            )
+        self._cache[key] = module
+        return module
 
-        modules: list[ModuleDecl] = []
-        for vl_file in sorted(base.glob("*.vl")):
-            mod = self.resolve(package, vl_file.stem)
-            modules.append(mod)
-        return modules
+    def resolve(self, package: list[str], module_name: str) -> ModuleDecl:
+        """The module of file ``package/module_name.vl``."""
+        return self.load([*package, module_name])

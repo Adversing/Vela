@@ -3,11 +3,11 @@ from __future__ import annotations
 from src.errors import ParseError, SourceLocation
 from src.lexer.tokens import Token, TokenKind
 from src.parser.ast_nodes import (
-    AddressOfExpr, AliasDecl, AsmBinding, AsmBlock, Assignment,
+    AddressOfExpr, AliasDecl, AsmBinding, AsmBlock, Assignment, BaseInit,
     BinaryExpr, CallExpr, CastExpr, CharLiteral,
     ClassDecl, DerefExpr, Expr, ExprStmt, FieldAccessExpr,
     FloatLiteral, ForStmt, FreeStmt, FunctionDecl, IdentifierExpr,
-    IfStmt, ImportDecl, IndexExpr, InitExpr, IntLiteral,
+    IfStmt, ImportDecl, ImportItem, IndexExpr, InitExpr, IntLiteral,
     MallocExpr, MethodCallExpr, ModuleDecl, MultiDispatchExpr,
     NamedType, NullLiteral, ParamDecl, PrintStmt, Program,
     PtrType, ReturnStmt, SizeOfExpr, Stmt, StringLiteral,
@@ -152,15 +152,16 @@ class Parser:
     def parse(self) -> Program:
         prog = Program(modules=[], location=self._loc())
         while not self._at(TokenKind.EOF):
-            prog.modules.append(self._parse_module())
+            tags = self._parse_tags() if self._at(TokenKind.TAG_OPEN) else []
+            prog.modules.append(self._parse_module(tags))
         return prog
 
-    def _parse_module(self) -> ModuleDecl:
+    def _parse_module(self, tags: list[str] | None = None) -> ModuleDecl:
         loc = self._loc()
         self._expect(TokenKind.KW_MODULE)
         name = self._expect_module_name().value
         self._expect(TokenKind.LBRACE)
-        mod = ModuleDecl(name=name, imports=[], body=[], location=loc)
+        mod = ModuleDecl(name=name, imports=[], body=[], tags=list(tags or []), location=loc)
         while not self._at(TokenKind.RBRACE, TokenKind.EOF):
             if self._at(TokenKind.KW_IMPORT):
                 mod.imports.append(self._parse_import())
@@ -172,44 +173,68 @@ class Parser:
     def _parse_import(self) -> ImportDecl:
         loc = self._loc()
         self._expect(TokenKind.KW_IMPORT)
-        # parse package path: pkg1::pkg2::...::pkgN::{modules}
-        path_segments: list[str] = [
-            self._expect_module_name("expected import package segment").value
-        ]
-        self._expect(TokenKind.DOUBLE_COLON)
-        while not self._at(TokenKind.LBRACE, TokenKind.EOF):
-            path_segments.append(
-                self._expect_module_name("expected import package segment").value
-            )
-            self._expect(TokenKind.DOUBLE_COLON)
-        self._expect(TokenKind.LBRACE)
-        modules: list[str] = []
-        if self._match(TokenKind.STAR):
-            modules.append("*")
-        else:
-            while not self._at(TokenKind.RBRACE, TokenKind.EOF):
-                modules.append(
-                    self._expect_module_name("expected imported module name").value
-                )
-                if not self._match(TokenKind.COMMA):
-                    break
-        self._expect(TokenKind.RBRACE)
+        items: list[ImportItem] = []
+        self._parse_import_tree([], items)
         self._expect(TokenKind.SEMICOLON)
-        return ImportDecl(package=path_segments, modules=modules, location=loc)
+        return ImportDecl(items=items, location=loc)
 
+    def _parse_import_tree(self, prefix: list[str], items: list[ImportItem]) -> None:
+        """import-tree: path | path :: * | path :: { import-list }"""
+        path = list(prefix)
+        while True:
+            token = self._expect_module_name("expected an import path segment")
+            path.append(token.value)
+            if not self._match(TokenKind.DOUBLE_COLON):
+                items.append(ImportItem(path=path, location=token.location))
+                return
+            if self._at(TokenKind.STAR):
+                star = self._advance()
+                items.append(ImportItem(path=path, glob=True, location=star.location))
+                return
+            if self._match(TokenKind.LBRACE):
+                self._parse_import_list(path, items)
+                return
+
+    def _parse_import_list(self, prefix: list[str], items: list[ImportItem]) -> None:
+        """import-list: import-item (, import-item)* ,?  with  import-item: import-tree | *"""
+        while True:
+            if self._at(TokenKind.STAR):
+                star = self._advance()
+                items.append(ImportItem(path=list(prefix), glob=True, location=star.location))
+            else:
+                self._parse_import_tree(prefix, items)
+            if not self._match(TokenKind.COMMA) or self._at(TokenKind.RBRACE):
+                break
+        self._expect(TokenKind.RBRACE)
+
+    def _parse_path(self, first: Token | None = None) -> Token:
+        """identifier (:: identifier)*, returned as one token spelled with `::`."""
+        token = first or self._expect(TokenKind.IDENTIFIER)
+        segments = [token.value]
+        while self._at(TokenKind.DOUBLE_COLON) and self._peek(1).kind in (
+            TokenKind.IDENTIFIER, TokenKind.NULL_LITERAL,
+        ):
+            self._advance()
+            segments.append(self._advance().value)
+        if len(segments) == 1:
+            return token
+        return Token(TokenKind.IDENTIFIER, "::".join(segments), token.location, token.span)
 
     def _parse_top_level_decl(self):
+        tags = self._parse_tags() if self._at(TokenKind.TAG_OPEN) else []
+        if self._at(TokenKind.KW_MODULE):
+            return self._parse_module(tags)
         if self._at(TokenKind.KW_ALIAS):
-            return self._parse_alias()
-        if self._at(TokenKind.KW_CLASS):
-            return self._parse_class()
-        if self._at(TokenKind.KW_TYPE):
-            return self._parse_type_decl()
-        if self._at(TokenKind.TAG_OPEN):
-            tags = self._parse_tags()
-            return self._parse_var_decl_with_tags(tags)
-        # function or global variable: starts with a type
-        return self._parse_func_or_var()
+            node = self._parse_alias()
+        elif self._at(TokenKind.KW_CLASS):
+            node = self._parse_class()
+        elif self._at(TokenKind.KW_TYPE):
+            node = self._parse_type_decl()
+        else:
+            # function or global variable: starts with a type
+            node = self._parse_func_or_var()
+        node.tags = tags
+        return node
 
     def _parse_tags(self) -> list[str]:
         self._expect(TokenKind.TAG_OPEN)
@@ -235,7 +260,7 @@ class Parser:
         name = self._expect(TokenKind.IDENTIFIER).value
         parent = None
         if self._match(TokenKind.COLON):
-            parent = self._expect(TokenKind.IDENTIFIER).value
+            parent = self._parse_path().value
         self._expect(TokenKind.LBRACE)
         cls = ClassDecl(name=name, parent=parent, fields=[], methods=[], location=loc)
         while not self._at(TokenKind.RBRACE, TokenKind.EOF):
@@ -258,6 +283,7 @@ class Parser:
                     hint="a class can define OnAlloc only once",
                 )
             cls.on_alloc = self._parse_on_alloc()
+            cls.on_alloc.tags = tags
             return
         if self._at(TokenKind.KW_ONFREE):
             if cls.on_free is not None:
@@ -269,6 +295,7 @@ class Parser:
                     hint="a class can define OnFree only once",
                 )
             cls.on_free = self._parse_on_free()
+            cls.on_free.tags = tags
             return
 
         # method or field: peek ahead to distinguish
@@ -283,6 +310,7 @@ class Parser:
                     name = self._advance().value
                     meth = self._parse_function_body(ty, name)
                     meth.location = ty.location
+                    meth.tags = tags
                     cls.methods.append(meth)
                     return
                 else:
@@ -311,8 +339,20 @@ class Parser:
         self._expect(TokenKind.LPAREN)
         params = self._parse_param_list()
         self._expect(TokenKind.RPAREN)
+        base_init = None
+        if self._at(TokenKind.COLON):
+            init_loc = self._advance().location
+            class_name = self._parse_path().value
+            base_init = BaseInit(
+                class_name=class_name,
+                kwargs=self._parse_named_args(),
+                location=init_loc,
+            )
         body = self._parse_block()
-        return FunctionDecl(return_type=NamedType(name="U0"), name="OnAlloc", params=params, body=body, location=loc)
+        return FunctionDecl(
+            return_type=NamedType(name="U0"), name="OnAlloc", params=params,
+            body=body, base_init=base_init, location=loc,
+        )
 
     def _parse_on_free(self) -> FunctionDecl:
         loc = self._loc()
@@ -328,10 +368,11 @@ class Parser:
         name = self._expect(TokenKind.IDENTIFIER).value
         parent = None
         if self._match(TokenKind.COLON):
-            parent = self._expect(TokenKind.IDENTIFIER).value
+            parent = self._parse_path().value
         self._expect(TokenKind.LBRACE)
         td = TypeDecl(name=name, parent=parent, methods=[], location=loc)
         while not self._at(TokenKind.RBRACE, TokenKind.EOF):
+            method_tags = self._parse_tags() if self._at(TokenKind.TAG_OPEN) else []
             method_loc = self._loc()
             self._expect(TokenKind.KW_SKELETON)
             ty = self._parse_type_expr()
@@ -346,6 +387,7 @@ class Parser:
                 params=params,
                 body=[],
                 is_skeleton=True,
+                tags=method_tags,
                 location=method_loc,
             )
             td.methods.append(meth)
@@ -375,16 +417,6 @@ class Parser:
             init = self._parse_expr()
         self._expect(TokenKind.SEMICOLON)
         return VarDecl(type_expr=ty, name=name, initializer=init, location=loc)
-
-    def _parse_var_decl_with_tags(self, tags: list[str]):
-        loc = self._loc()
-        ty = self._parse_type_expr()
-        name = self._expect(TokenKind.IDENTIFIER).value
-        init = None
-        if self._match(TokenKind.ASSIGN):
-            init = self._parse_expr()
-        self._expect(TokenKind.SEMICOLON)
-        return VarDecl(type_expr=ty, name=name, initializer=init, tags=tags, location=loc)
 
     def _parse_function_body(self, ret_type: TypeExpr, name: str) -> FunctionDecl:
         self._expect(TokenKind.LPAREN)
@@ -420,6 +452,8 @@ class Parser:
             self._expect(TokenKind.GT)
             return PtrType(inner=inner, location=loc)
         tok = self._advance()
+        if tok.kind in (TokenKind.IDENTIFIER, TokenKind.NULL_LITERAL) and self._at(TokenKind.DOUBLE_COLON):
+            tok = self._parse_path(tok)
         type_map = {
             TokenKind.TY_U0: "U0", TokenKind.TY_U8: "U8", TokenKind.TY_I8: "I8",
             TokenKind.TY_U16: "U16", TokenKind.TY_I16: "I16", TokenKind.TY_F16: "F16",
@@ -798,9 +832,18 @@ class Parser:
             tok = self._advance()
             return CharLiteral(value=tok.value, location=loc, span=tok.span)
 
-        if self._at(TokenKind.NULL_LITERAL):
+        if self._at(TokenKind.NULL_LITERAL) and self._peek(1).kind != TokenKind.DOUBLE_COLON:
             tok = self._advance()
             return NullLiteral(location=loc, span=tok.span)
+        if self._at(TokenKind.NULL_LITERAL):
+            # `null` is also the stdlib module name: a path that starts with it.
+            tok = self._parse_path(self._advance())
+            if self._match(TokenKind.LPAREN):
+                args = self._parse_arg_list()
+                self._expect(TokenKind.RPAREN)
+                return CallExpr(callee=IdentifierExpr(name=tok.value, location=loc, span=tok.span),
+                                args=args, location=loc, span=tok.span)
+            return IdentifierExpr(name=tok.value, location=loc, span=tok.span)
 
         # multi-dispatch: {a, b}.method(args)
         if self._at(TokenKind.LBRACE):
@@ -822,9 +865,9 @@ class Parser:
         if self._at(TokenKind.BI_CAST):
             return self._parse_cast_expr()
 
-        # Identifier or function call
+        # Identifier, qualified path, or function call
         if self._at(TokenKind.IDENTIFIER):
-            tok = self._advance()
+            tok = self._parse_path()
             if self._at(TokenKind.LPAREN):
                 self._advance()
                 args = self._parse_arg_list()
@@ -856,8 +899,11 @@ class Parser:
         loc = self._loc()
         self._expect(TokenKind.BI_INIT)
         self._expect(TokenKind.LT)
-        class_name = self._expect(TokenKind.IDENTIFIER).value
+        class_name = self._parse_path().value
         self._expect(TokenKind.GT)
+        return InitExpr(class_name=class_name, kwargs=self._parse_named_args(), location=loc)
+
+    def _parse_named_args(self) -> list[tuple[str, Expr]]:
         self._expect(TokenKind.LPAREN)
         kwargs: list[tuple[str, Expr]] = []
         while not self._at(TokenKind.RPAREN, TokenKind.EOF):
@@ -868,7 +914,7 @@ class Parser:
             if not self._match(TokenKind.COMMA):
                 break
         self._expect(TokenKind.RPAREN)
-        return InitExpr(class_name=class_name, kwargs=kwargs, location=loc)
+        return kwargs
 
     def _parse_malloc_expr(self) -> MallocExpr:
         loc = self._loc()

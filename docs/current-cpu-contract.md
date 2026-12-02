@@ -72,7 +72,7 @@ the names that first fail external assembly.
 
 | Family or syntax | Producers | Consumers and migration obligation |
 | --- | --- | --- |
-| User function `name`, class `Class_method`, OnAlloc/OnFree | `ir/builder.py::_mangle_func`, `semantic/inheritance.py::_build_vtable`, `type_checker.py::_assembly_label_declarations` | `main.py` call graph/unique-vcall resolution; inliner; devirtualizer; emitter definitions, direct calls, destructor resolution and vtable initialization. Keep semantic identity, map at emission |
+| User function `mod::name`, method `mod::Class.Method`, `mod::Class.OnAlloc`/`OnFree` (full path identities) | `type_checker.py::_declare_member`, `semantic/inheritance.py::_build_vtable` | `main.py` call graph/unique-vcall resolution; inliner; devirtualizer; emitter definitions, direct calls, destructor resolution and vtable initialization. Keep semantic identity, map at emission |
 | User global name | `type_checker.py::globals`, `memory_layout.py::_emit_globals`; builder global/address/ASM binding paths | `LOAD_GLOBAL_ADDR`, all load/store/address-of operations, inline ASM global references. Map data roles independently of registers, including globals named R0, V10, MAIN, SPACE and Unicode |
 | Boot and main-body labels | `asm_emitter.py::emit`: `main`, `__entry_main`, `__program_end` | Startup BL, final B, heap base. Only boot label is literal `main`; source calls to main target the function body, not initialization |
 | Function epilogue | `asm_emitter.py::_emit_function_body`: `name_epilogue` | Must be a private function-scoped identity, not a user-name suffix that can collide with another function |

@@ -48,9 +48,15 @@ def _check_conflict(cls_name: str, method_name: str, tag: str,
         )
 
 
+def _accessor_tags(fld: VarDecl) -> list[str]:
+    # `[[visible]]` on a field with get/set publishes the accessors, not the field.
+    return ["visible"] if "visible" in fld.tags else []
+
+
 def _make_getter(fld: VarDecl, name: str) -> FunctionDecl:
     assert fld.type_expr is not None
     return FunctionDecl(
+        tags=_accessor_tags(fld),
         return_type=fld.type_expr,
         name=name,
         params=[],
@@ -69,6 +75,7 @@ def _make_getter(fld: VarDecl, name: str) -> FunctionDecl:
 def _make_setter(fld: VarDecl, name: str) -> FunctionDecl:
     assert fld.type_expr is not None
     return FunctionDecl(
+        tags=_accessor_tags(fld),
         return_type=NamedType(name="U0"),
         name=name,
         params=[ParamDecl(type_expr=fld.type_expr, name="value")],

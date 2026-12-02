@@ -32,38 +32,38 @@ class TestTypeResolution:
         tc = check_module("I16 x = 42;")
         names = [name for name, ty, _ in tc.globals]
         types = {name: ty for name, ty, _ in tc.globals}
-        assert "x" in names
-        assert types["x"] == I16
+        assert "test::x" in names
+        assert types["test::x"] == I16
 
     def test_primitive_u8(self):
         tc = check_module("U8 flag = 0;")
         types = {name: ty for name, ty, _ in tc.globals}
-        assert "flag" in types
-        assert types["flag"] == U8
+        assert "test::flag" in types
+        assert types["test::flag"] == U8
 
     def test_primitive_f16(self):
         tc = check_module("F16 pi = 3.14;")
         types = {name: ty for name, ty, _ in tc.globals}
-        assert "pi" in types
-        assert types["pi"] == F16
+        assert "test::pi" in types
+        assert types["test::pi"] == F16
 
     def test_primitive_u16(self):
         tc = check_module("U16 big = 1000;")
         types = {name: ty for name, ty, _ in tc.globals}
-        assert "big" in types
-        assert types["big"] == U16
+        assert "test::big" in types
+        assert types["test::big"] == U16
 
     def test_global_var_registered(self):
         tc = check_module("I16 x = 10;")
         assert len(tc.globals) == 1
         name, ty, _ = tc.globals[0]
-        assert name == "x"
+        assert name == "test::x"
         assert ty == I16
 
     def test_alias_resolves_in_same_module(self):
         tc = check_module("alias Word <- I16; Word x = 7;")
         types = {name: ty for name, ty, _ in tc.globals}
-        assert types["x"] == I16
+        assert types["test::x"] == I16
 
     def test_alias_does_not_leak_between_type_checkers(self):
         check_module("alias LocalOnly <- I16; LocalOnly x = 1;")
@@ -142,10 +142,11 @@ class TestClassChecking:
                 OnFree {}
             }
         """)
-        assert "Foo" in tc.class_types
-        ct = tc.class_types["Foo"]
+        assert "test::Foo" in tc.class_types
+        ct = tc.class_types["test::Foo"]
         assert isinstance(ct, ClassType)
-        assert ct.name == "Foo"
+        assert ct.name == "test::Foo"
+        assert str(ct) == "Foo"
 
     def test_class_fields(self):
         tc = check_module("""
@@ -156,7 +157,7 @@ class TestClassChecking:
                 OnFree {}
             }
         """)
-        ct = tc.class_types["Pair"]
+        ct = tc.class_types["test::Pair"]
         field_names = [f[0] for f in ct.fields]
         assert "x" in field_names
         assert "y" in field_names
@@ -169,8 +170,8 @@ class TestClassChecking:
                 OnFree {}
             }
         """)
-        assert "Foo" in tc.class_types
-        assert isinstance(tc.class_types["Foo"], ClassType)
+        assert "test::Foo" in tc.class_types
+        assert isinstance(tc.class_types["test::Foo"], ClassType)
 
     def test_class_with_method(self):
         tc = check_module("""
@@ -181,7 +182,7 @@ class TestClassChecking:
                 I16 getVal() { ret val; }
             }
         """)
-        ct = tc.class_types["Foo"]
+        ct = tc.class_types["test::Foo"]
         assert "getVal" in ct.methods
 
     def test_self_receiver_inside_method_allowed(self):
@@ -302,7 +303,7 @@ class TestTagExpansion:
                 OnFree {}
             }
         """)
-        ct = tc.class_types["Foo"]
+        ct = tc.class_types["test::Foo"]
         assert "GetVal" in ct.methods
 
     def test_set_tag_generates_setter(self):
@@ -313,7 +314,7 @@ class TestTagExpansion:
                 OnFree {}
             }
         """)
-        ct = tc.class_types["Foo"]
+        ct = tc.class_types["test::Foo"]
         assert "SetVal" in ct.methods
 
     def test_get_and_set_tags(self):
@@ -324,7 +325,7 @@ class TestTagExpansion:
                 OnFree {}
             }
         """)
-        ct = tc.class_types["Foo"]
+        ct = tc.class_types["test::Foo"]
         assert "GetVal" in ct.methods
         assert "SetVal" in ct.methods
 
@@ -433,9 +434,10 @@ class TestSemanticErrors:
         with pytest.raises(SemanticError, match="implicit Storeable base class"):
             check_module("class Storeable { OnAlloc() {} }")
 
-    def test_global_main_label_conflicts_with_program_entry(self):
-        with pytest.raises(SemanticError, match="assembly label 'main'"):
-            check_module("I16 main = 0;")
+    def test_global_named_main_is_not_the_entry_function(self):
+        # Identities are full paths: the global is test::main, not the entry label.
+        tc = check_module("I16 main = 0;")
+        assert [name for name, _, _ in tc.globals] == ["test::main"]
 
     def test_duplicate_module_declarations_in_same_file_rejected(self):
         with pytest.raises(SemanticError, match="duplicate module 'test'"):
@@ -444,19 +446,20 @@ class TestSemanticErrors:
                 module test { I16 b = 2; }
             """)
 
-    def test_space_label_conflicts_with_data_section(self):
-        with pytest.raises(SemanticError, match="assembly label 'space'"):
-            check_module("I16 space() { ret 0; }")
+    def test_function_named_space_is_accepted(self):
+        tc = check_module("I16 space() { ret 0; }")
+        assert [fn.key for fn in tc.functions] == ["test::space"]
 
-    def test_class_method_mangle_conflicting_with_function_label_rejected(self):
-        with pytest.raises(SemanticError, match="assembly label 'Box_Get'"):
-            check_module("""
-                I16 Box_Get() { ret 1; }
-                class Box {
-                    OnAlloc() {}
-                    I16 Get() { ret 2; }
-                }
-            """)
+    def test_function_like_a_mangled_method_is_a_distinct_entity(self):
+        tc = check_module("""
+            I16 Box_Get() { ret 1; }
+            class Box {
+                OnAlloc() {}
+                I16 Get() { ret 2; }
+            }
+        """)
+        assert tc.class_decls["test::Box"].methods[0].key == "test::Box.Get"
+        assert [fn.key for fn in tc.functions] == ["test::Box_Get"]
 
     def test_duplicate_local_name_rejected(self):
         with pytest.raises(SemanticError, match="duplicate local declaration 'x'"):
@@ -735,7 +738,7 @@ class TestSemanticErrors:
     def test_negative_literal_can_initialise_signed_byte(self):
         tc = check_module("I8 x = -1;")
         types = {name: ty for name, ty, _ in tc.globals}
-        assert types["x"] == I8
+        assert types["test::x"] == I8
 
     def test_negative_literal_must_fit_signed_byte(self):
         with pytest.raises(SemanticError, match="cannot initialise I8 from I16"):
@@ -993,7 +996,7 @@ class TestSemanticErrors:
     def test_null_pointer_global_initializer_allowed(self):
         tc = check_module("Ptr<I16> p = null;")
         types = {name: ty for name, ty, _ in tc.globals}
-        assert str(types["p"]) == "Ptr<I16>"
+        assert str(types["test::p"]) == "Ptr<I16>"
 
     def test_boxed_bool_local_and_assignment_accept_null(self):
         check_module("""
@@ -1393,7 +1396,7 @@ class TestSemanticErrors:
         ret = tc._resolve_type(fn.return_type)
         assert isinstance(ret, PtrType_)
         assert isinstance(ret.inner, ClassType)
-        assert ret.inner.name == "Foo"
+        assert ret.inner.name == "test::Foo"
 
     def test_function_can_reference_later_global_variable(self):
         check_module("""

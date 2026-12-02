@@ -123,7 +123,7 @@ def test_multi_dispatch_lowers_to_class_method_with_arguments():
         )
         or (
             instr.op == IROp.CALL
-            and instr.label == "A_M"
+            and instr.label == "test::A.M"
             and instr.arg_count == 2
         )
         for instr in calls
@@ -149,7 +149,7 @@ def test_init_onalloc_call_does_not_overwrite_object_pointer():
     main_ir = func_ir["main"]
     onalloc = next(
         instr for instr in main_ir
-        if instr.op == IROp.CALL and instr.label == "Foo_OnAlloc"
+        if instr.op == IROp.CALL and instr.label == "test::Foo.OnAlloc"
     )
     assert onalloc.dest is None
 
@@ -175,7 +175,7 @@ def test_autobox_onalloc_call_does_not_overwrite_object_pointer():
     main_ir = func_ir["main"]
     onalloc = next(
         instr for instr in main_ir
-        if instr.op == IROp.CALL and instr.label == "Int_OnAlloc"
+        if instr.op == IROp.CALL and instr.label == "test::Int.OnAlloc"
     )
     assert onalloc.dest is None
 
@@ -198,7 +198,7 @@ def test_asm_input_binding_loads_global_value_from_memory():
     """)
     main_ir = func_ir["main"]
 
-    assert any(instr.op == IROp.LOAD_GLOBAL_ADDR and instr.label == "g" for instr in main_ir)
+    assert any(instr.op == IROp.LOAD_GLOBAL_ADDR and instr.label == "test::g" for instr in main_ir)
     assert any(instr.op == IROp.LOAD_16 for instr in main_ir)
     assert not any(instr.op == IROp.MOV and instr.src1 == "g" for instr in main_ir)
 
@@ -217,7 +217,7 @@ def test_asm_output_binding_stores_global_value_to_memory():
     """)
     main_ir = func_ir["main"]
 
-    assert any(instr.op == IROp.LOAD_GLOBAL_ADDR and instr.label == "g" for instr in main_ir)
+    assert any(instr.op == IROp.LOAD_GLOBAL_ADDR and instr.label == "test::g" for instr in main_ir)
     assert any(instr.op == IROp.STORE_16 and instr.src1 == "R0" for instr in main_ir)
 
 
@@ -234,7 +234,7 @@ def test_asm_output_binding_stores_current_class_field():
             }
         }
     """)
-    onalloc_ir = func_ir["Box_OnAlloc"]
+    onalloc_ir = func_ir["test::Box.OnAlloc"]
 
     assert any(instr.op == IROp.STORE_16 and instr.src1 == "R0" for instr in onalloc_ir)
 
@@ -318,9 +318,9 @@ def test_unsigned_division_and_modulo_use_unsigned_ir_ops():
         }
     """)
 
-    assert any(instr.op == IROp.UDIV for instr in func_ir["divide"])
-    assert any(instr.op == IROp.UMOD for instr in func_ir["mod"])
-    assert any(instr.op == IROp.UDIV for instr in func_ir["assign"])
+    assert any(instr.op == IROp.UDIV for instr in func_ir["test::divide"])
+    assert any(instr.op == IROp.UMOD for instr in func_ir["test::mod"])
+    assert any(instr.op == IROp.UDIV for instr in func_ir["test::assign"])
 
 
 def test_init_without_onalloc_does_not_emit_missing_constructor_call():
@@ -338,7 +338,7 @@ def test_init_without_onalloc_does_not_emit_missing_constructor_call():
     """)
     main_ir = func_ir["main"]
     assert not any(
-        instr.op == IROp.CALL and instr.label == "Plain_OnAlloc"
+        instr.op == IROp.CALL and instr.label == "test::Plain.OnAlloc"
         for instr in main_ir
     )
 
@@ -372,7 +372,7 @@ def test_logical_expression_short_circuits_rhs_call():
     main_ir = func_ir["main"]
     call_idx = next(
         idx for idx, instr in enumerate(main_ir)
-        if instr.op == IROp.CALL and instr.label == "rhs"
+        if instr.op == IROp.CALL and instr.label == "test::rhs"
     )
     branch_ops = {
         IROp.BRANCH,

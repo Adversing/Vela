@@ -8,11 +8,18 @@ from src.parser.ast_nodes import *
 from src.semantic.types import (
     VelaType, VoidType, IntType, FloatType, PtrType_,
     ClassType, TypeDeclType, U0, U8, I8, U16, I16, F16, NULL_PTR,
-    PRIMITIVE_MAP, types_compatible, is_bool_like,
+    PRIMITIVE_MAP, types_compatible, is_bool_like, is_object_reference,
 )
 from src.semantic.scope import ScopeStack, Symbol
+from src.semantic.namespaces import (
+    AMBIGUOUS, CHECKED, DECLARED, HEADERS, IMPORTED, LAYOUT, SIGNATURES,
+    Folder, Group, ModuleScope, Namespace, PreludeScope,
+)
 from src.semantic.inheritance import InheritanceResolver, VtableInfo
 from src.semantic.tag_processor import process_tags
+from src.codegen.cpu_target import (
+    RUNTIME_NAMES, asm_branch_targets, asm_control_flow, asm_label_names,
+)
 
 _PRIMITIVE_TO_BOXED: dict[VelaType, str] = {
     I16:  "Int",
@@ -22,8 +29,48 @@ _PRIMITIVE_TO_BOXED: dict[VelaType, str] = {
     F16:  "Float",
 }
 
+BOOL_MODULE = ("stdlib", "types", "bool")
+STOREABLE_MODULE = ("stdlib", "core", "storeable")
+BOOL_KEY = "stdlib::types::bool::Bool"
+STOREABLE_KEY = "stdlib::core::storeable::Storeable"
+
+# Names usable in every module without import, and the stdlib module declaring each.
+_PRELUDE: dict[str, tuple[str, ...]] = {
+    "true": BOOL_MODULE,
+    "false": BOOL_MODULE,
+    "Bool": BOOL_MODULE,
+    "Int": ("stdlib", "types", "int"),
+    "Char": ("stdlib", "types", "char"),
+    "Float": ("stdlib", "types", "float"),
+    "String": ("stdlib", "types", "string"),
+    "Array": ("stdlib", "types", "array"),
+    "Matrix": ("stdlib", "types", "matrix"),
+    "NULL": ("stdlib", "types", "null"),
+    "Storeable": STOREABLE_MODULE,
+}
+
+_MEMBER_KINDS = (AliasDecl, ClassDecl, TypeDecl, FunctionDecl, VarDecl, ModuleDecl)
+
 _IMPLICIT_RECEIVER_NAME = "self"
 _UNSUPPORTED_RECEIVER_NAME = "this"
+
+
+# Tags each declaration position accepts (`ASM(...)` bindings are checked apart).
+_TAGS_BY_POSITION: dict[str, frozenset[str]] = {
+    "field": frozenset({"get", "set", "visible"}),
+    "global": frozenset({"static", "visible"}),
+    "function": frozenset({"visible"}),
+    "method": frozenset({"visible"}),
+    "class": frozenset({"visible"}),
+    "type": frozenset({"visible"}),
+    "alias": frozenset({"visible"}),
+    "nested module": frozenset({"visible"}),
+    "OnAlloc": frozenset(),
+    "OnFree": frozenset(),
+    "skeleton method": frozenset(),
+    "top-level module": frozenset(),
+}
+_KNOWN_TAGS = frozenset({"get", "set", "visible", "static", "in", "out"})
 
 
 class TypeChecker:
@@ -33,15 +80,16 @@ class TypeChecker:
         self.diagnostics = diagnostics if diagnostics is not None else DiagnosticCollector()
         self.scopes = ScopeStack()
         self.inheritance = InheritanceResolver()
+        # Resolved aliases by full path; pending ones by declaration id.
         self.aliases: dict[str, VelaType] = {}
-        self._pending_aliases: dict[str, AliasDecl] = {}
-        self._active_aliases: set[str] = set()
+        self._pending_aliases: dict[int, tuple[AliasDecl, Namespace, Symbol]] = {}
+        self._active_aliases: set[int] = set()
+        # Every table below is keyed by full path identity (see Namespace.key).
         self.class_types: dict[str, ClassType] = {}
         self.vtables: dict[str, VtableInfo] = {}
         self.globals: list[tuple[str, VelaType, Any]] = []
         self.static_objects: dict[str, VarDecl] = {}
         self.boolean_declarations: dict[str, VarDecl] = {}
-        self._boolean_module: ModuleDecl | None = None
         self.functions: list[FunctionDecl] = []
         self.class_decls: dict[str, ClassDecl] = {}
         self.type_decls: dict[str, TypeDecl] = {}
@@ -49,121 +97,473 @@ class TypeChecker:
         self.string_labels: dict[str, str] = {}
         self._current_func: FunctionDecl | None = None
         self._current_class: str | None = None
+        self._current_ns: Namespace | None = None
         self._module_resolver = module_resolver
-        self._checked_modules: set[tuple[str, str]] = set()
-        self._module_export_symbols: dict[tuple[str, str], dict[str, Symbol]] = {}
-        self.imported_modules: list[ModuleDecl] = []
-        self._included_top_level_names: dict[str, tuple[tuple[str, str], str]] = {}
-        self._assembly_labels: dict[str, tuple[tuple[str, str], str]] = {}
+        self.namespaces: list[Namespace] = []
+        self._groups: list[Group] = []
+        self._group_stack: list[Group] = []
+        self._entry_group: Group | None = None
+        self._entry_modules: dict[str, Namespace] = {}
+        self._namespaces_by_key: dict[str, Namespace] = {}
+        self._file_modules: dict[tuple[str, ...], Namespace] = {}
+        self._folders: dict[tuple[str, ...], Symbol] = {}
+        self._namespace_keys: set[str] = set()
+        self._prelude = PreludeScope(frozenset(_PRELUDE), self._prelude_symbol)
+        # Non-local ASM branch targets, checked once every block's labels are known.
+        self._asm_branches: list[tuple[str, SourceLocation | None]] = []
+        self._asm_labels: set[str] = set()
         # Keep each resolved annotation in its declaring scope. Imported
         # members and IR lowering must not resolve private aliases again in
         # the consumer's scope. Retaining the node also prevents id reuse.
         self._resolved_types: dict[int, tuple[TypeExpr, VelaType]] = {}
 
+    # ---------------------------------------------------------------- modules
+
     def check(self, program: Program) -> None:
-        seen_modules: dict[tuple[str, str], ModuleDecl] = {}
+        seen_modules: set[str] = set()
         for mod in program.modules:
-            self._reject_unsupported_receiver_name(
-                mod.name,
-                "module",
-                mod.location,
-            )
-            module_key = self._module_key(mod)
-            if module_key in seen_modules:
+            self._reject_unsupported_receiver_name(mod.name, "module", mod.location)
+            if mod.name in seen_modules:
                 raise SemanticError(
                     f"duplicate module '{mod.name}' in the same source file",
                     mod.location,
                     hint="rename one module; modules in the same file must have distinct names",
                 )
-            seen_modules[module_key] = mod
+            seen_modules.add(mod.name)
+        self._check_single_entry_point(program)
+        self._entry_group = self._new_group()
         for mod in program.modules:
-            self._check_module(mod)
+            self._entry_modules[mod.name] = self._declare_namespace(mod, mod.name, None, self._entry_group)
+        self._entry_group.phase = DECLARED
+        self._run_group(self._entry_group, CHECKED)
+        # Modules loaded on the way stop at SIGNATURES; check their bodies too.
+        while (pending := next((g for g in self._groups if g.phase < CHECKED), None)) is not None:
+            self._run_group(pending, CHECKED)
+        for name, location in self._asm_branches:
+            if name not in self._asm_labels:
+                raise SemanticError(
+                    f"ASM branch target '{name}' is neither a label of an ASM block "
+                    "nor a function visible in this module",
+                    location,
+                    hint="import the function into this module to call it from ASM",
+                )
 
-    def _ensure_storeable_imported(self) -> None:
-        """Auto-import stdlib/core/storeable.vl so every class can inherit Storeable."""
-        if not self._module_resolver:
-            return
-        try:
-            storeable_mod = self._module_resolver.resolve(
-                ["stdlib", "core"], "storeable"
+    def _check_single_entry_point(self, program: Program) -> None:
+        mains = [node for mod in program.modules for node in mod.body
+                 if isinstance(node, FunctionDecl) and node.name == "main" and not node.is_skeleton]
+        if len(mains) > 1:
+            raise SemanticError(
+                "more than one entry point 'main' in the top-level modules of the entry file",
+                mains[1].location,
+                hint="keep exactly one top-level function main; nested modules may declare their own",
             )
-        except VelaError as exc:
-            if "cannot resolve import stdlib::core::storeable" in exc.message:
-                return
+
+    def _new_group(self) -> Group:
+        group = Group()
+        self._groups.append(group)
+        return group
+
+    def _resolver(self):
+        if self._module_resolver is None:
+            from src.semantic.module_resolver import ModuleResolver
+            first = next(iter(self._entry_modules.values()), None)
+            filename = first.decl.location.file if first and first.decl.location else "<stdin>"
+            self._module_resolver = ModuleResolver(Path(filename).resolve().parent)
+        return self._module_resolver
+
+    def _declare_namespace(self, decl: ModuleDecl, key: str, parent: Namespace | None,
+                           group: Group) -> Namespace:
+        """Create the namespace of ``decl`` and its nested modules, and declare their names."""
+        while key in self._namespace_keys:
+            key = f"{key}#"
+        self._namespace_keys.add(key)
+        self._check_tags(decl.tags, "nested module" if parent else "top-level module", decl.name, decl.location)
+        outer = parent.scope if parent is not None else self._prelude
+        ns = Namespace(key, decl, parent, ModuleScope(outer, decl.name, outer.depth + 1), group)
+        # Top-level modules are always reachable; nested ones get their tags below.
+        ns.symbol = Symbol(name=decl.name, type=U0, kind="module", declaration=ns, visible=True)
+        self._namespaces_by_key[key] = ns
+        group.namespaces.append(ns)
+        self.namespaces.append(ns)
+        self._check_duplicate_top_level_declarations(decl)
+        for node in decl.body:
+            symbol = self._declare_member(ns, node)
+            symbol.owner = ns
+            symbol.visible = "visible" in node.tags
+            ns.members[node.name] = symbol
+            ns.scope.define(node.name, symbol)
+        return ns
+
+    @staticmethod
+    def _check_tags(tags: list[str], position: str, name: str,
+                    location: SourceLocation | None) -> None:
+        """Reject repeated tags and tags the declaration position does not accept."""
+        allowed = _TAGS_BY_POSITION[position]
+        where = f"{position} '{name}'" if position not in {"OnAlloc", "OnFree"} else f"{position} of class '{name}'"
+        accepts = f"{where} accepts " + (", ".join(sorted(allowed)) if allowed else "no tags")
+        seen: set[str] = set()
+        for tag in tags:
+            if tag in seen:
+                raise SemanticError(f"duplicate tag '{tag}' on {where}", location, hint="list each tag once")
+            seen.add(tag)
+            if tag in allowed:
+                continue
+            if tag in _KNOWN_TAGS:
+                raise SemanticError(f"tag '{tag}' is not allowed on {where}", location, hint=accepts)
+            raise SemanticError(f"unknown tag '{tag}' on {where}", location,
+                                hint=did_you_mean(tag, allowed or _KNOWN_TAGS) or accepts)
+
+    def _declare_member(self, ns: Namespace, node: ASTNode) -> Symbol:
+        path = f"{ns.key}::{node.name}"
+        if isinstance(node, ModuleDecl):
+            return self._declare_namespace(node, path, ns, ns.group).symbol
+        if isinstance(node, ClassDecl):
+            self._check_tags(node.tags, "class", node.name, node.location)
+            for fld in node.fields:
+                self._check_tags(fld.tags, "field", fld.name, fld.location)
+            for method in node.methods:
+                self._check_tags(method.tags, "method", method.name, method.location)
+            for hook, position in ((node.on_alloc, "OnAlloc"), (node.on_free, "OnFree")):
+                if hook is not None:
+                    self._check_tags(hook.tags, position, node.name, hook.location)
+            node.key = path
+            self._key_class_functions(node)
+            self.class_decls[path] = node
+            # The class's only type object; layout and ancestors complete it later.
+            ct = ClassType(name=path, display=node.name, is_boolean=path == BOOL_KEY)
+            self.class_types[path] = ct
+            return Symbol(name=node.name, type=ct, kind="class", declaration=node)
+        if isinstance(node, TypeDecl):
+            self._check_tags(node.tags, "type", node.name, node.location)
+            for method in node.methods:
+                self._check_tags(method.tags, "skeleton method", method.name, method.location)
+            node.key = path
+            for method in node.methods:
+                method.key = f"{path}.{method.name}"
+            self.type_decls[path] = node
+            ty = TypeDeclType(name=path, methods=tuple(m.name for m in node.methods), display=node.name)
+            return Symbol(name=node.name, type=ty, kind="type", declaration=node)
+        if isinstance(node, AliasDecl):
+            self._check_tags(node.tags, "alias", node.name, node.location)
+            symbol = Symbol(name=node.name, type=U0, kind="alias", declaration=node)
+            self._pending_aliases[id(node)] = (node, ns, symbol)
+            return symbol
+        if isinstance(node, FunctionDecl):
+            self._check_tags(node.tags, "function", node.name, node.location)
+            is_entry = node.name == "main" and ns.parent is None and ns.group is self._entry_group
+            node.key = "main" if is_entry else path
+            return Symbol(name=node.name, type=U0, kind="func", declaration=node)
+        self._check_tags(node.tags, "global", node.name, node.location)
+        node.key = path
+        return Symbol(name=node.name, type=U0, kind="var", is_global=True,
+                      is_static="static" in node.tags, declaration=node)
+
+    @staticmethod
+    def _key_class_functions(cls: ClassDecl) -> None:
+        for method in cls.methods:
+            method.key = f"{cls.key}.{method.name}"
+        for hook, label in ((cls.on_alloc, "OnAlloc"), (cls.on_free, "OnFree")):
+            if hook is not None:
+                hook.key = f"{cls.key}.{label}"
+
+    def _load_file_module(self, segments: tuple[str, ...]) -> Namespace:
+        """The namespace of the module file ``segments`` (``pkg::sub::mod``), loading it once."""
+        ns = self._file_modules.get(segments)
+        if ns is None:
+            decl = self._resolver().load(list(segments))
+            group = self._new_group()
+            ns = self._declare_namespace(decl, "::".join(segments), None, group)
+            group.phase = DECLARED
+            self._file_modules[segments] = ns
+        return ns
+
+    def _folder_symbol(self, segments: tuple[str, ...]) -> Symbol:
+        symbol = self._folders.get(segments)
+        if symbol is None:
+            symbol = Symbol(name=segments[-1], type=U0, kind="folder", declaration=Folder(segments))
+            self._folders[segments] = symbol
+        return symbol
+
+    def _prelude_symbol(self, name: str) -> Symbol | None:
+        try:
+            ns = self._load_file_module(_PRELUDE[name])
+        except SemanticError:
             raise
-        if not self._has_imported_module(storeable_mod):
-            self.imported_modules.append(storeable_mod)
-        self._check_module(storeable_mod)
+        except VelaError as exc:
+            raise SemanticError(
+                f"prelude names such as '{name}' require {'::'.join(_PRELUDE[name])} source definitions",
+                None,
+                hint=exc.message,
+            ) from exc
+        self._require(ns.group, SIGNATURES, None)
+        member = ns.members.get(name)
+        if member is not None and not member.visible:
+            raise self._private_error(f"prelude name '{name}'", ns, None)
+        return member
 
-    def _check_module(self, mod: ModuleDecl) -> None:
-        # avoid processing the same module twice (imported from multiple places)
-        module_key = self._module_key(mod)
-        if module_key in self._checked_modules:
+    def _require(self, group: Group, phase: int, location: SourceLocation | None) -> None:
+        """Bring ``group`` to ``phase`` before its declarations are used from outside it."""
+        if group.phase >= phase:
             return
+        if group in self._group_stack:
+            if group is self._group_stack[-1]:
+                return
+            raise SemanticError(
+                f"circular import detected while resolving module '{group.namespaces[0].key}'",
+                location,
+                hint="break the cycle by moving shared declarations into a third module",
+            )
+        self._run_group(group, phase)
 
-        # The backend emits one flat assembly namespace.  Reserve source names
-        # and generated labels before imports so imported code cannot silently
-        # overwrite local declarations or IR entries.
-        self._check_duplicate_top_level_declarations(mod)
-        self._register_top_level_names(mod)
-        self._register_assembly_labels(mod)
-        self._checked_modules.add(module_key)
+    def _run_group(self, group: Group, upto: int) -> None:
+        phases = {
+            IMPORTED: self._import_phase,
+            HEADERS: self._header_phase,
+            SIGNATURES: self._signature_phase,
+            CHECKED: self._body_phase,
+        }
+        saved = (self.scopes.current, self._current_ns, self._current_func, self._current_class)
+        self._group_stack.append(group)
+        try:
+            while group.phase < upto:
+                phase = group.phase + 1
+                if phase == LAYOUT:
+                    self._layout_group(group)
+                else:
+                    for ns in list(group.namespaces):
+                        self._enter_namespace(ns)
+                        phases[phase](ns)
+                group.phase = phase
+        finally:
+            self._group_stack.pop()
+            self.scopes.enter(saved[0])
+            self._current_ns, self._current_func, self._current_class = saved[1:]
 
-        self.scopes.push(mod.name)
-        self._check_import_names(mod.imports)
+    def _enter_namespace(self, ns: Namespace) -> None:
+        self.scopes.enter(ns.scope)
+        self._current_ns = ns
+        self._current_func = None
+        self._current_class = None
 
-        # resolve imports first - inject imported declarations into scope
-        if self._module_resolver and mod.imports:
-            self._process_imports(mod.imports)
+    # ----------------------------------------------------------- name lookup
 
-        if self._module_uses_booleans(mod) and mod is not self._boolean_module:
-            self._ensure_boolean_module(mod)
+    def _lookup_name(self, name: str, location: SourceLocation | None) -> Symbol | None:
+        """A name as written: a path `a::b::C`, or a bare name found lexically."""
+        if "::" in name:
+            return self._resolve_path(name.split("::"), location)
+        symbol = self.scopes.current.lookup(name)
+        if symbol is not None and symbol.kind == AMBIGUOUS:
+            paths = ", ".join(sorted(self._symbol_path(c) for c in symbol.declaration))
+            raise SemanticError(
+                f"'{name}' is ambiguous: more than one '*' import brings it ({paths})",
+                location,
+                hint="import the one you mean explicitly, or write its path",
+            )
+        return symbol
 
-        # Class and type names have a separate namespace from values.  Define
-        # local placeholders before checking signatures so references to types
-        # declared later in the module are visible without leaking unrelated
-        # modules' type declarations.
-        self._define_local_type_placeholders(mod)
+    @staticmethod
+    def _symbol_path(symbol: Symbol) -> str:
+        declaration = symbol.declaration
+        return getattr(declaration, "key", None) or symbol.name
 
-        # Predeclare aliases before resolving them so forward chains and
-        # later aliases in field/signature annotations work in this module.
-        for node in mod.body:
-            if isinstance(node, AliasDecl):
-                self._pending_aliases[node.name] = node
-                self.scopes.define(node.name, Symbol(
-                    name=node.name, type=U0, kind="alias",
-                ))
-        for node in mod.body:
-            if isinstance(node, AliasDecl):
-                self._resolve_alias(node.name)
+    def _resolve_path(self, segments: list[str], location: SourceLocation | None) -> Symbol:
+        symbol = self._first_segment(segments[0], location)
+        for index in range(1, len(segments)):
+            symbol = self._path_member(symbol, segments[index], "::".join(segments[:index]), location)
+        return symbol
 
-        # first pass: register type and class names before resolving any
-        # signatures.  Otherwise a function or field that mentions a class
-        # declared later in the same module silently degrades to I16.
-        has_parentless_classes = False
-        for node in mod.body:
+    def _first_segment(self, name: str, location: SourceLocation | None) -> Symbol:
+        symbol = self._lookup_name(name, location)
+        if symbol is not None and symbol.kind not in {"var", "param"}:
+            return symbol
+        root = self._current_ns
+        while root is not None and root.parent is not None:
+            root = root.parent
+        if root is not None and root.group is self._entry_group and name in self._entry_modules:
+            return self._entry_modules[name].symbol
+        if root is not None and root.group is not self._entry_group and root.decl.name == name:
+            return root.symbol
+        found = self._resolver().find([name])
+        if found == "file":
+            return self._load_file_module((name,)).symbol
+        if found == "folder":
+            return self._folder_symbol((name,))
+        raise SemanticError(
+            f"undefined module or folder '{name}'",
+            location,
+            hint="start a path at an imported or enclosing module, a module of this file, "
+                 "or a folder of the project or stdlib roots",
+        )
+
+    def _path_member(self, symbol: Symbol, segment: str, prefix: str,
+                     location: SourceLocation | None) -> Symbol:
+        if symbol.kind == "module":
+            ns = symbol.declaration
+            self._require(ns.group, SIGNATURES, location)
+            member = ns.members.get(segment)
+            if member is None:
+                raise SemanticError(
+                    f"module '{prefix}' has no element '{segment}'",
+                    location,
+                    hint=did_you_mean(segment, ns.members) or None,
+                )
+            if not self._accessible(member):
+                raise self._private_error(f"'{prefix}::{segment}'", ns, location)
+            return member
+        if symbol.kind == "folder":
+            segments = (*symbol.declaration.segments, segment)
+            found = self._resolver().find(list(segments))
+            if found == "file":
+                return self._load_file_module(segments).symbol
+            if found == "folder":
+                return self._folder_symbol(segments)
+            raise SemanticError(f"folder '{prefix}' has no module or folder '{segment}'", location)
+        raise SemanticError(
+            f"'{prefix}' is a {self._symbol_kind_name(symbol)}, not a module; "
+            "'::' reaches only into modules and folders",
+            location,
+            hint="classes are not namespaces: use '.' on an object for its fields and methods",
+        )
+
+    # ------------------------------------------------------------- visibility
+
+    def _sees_privates_of(self, ns: Namespace) -> bool:
+        """Whether the current module is ``ns`` or nested in it, and so uses its private names."""
+        current = self._current_ns
+        while current is not None:
+            if current is ns:
+                return True
+            current = current.parent
+        return False
+
+    def _accessible(self, symbol: Symbol) -> bool:
+        return symbol.visible or symbol.owner is None or self._sees_privates_of(symbol.owner)
+
+    def _namespace_of(self, key: str) -> Namespace:
+        """The module declaring the class, `type` or function with full path ``key``."""
+        return self._namespaces_by_key[key.rsplit("::", 1)[0]]
+
+    @staticmethod
+    def _private_error(subject: str, ns: Namespace, location: SourceLocation | None,
+                       span: SourceSpan | None = None) -> SemanticError:
+        return SemanticError(f"{subject} is private to module '{ns.key}'", location, span=span,
+                             hint=f"mark it [[visible]] in module {ns.key}")
+
+    @staticmethod
+    def _field_is_public(fld: VarDecl) -> bool:
+        # With get/set, `[[visible]]` publishes the accessors and the field stays private.
+        return "visible" in fld.tags and not {"get", "set"} & set(fld.tags)
+
+    def _field_declaration(self, class_key: str, name: str) -> tuple[ClassDecl, VarDecl] | None:
+        cls = self.class_decls.get(class_key)
+        while cls is not None:
+            for fld in cls.fields:
+                if fld.name == name:
+                    return cls, fld
+            parent = self.class_parent(cls)
+            cls = self.class_decls.get(parent) if parent else None
+        return None
+
+    def _method_is_public(self, method: FunctionDecl) -> bool:
+        """`[[visible]]`, a skeleton of a visible `type`, or the implementation of a public inherited method."""
+        owner_key = method.key.rsplit(".", 1)[0]
+        if owner_key in self.type_decls:
+            return "visible" in self.type_decls[owner_key].tags
+        if "visible" in method.tags:
+            return True
+        for ancestor in self._ancestors(self.class_types[owner_key])[1:]:
+            declaration = self.class_decls.get(ancestor.name) or self.type_decls[ancestor.name]
+            inherited = next((m for m in declaration.methods if m.name == method.name), None)
+            if inherited is not None:
+                return self._method_is_public(inherited)
+        return False
+
+    def _check_method_access(self, method: FunctionDecl, location: SourceLocation | None) -> None:
+        owner_key = method.key.rsplit(".", 1)[0]
+        ns = self._namespace_of(owner_key)
+        if not self._method_is_public(method) and not self._sees_privates_of(ns):
+            owner = self.class_types.get(owner_key) or self.type_decls[owner_key].name
+            kind = "class" if owner_key in self.class_types else "type"
+            raise self._private_error(f"method '{method.name}' of {kind} {owner}", ns, location)
+
+    @staticmethod
+    def _symbol_kind_name(symbol: Symbol) -> str:
+        return {"func": "function", "var": "variable", "param": "parameter"}.get(symbol.kind, symbol.kind)
+
+    # ---------------------------------------------------------------- phases
+
+    def _import_phase(self, ns: Namespace) -> None:
+        for imp in ns.decl.imports:
+            for item in imp.items:
+                for index, segment in enumerate(item.path):
+                    subject = "import module" if index == len(item.path) - 1 else "import package"
+                    self._reject_unsupported_receiver_name(segment, subject, item.location)
+                target = self._resolve_path(item.path, item.location)
+                if item.glob:
+                    self._bind_glob(ns, target, item)
+                else:
+                    self._bind_import(ns, item.path[-1], target, item)
+
+    def _bind_glob(self, ns: Namespace, target: Symbol, item: ImportItem) -> None:
+        spelled = "::".join(item.path)
+        if target.kind == "module":
+            self._require(target.declaration.group, SIGNATURES, item.location)
+            ns.scope.globs.append({
+                name: symbol for name, symbol in target.declaration.members.items() if self._accessible(symbol)
+            })
+        elif target.kind == "folder":
+            names = self._resolver().folder_modules(list(target.declaration.segments))
+            ns.scope.globs.append({
+                name: self._path_member(target, name, spelled, item.location) for name in names
+            })
+        else:
+            raise SemanticError(
+                f"cannot import '{spelled}::*': '{spelled}' is a {self._symbol_kind_name(target)}",
+                item.location,
+                hint="'*' imports the elements of a module or the modules of a folder",
+            )
+
+    def _bind_import(self, ns: Namespace, name: str, target: Symbol, item: ImportItem) -> None:
+        existing = ns.scope.lookup_local(name)
+        if existing is None:
+            ns.scope.bind(name, target)
+            return
+        if existing is target:
+            return
+        if ns.members.get(name) is existing:
+            raise SemanticError(
+                f"import of '{name}' conflicts with the {self._symbol_kind_name(existing)} "
+                f"'{name}' declared in module '{ns.decl.name}'",
+                item.location,
+                hint="rename the declaration, or refer to the imported element by its path",
+            )
+        raise SemanticError(
+            f"'{name}' is imported more than once",
+            item.location,
+            hint="import each name once; refer to the other one by its path",
+        )
+
+    def _header_phase(self, ns: Namespace) -> None:
+        for node in ns.decl.body:
             if isinstance(node, ClassDecl):
                 process_tags(node)
-                self._register_assembly_labels(mod)
-                self.inheritance.register_class(node)
-                self.class_decls[node.name] = node
-                if node.parent == "Storeable":
-                    raise SemanticError(
-                        f"class '{node.name}' must not explicitly extend Storeable; "
-                        f"all classes inherit Storeable implicitly",
-                        node.location,
-                    )
-                if (
-                    node.parent is not None
-                    and self._lookup_visible_symbol(node.parent, {"class", "type"}) is None
-                ):
-                    raise SemanticError(
-                        f"class '{node.name}' extends unknown class or type '{node.parent}'",
-                        node.location,
-                    )
-                if node.parent is None:
-                    has_parentless_classes = True
-                # check for duplicate field names
+                self._key_class_functions(node)  # tags may have added accessors
+                if node.parent is not None:
+                    parent = self._lookup_name(node.parent, node.location)
+                    if parent is None or parent.kind not in {"class", "type"}:
+                        raise SemanticError(
+                            f"class '{node.name}' extends unknown class or type '{node.parent}'",
+                            node.location,
+                        )
+                    node.parent_key = parent.type.name
+                    if parent.kind == "type":
+                        ns.members[node.name].type.complete(interface=parent.type)
+                    if node.parent_key == STOREABLE_KEY:
+                        raise SemanticError(
+                            f"class '{node.name}' must not explicitly extend Storeable; "
+                            f"all classes inherit Storeable implicitly",
+                            node.location,
+                        )
                 seen_fields: set[str] = set()
                 for fld in node.fields:
                     if "static" in fld.tags:
@@ -179,86 +579,83 @@ class TypeChecker:
                         f"class '{node.name}': field",
                         fld.location,
                     )
-                    self._check_value_storage_type(
-                        self._resolve_type(fld.type_expr),
-                        f"field '{fld.name}'",
-                        fld.location,
-                    )
                     if fld.name in seen_fields:
                         raise SemanticError(
                             f"class '{node.name}': duplicate field '{fld.name}'",
                             fld.location,
                         )
                     seen_fields.add(fld.name)
-                seen_methods: set[str] = set()
-                for method in node.methods:
-                    self._reject_unsupported_receiver_name(
-                        method.name,
-                        f"class '{node.name}': method",
-                        method.location,
-                    )
-                    if method.name in seen_methods:
-                        raise SemanticError(
-                            f"class '{node.name}': duplicate method '{method.name}'",
-                            method.location,
-                        )
-                    seen_methods.add(method.name)
+                self._check_duplicate_methods(f"class '{node.name}'", node.methods)
             elif isinstance(node, TypeDecl):
-                seen_methods: set[str] = set()
-                for method in node.methods:
-                    self._reject_unsupported_receiver_name(
-                        method.name,
-                        f"type '{node.name}': method",
-                        method.location,
-                    )
-                    if method.name in seen_methods:
+                self._check_duplicate_methods(f"type '{node.name}'", node.methods)
+                if node.parent is not None:
+                    parent = self._lookup_name(node.parent, node.location)
+                    if parent is None or parent.kind != "type":
                         raise SemanticError(
-                            f"type '{node.name}': duplicate method '{method.name}'",
-                            method.location,
+                            f"type '{node.name}' extends unknown type '{node.parent}'",
+                            node.location,
                         )
-                    seen_methods.add(method.name)
-                    self._check_signature_value_types(method)
-                self.inheritance.register_type(node)
-                self.type_decls[node.name] = node
+                    node.parent_key = parent.type.name
+                    ns.members[node.name].type.complete(parent=parent.type)
 
-        # auto-import Storeable only when there are parentless classes that need it
-        if has_parentless_classes and "Storeable" not in self.class_decls:
-            self._ensure_storeable_imported()
+    def _check_duplicate_methods(self, owner: str, methods: list[FunctionDecl]) -> None:
+        seen_methods: set[str] = set()
+        for method in methods:
+            self._reject_unsupported_receiver_name(method.name, f"{owner}: method", method.location)
+            if method.name in seen_methods:
+                raise SemanticError(
+                    f"{owner}: duplicate method '{method.name}'",
+                    method.location,
+                )
+            seen_methods.add(method.name)
 
-        # auto-extend Storeable for classes without an explicit parent
-        if "Storeable" in self.class_decls:
-            for cls in self._module_classes(mod):
-                if cls.parent is None and cls.name != "Storeable":
-                    cls.parent = "Storeable"
-
-        # build vtables
+    def _layout_group(self, group: Group) -> None:
+        """Register the group's classes and types and compute every class layout."""
+        classes = [(ns, node) for ns in group.namespaces for node in ns.decl.body
+                   if isinstance(node, ClassDecl)]
+        types = [node for ns in group.namespaces for node in ns.decl.body if isinstance(node, TypeDecl)]
+        if any(cls.key != STOREABLE_KEY for _, cls in classes):
+            self._ensure_root()
+        # Field types resolve in their own module (this may load other modules)
+        # before the group's classes join the inheritance graph.
+        for ns, cls in classes:
+            self._enter_namespace(ns)
+            for fld in cls.fields:
+                self._check_value_storage_type(
+                    self._resolve_type(fld.type_expr),
+                    f"field '{fld.name}'",
+                    fld.location,
+                )
+        for td in types:
+            self.inheritance.register_type(td)
+        for _, cls in classes:
+            self.inheritance.register_class(cls)
         self.vtables = self.inheritance.resolve_all(self._type_size)
-        self._check_inherited_field_conflicts(self._module_classes(mod))
-
-        # register class types in scope
-        for cls in self._module_classes(mod):
-            vt = self.vtables.get(cls.name)
-            field_tuples = self._collect_class_fields(cls.name)
-            method_names = tuple(m.name for m in cls.methods)
-            ct = ClassType(
-                name=cls.name, parent=cls.parent,
-                fields=field_tuples, methods=method_names,
+        self._check_inherited_field_conflicts([cls for _, cls in classes])
+        for _, cls in classes:
+            vt = self.vtables.get(cls.key)
+            parent = self.class_parent(cls)
+            self.class_types[cls.key].complete(
+                parent=self.class_types[parent] if parent else None,
+                fields=self._collect_class_fields(cls.key),
+                methods=tuple(m.name for m in cls.methods),
                 vtable_index=({e.method_name: e.slot_index for e in vt.entries} if vt else {}),
                 total_size=vt.class_size if vt else 2,
-                is_boolean=(mod is self._boolean_module and cls.name == "Bool"),
             )
-            self.class_types[cls.name] = ct
-            self.scopes.define(cls.name, Symbol(name=cls.name, type=ct, kind="class"))
 
-        # Register local type declarations in the type namespace.
+    def _ensure_root(self) -> None:
+        """Load stdlib/core/storeable.vl: Storeable is the root of every class."""
+        ns = self._load_file_module(STOREABLE_MODULE)
+        self._require(ns.group, LAYOUT, None)
+        if STOREABLE_KEY not in self.class_decls:
+            raise SemanticError("stdlib/core/storeable.vl must declare class Storeable", ns.decl.location)
+        self.inheritance.root = STOREABLE_KEY
+
+    def _signature_phase(self, ns: Namespace) -> None:
+        mod = ns.decl
         for node in mod.body:
-            if isinstance(node, TypeDecl):
-                ty = TypeDeclType(
-                    name=node.name,
-                    methods=tuple(m.name for m in node.methods),
-                )
-                self.scopes.define(node.name, Symbol(name=node.name, type=ty, kind="type"))
-
+            if isinstance(node, AliasDecl) and id(node) in self._pending_aliases:
+                self._resolve_alias(node)
         # Resolve every callable signature in its declaration's module, even
         # when a method is called before its body is visited or inherited by
         # a consumer that cannot name its private dependency types.
@@ -273,45 +670,33 @@ class TypeChecker:
             for signature in signatures:
                 self._resolve_type(signature.return_type)
                 self._check_signature_value_types(signature)
-
-        # Register global variable names before checking function bodies so
-        # functions can refer to globals declared later in the module.
         for node in mod.body:
             if isinstance(node, VarDecl):
                 ty = self._resolve_type(node.type_expr)
                 self._check_value_storage_type(ty, f"global variable '{node.name}'", node.location)
-                self.scopes.define(node.name, Symbol(
-                    name=node.name, type=ty, kind="var", is_global=True,
-                    is_static="static" in node.tags, declaration=node,
-                ))
+                ns.members[node.name].type = ty
                 if "static" in node.tags:
                     self._validate_static_object(node, ty)
-                    self.static_objects[node.name] = node
-
-        if mod is self._boolean_module:
-            self._validate_boolean_declarations(mod)
-
-        # register function signatures after all named types are known
+                    self.static_objects[node.key] = node
+        if ns.key == "::".join(BOOL_MODULE):
+            self._validate_boolean_declarations(ns)
         for node in mod.body:
             if isinstance(node, FunctionDecl):
                 ret = self._resolve_type(node.return_type)
-                param_types = [self._resolve_type(p.type_expr) for p in node.params]
-                self.scopes.define(node.name, Symbol(
-                    name=node.name, type=ret, kind="func",
-                    params=param_types, return_type=ret,
-                ))
+                symbol = ns.members[node.name]
+                symbol.type = ret
+                symbol.return_type = ret
+                symbol.params = [self._resolve_type(p.type_expr) for p in node.params]
                 self.functions.append(node)
 
-        # second pass: check bodies
-        for node in mod.body:
+    def _body_phase(self, ns: Namespace) -> None:
+        for node in ns.decl.body:
             if isinstance(node, FunctionDecl):
                 self._check_function(node)
             elif isinstance(node, ClassDecl):
                 self._check_class(node)
             elif isinstance(node, VarDecl):
                 ty = self._resolve_type(node.type_expr)
-                self._check_value_storage_type(ty, f"global variable '{node.name}'", node.location)
-                init_val = None
                 if node.initializer:
                     init_val = self._check_expr(node.initializer)
                     self._check_initializer_compatible(ty, init_val, node.initializer)
@@ -321,73 +706,44 @@ class TypeChecker:
                                 raise SemanticError(f"static object '{node.name}' requires static literal or static-object arguments", value.location)
                     if "static" not in node.tags:
                         self._check_global_initializer_static(node.name, ty, node.initializer)
-                self.scopes.define(node.name, Symbol(
-                    name=node.name, type=ty, kind="var", is_global=True,
-                    is_static="static" in node.tags, declaration=node,
-                ))
-                self.globals.append((node.name, ty, node.initializer))
+                self.globals.append((node.key, ty, node.initializer))
 
-        self._module_export_symbols[module_key] = self._collect_module_export_symbols(mod)
-        self.scopes.pop()
+    # ------------------------------------------------------------- classes
 
-    def _module_uses_booleans(self, mod: ModuleDecl) -> bool:
-        bound = {node.name for node in mod.body if isinstance(node, VarDecl)}
-        bound.update(name for name, sym in self.scopes.current.visible_symbols().items()
-                     if sym.kind in {"var", "param"})
-
-        def walk(node, names):
-            if isinstance(node, IdentifierExpr) and node.name in {"true", "false"}:
-                return node.name not in names
-            if isinstance(node, BinaryExpr) and node.op in {"==", "!=", "<", ">", "<=", ">=", "&&", "||"}:
+    def is_subtype(self, class_name: str, ancestor: str) -> bool:
+        """Whether class ``class_name`` is ``ancestor`` or derives from it (class or type)."""
+        cls = self.class_decls.get(class_name)
+        while cls is not None:
+            if cls.key == ancestor:
                 return True
-            if isinstance(node, UnaryExpr) and node.op == "!":
-                return True
-            if isinstance(node, FunctionDecl):
-                return walk(node.body, names | {param.name for param in node.params})
-            if isinstance(node, ClassDecl):
-                fields = names | {field.name for field in node.fields}
-                return any(walk(fn, fields) for fn in [*node.methods, node.on_alloc, node.on_free] if fn)
-            if isinstance(node, ForStmt):
-                nested = names | ({node.init.name} if isinstance(node.init, VarDecl) else set())
-                return walk(node.init, names) or any(
-                    walk(value, nested) for value in (node.condition, node.update, node.body)
-                )
-            if isinstance(node, CallExpr):
-                return walk(node.args, names)
-            if isinstance(node, ASTNode):
-                return any(walk(value, names) for key, value in vars(node).items()
-                           if key not in {"inferred_type", "location", "span"})
-            if isinstance(node, (tuple, list)):
-                nested = set(names)
-                for value in node:
-                    if walk(value, nested):
-                        return True
-                    if isinstance(value, VarDecl):
-                        nested.add(value.name)
-            return False
-        return any(walk(node, bound) for node in mod.body)
+            type_key = cls.parent_key if cls.parent_key in self.type_decls else None
+            while type_key is not None:
+                if type_key == ancestor:
+                    return True
+                type_key = self.type_decls[type_key].parent_key
+            parent = self.class_parent(cls)
+            cls = self.class_decls.get(parent) if parent else None
+        return False
 
-    def _ensure_boolean_module(self, current: ModuleDecl | None = None) -> None:
-        if self._boolean_module is None:
-            if self._module_resolver is None:
-                from src.semantic.module_resolver import ModuleResolver
-                filename = current.location.file if current and current.location else "<stdin>"
-                self._module_resolver = ModuleResolver(Path(filename).resolve().parent)
-            try:
-                self._boolean_module = self._module_resolver.resolve(["stdlib", "types"], "bool")
-            except VelaError as exc:
-                raise SemanticError("boolean expressions require stdlib::types::bool source definitions",
-                                    current.location if current else None, hint=exc.message) from exc
-        module = self._boolean_module
-        if module is current:
-            return
-        if not self._has_imported_module(module):
-            self.imported_modules.append(module)
-        self._check_module(module)
-        self._inject_imported_symbols(module)
+    def class_parent(self, cls: ClassDecl) -> str | None:
+        """The parent class: the declared one, else the Storeable root (also under a `type` parent)."""
+        if cls.parent_key in self.class_decls:
+            return cls.parent_key
+        if cls.key == self.inheritance.root:
+            return None
+        return self.inheritance.root
 
-    def _boolean_type(self) -> VelaType:
-        ct = self.class_types.get("Bool")
+    def _boolean_type(self, location: SourceLocation | None = None) -> VelaType:
+        """The canonical stdlib Bool, loaded on first use."""
+        try:
+            ns = self._load_file_module(BOOL_MODULE)
+        except SemanticError:
+            raise
+        except VelaError as exc:
+            raise SemanticError("boolean expressions require stdlib::types::bool source definitions",
+                                location, hint=exc.message) from exc
+        self._require(ns.group, SIGNATURES, location)
+        ct = self.class_types.get(BOOL_KEY)
         if ct is None or not ct.is_boolean or set(self.boolean_declarations) != {"true", "false"}:
             raise SemanticError("stdlib::types::bool must define class Bool and static true/false objects")
         return self._class_reference(ct, "Bool")
@@ -395,7 +751,8 @@ class TypeChecker:
     def _validate_static_object(self, node: VarDecl, ty: VelaType) -> None:
         init = node.initializer
         if not (isinstance(ty, PtrType_) and isinstance(ty.inner, ClassType)
-                and isinstance(init, InitExpr) and init.class_name == ty.inner.name):
+                and isinstance(init, InitExpr)
+                and getattr(self._lookup_name(init.class_name, init.location), "type", None) == ty.inner):
             raise SemanticError(f"static object '{node.name}' requires a concrete class Init initializer", node.location)
         if any(not isinstance(value, (IntLiteral, FloatLiteral, CharLiteral, StringLiteral, NullLiteral, IdentifierExpr))
                and not (isinstance(value, UnaryExpr) and value.op == "-"
@@ -403,30 +760,31 @@ class TypeChecker:
                for _, value in init.kwargs):
             raise SemanticError(f"static object '{node.name}' requires static literal or static-object arguments", node.location)
 
-    def _validate_boolean_declarations(self, mod: ModuleDecl) -> None:
-        ct = self.class_types.get("Bool")
+    def _validate_boolean_declarations(self, ns: Namespace) -> None:
+        ct = self.class_types.get(BOOL_KEY)
         if ct is None or ("value", I8) not in ct.fields:
-            raise SemanticError("stdlib::types::bool requires class Bool with an I8 value field", mod.location)
+            raise SemanticError("stdlib::types::bool requires class Bool with an I8 value field", ns.decl.location)
         for name in ("true", "false"):
-            sym = self.scopes.current.lookup_local(name)
+            sym = ns.members.get(name)
             if not (sym and sym.is_static and isinstance(sym.declaration, VarDecl)
                     and isinstance(sym.type, PtrType_) and isinstance(sym.type.inner, ClassType)
                     and sym.type.inner.is_boolean):
-                raise SemanticError(f"stdlib::types::bool must declare [[static]] Bool {name} = Init<Bool>(...)", mod.location)
+                raise SemanticError(f"stdlib::types::bool must declare [[static]] Bool {name} = Init<Bool>(...)", ns.decl.location)
             self.boolean_declarations[name] = sym.declaration
 
     def _check_duplicate_top_level_declarations(self, mod: ModuleDecl) -> None:
         seen: dict[str, str] = {}
         for node in mod.body:
-            if not isinstance(node, (AliasDecl, ClassDecl, TypeDecl, FunctionDecl, VarDecl)):
+            if not isinstance(node, _MEMBER_KINDS):
                 continue
             name = node.name
+            kind = self._decl_kind(node)
             self._reject_unsupported_receiver_name(
                 name,
-                f"top-level {self._decl_kind(node)}",
+                f"top-level {kind}",
                 getattr(node, "location", None),
             )
-            if name.startswith("__"):
+            if name.startswith("__") and not isinstance(node, ModuleDecl):
                 raise SemanticError(
                     f"top-level declaration '{name}' uses reserved internal prefix '__'",
                     getattr(node, "location", None),
@@ -443,96 +801,19 @@ class TypeChecker:
                     hint="rename the class; Storeable is provided by stdlib/core/storeable.vl",
                 )
             if name in seen:
+                if "module" in (kind, seen[name]):
+                    raise SemanticError(
+                        f"'{name}' is declared both as a module and as a "
+                        f"{kind if kind != 'module' else seen[name]} in module '{mod.name}'",
+                        getattr(node, "location", None),
+                        hint="a module and another declaration of one module cannot share a name",
+                    )
                 raise SemanticError(
                     f"duplicate top-level declaration '{name}'",
                     getattr(node, "location", None),
                     hint=f"'{name}' was already declared as a {seen[name]} in this module",
                 )
-            seen[name] = self._decl_kind(node)
-
-    def _register_top_level_names(self, mod: ModuleDecl) -> None:
-        module_key = self._module_key(mod)
-        for node in mod.body:
-            if not isinstance(node, (AliasDecl, ClassDecl, TypeDecl, FunctionDecl, VarDecl)):
-                continue
-            desc = f"{self._decl_kind(node)} '{node.name}'"
-            previous = self._included_top_level_names.get(node.name)
-            if previous is not None:
-                prev_key, prev_desc = previous
-                if prev_key == module_key and prev_desc == desc:
-                    continue
-                raise SemanticError(
-                    f"top-level declaration '{node.name}' conflicts with included {prev_desc}",
-                    getattr(node, "location", None),
-                    hint="Vela currently emits a flat program namespace; rename one declaration or compile it separately",
-                )
-            self._included_top_level_names[node.name] = (module_key, desc)
-
-    def _register_assembly_labels(self, mod: ModuleDecl) -> None:
-        module_key = self._module_key(mod)
-        for label, node, desc in self._assembly_label_declarations(mod):
-            if label == "main" and not (
-                isinstance(node, FunctionDecl) and node.name == "main"
-            ):
-                raise SemanticError(
-                    f"assembly label 'main' for {desc} conflicts with the program entry label",
-                    getattr(node, "location", None),
-                    hint="rename the declaration; the backend always emits a top-level 'main:' entry label",
-                )
-            if label == "space":
-                raise SemanticError(
-                    f"assembly label 'space' for {desc} conflicts with the data section label",
-                    getattr(node, "location", None),
-                    hint="rename the declaration; the backend always emits a top-level 'space:' data label",
-                )
-            previous = self._assembly_labels.get(label)
-            if previous is not None:
-                prev_key, prev_desc = previous
-                if prev_key == module_key and prev_desc == desc:
-                    continue
-                raise SemanticError(
-                    f"assembly label '{label}' for {desc} conflicts with {prev_desc}",
-                    getattr(node, "location", None),
-                    hint="Vela currently emits flat CPU labels; rename one declaration to avoid the collision",
-                )
-            self._assembly_labels[label] = (module_key, desc)
-
-    def _assembly_label_declarations(
-        self,
-        mod: ModuleDecl,
-    ) -> list[tuple[str, ASTNode, str]]:
-        labels: list[tuple[str, ASTNode, str]] = []
-        for node in mod.body:
-            if isinstance(node, FunctionDecl) and not node.is_skeleton:
-                labels.append((node.name, node, f"function '{node.name}'"))
-            elif isinstance(node, VarDecl):
-                labels.append((node.name, node, f"global variable '{node.name}'"))
-            elif isinstance(node, ClassDecl):
-                labels.append((
-                    f"__vtable_{node.name}",
-                    node,
-                    f"vtable for class '{node.name}'",
-                ))
-                if node.on_alloc is not None and not node.on_alloc.is_skeleton:
-                    labels.append((
-                        f"{node.name}_OnAlloc",
-                        node.on_alloc,
-                        f"OnAlloc for class '{node.name}'",
-                    ))
-                labels.append((
-                    f"{node.name}_OnFree",
-                    node.on_free or node,
-                    f"OnFree slot for class '{node.name}'",
-                ))
-                for method in node.methods:
-                    if method.is_skeleton:
-                        continue
-                    labels.append((
-                        f"{node.name}_{method.name}",
-                        method,
-                        f"method '{node.name}.{method.name}'",
-                    ))
-        return labels
+            seen[name] = kind
 
     def _decl_kind(self, node: ASTNode) -> str:
         if isinstance(node, AliasDecl):
@@ -545,71 +826,30 @@ class TypeChecker:
             return "function"
         if isinstance(node, VarDecl):
             return "variable"
+        if isinstance(node, ModuleDecl):
+            return "module"
         return "declaration"
-
-    def _module_key(self, mod: ModuleDecl) -> tuple[str, str]:
-        filename = mod.location.file if mod.location is not None else ""
-        return (filename, mod.name)
 
     def _is_builtin_storeable_module(self, mod: ModuleDecl) -> bool:
         filename = mod.location.file if mod.location is not None else ""
         normalized = filename.replace("\\", "/")
         return mod.name == "storeable" and normalized.endswith("stdlib/core/storeable.vl")
 
-    def _has_imported_module(self, mod: ModuleDecl) -> bool:
-        key = self._module_key(mod)
-        return any(self._module_key(existing) == key for existing in self.imported_modules)
-
-    def _module_classes(self, mod: ModuleDecl) -> list[ClassDecl]:
-        return [node for node in mod.body if isinstance(node, ClassDecl)]
-
-    def _define_local_type_placeholders(self, mod: ModuleDecl) -> None:
-        for node in mod.body:
-            if isinstance(node, ClassDecl):
-                self.scopes.define(node.name, Symbol(
-                    name=node.name,
-                    type=ClassType(name=node.name, parent=node.parent,
-                                   is_boolean=(mod is self._boolean_module and node.name == "Bool")),
-                    kind="class",
-                ))
-            elif isinstance(node, TypeDecl):
-                self.scopes.define(node.name, Symbol(
-                    name=node.name,
-                    type=TypeDeclType(
-                        name=node.name,
-                        methods=tuple(m.name for m in node.methods),
-                    ),
-                    kind="type",
-                ))
-
-    def _lookup_visible_symbol(self, name: str, kinds: set[str]) -> Symbol | None:
-        scope = self.scopes.current
-        while scope is not None:
-            sym = scope.lookup_local(name)
-            if sym is not None and sym.kind in kinds:
-                return sym
-            scope = scope.parent
-        return None
-
     def _collect_class_fields(self, class_name: str) -> tuple[tuple[str, VelaType], ...]:
         cls = self.class_decls.get(class_name)
         if cls is None:
             return ()
         fields: list[tuple[str, VelaType]] = []
-        if cls.parent and cls.parent in self.class_decls:
-            parent_type = self.class_types.get(cls.parent)
-            if parent_type is not None:
-                fields.extend(parent_type.fields)
-            else:
-                fields.extend(self._collect_class_fields(cls.parent))
+        if cls.parent_key in self.class_decls:
+            fields.extend(self._collect_class_fields(cls.parent_key))
         fields.extend((f.name, self._resolve_type(f.type_expr)) for f in cls.fields)
         return tuple(fields)
 
     def _check_inherited_field_conflicts(self, classes: list[ClassDecl]) -> None:
         for cls in classes:
-            if not cls.parent or cls.parent not in self.class_decls:
+            if cls.parent_key not in self.class_decls:
                 continue
-            inherited = {name for name, _ in self._collect_class_fields(cls.parent)}
+            inherited = {name for name, _ in self._collect_class_fields(cls.parent_key)}
             for field in cls.fields:
                 if field.name in inherited:
                     raise SemanticError(
@@ -617,92 +857,6 @@ class TypeChecker:
                         field.location,
                         hint="use a distinct field name; inherited fields are already present",
                     )
-
-    def _process_imports(self, imports: list[ImportDecl]) -> None:
-        """Resolve each import and check the imported module's declarations."""
-        for imp in imports:
-            if "*" in imp.modules:
-                imported_mods = self._module_resolver.resolve_all(imp.package)
-                for imported_mod in imported_mods:
-                    if imp.package == ["stdlib", "types"] and imported_mod.name == "bool":
-                        self._boolean_module = imported_mod
-                    if not self._has_imported_module(imported_mod):
-                        self.imported_modules.append(imported_mod)
-                    self._check_module(imported_mod)
-                    self._inject_imported_symbols(imported_mod)
-            else:
-                for mod_name in imp.modules:
-                    imported_mod = self._module_resolver.resolve(imp.package, mod_name)
-                    if imp.package == ["stdlib", "types"] and mod_name == "bool":
-                        self._boolean_module = imported_mod
-                    if not self._has_imported_module(imported_mod):
-                        self.imported_modules.append(imported_mod)
-                    self._check_module(imported_mod)
-                    self._inject_imported_symbols(imported_mod)
-
-    def _check_import_names(self, imports: list[ImportDecl]) -> None:
-        for imp in imports:
-            for segment in imp.package:
-                self._reject_unsupported_receiver_name(
-                    segment,
-                    "import package",
-                    imp.location,
-                )
-            for module_name in imp.modules:
-                if module_name == "*":
-                    continue
-                self._reject_unsupported_receiver_name(
-                    module_name,
-                    "import module",
-                    imp.location,
-                )
-
-    def _inject_imported_symbols(self, mod: ModuleDecl) -> None:
-        """Expose imported top-level declarations in the current module scope."""
-        module_key = self._module_key(mod)
-        exports = self._module_export_symbols.get(module_key)
-        if exports is None:
-            raise SemanticError(
-                f"circular import detected while resolving module '{mod.name}'",
-                mod.location,
-                hint="break the cycle by moving shared declarations into a third module",
-            )
-
-        for name, exported in exports.items():
-            symbol = self._copy_symbol(exported)
-            self.scopes.define(name, symbol)
-            if symbol.kind == "alias":
-                self.aliases[name] = symbol.type
-
-    def _collect_module_export_symbols(self, mod: ModuleDecl) -> dict[str, Symbol]:
-        """Snapshot declarations resolved in ``mod`` without its imported names."""
-        exports: dict[str, Symbol] = {}
-        for node in mod.body:
-            if not isinstance(node, (AliasDecl, ClassDecl, TypeDecl, FunctionDecl, VarDecl)):
-                continue
-            if isinstance(node, FunctionDecl) and node.is_skeleton:
-                continue
-            symbol = self.scopes.current.lookup_local(node.name)
-            if symbol is not None:
-                exports[node.name] = self._copy_symbol(symbol)
-        return exports
-
-    @staticmethod
-    def _copy_symbol(symbol: Symbol) -> Symbol:
-        return Symbol(
-            name=symbol.name,
-            type=symbol.type,
-            kind=symbol.kind,
-            scope_depth=symbol.scope_depth,
-            offset=symbol.offset,
-            is_global=symbol.is_global,
-            is_static=symbol.is_static,
-            declaration=symbol.declaration,
-            params=list(symbol.params),
-            return_type=symbol.return_type,
-            class_name=symbol.class_name,
-            visible=symbol.visible,
-        )
 
     def _check_signature_value_types(self, fn: FunctionDecl) -> None:
         for param in fn.params:
@@ -774,6 +928,9 @@ class TypeChecker:
             pty = self._resolve_type(p.type_expr)
             self._check_value_storage_type(pty, f"parameter '{p.name}'", p.location)
             self.scopes.define(p.name, Symbol(name=p.name, type=pty, kind="param"))
+        current_class = self.class_decls.get(self._current_class) if self._current_class else None
+        if current_class is not None and fn is current_class.on_alloc:
+            self._check_base_initializer(current_class, fn)
         for stmt in fn.body:
             self._check_stmt(stmt)
         expected = self._resolve_type(fn.return_type)
@@ -819,7 +976,7 @@ class TypeChecker:
         declaration = getattr(expr, "resolved_declaration", None)
         if not any(declaration is node for node in self.boolean_declarations.values()):
             return False
-        constructor = self.class_decls["Bool"].on_alloc
+        constructor = self.class_decls[BOOL_KEY].on_alloc
         if constructor is None or len(constructor.body) != 1:
             return False
         assignment = constructor.body[0]
@@ -838,8 +995,8 @@ class TypeChecker:
         return payload is not None and payload != 0
 
     def _check_class(self, cls: ClassDecl) -> None:
-        self._current_class = cls.name
-        ct = self.class_types.get(cls.name)
+        self._current_class = cls.key
+        ct = self.class_types.get(cls.key)
         self.scopes.push(cls.name)
         # implicit receiver pointer
         if ct:
@@ -847,12 +1004,15 @@ class TypeChecker:
                 name="self", type=self._class_reference(ct, cls.name), kind="param",
             ))
         # fields accessible via self
-        for field_name, field_type in self._collect_class_fields(cls.name):
+        for field_name, field_type in self._collect_class_fields(cls.key):
+            owner, fld = self._field_declaration(cls.key, field_name)
             self.scopes.define(field_name, Symbol(
                 name=field_name,
                 type=field_type,
                 kind="var",
-                class_name=cls.name,
+                class_name=owner.key,
+                visible=self._field_is_public(fld),
+                owner=self._namespace_of(owner.key),
             ))
 
         self._check_class_method_overrides(cls)
@@ -869,12 +1029,24 @@ class TypeChecker:
         self._current_class = None
 
     def _check_class_method_overrides(self, cls: ClassDecl) -> None:
-        if not cls.parent or cls.parent not in self.class_decls:
+        parent = self.class_parent(cls)
+        if parent is None:
             return
         for method in cls.methods:
-            parent_method = self._find_method_decl(cls.parent, method.name)
+            parent_method = self._find_method_decl(parent, method.name)
             if parent_method is None:
                 continue
+            parent_owner = parent_method.key.rsplit(".", 1)[0]
+            if not self._method_is_public(parent_method) and not self._sees_privates_of(
+                    self._namespace_of(parent_owner)):
+                # It would silently take over the slot of a method this module cannot see.
+                raise SemanticError(
+                    f"method '{method.name}' of class '{cls.name}' has the name of the private method "
+                    f"'{parent_method.name}' of class {self.class_types[parent_owner]}, "
+                    f"which module '{self._current_ns.key}' cannot see",
+                    method.location,
+                    hint="rename the method, or mark the parent's method [[visible]]",
+                )
             expected_ret = self._resolve_type(parent_method.return_type)
             actual_ret = self._resolve_type(method.return_type)
             expected_params = [self._resolve_type(p.type_expr) for p in parent_method.params]
@@ -889,9 +1061,9 @@ class TypeChecker:
             )
 
     def _check_skeleton_signatures(self, cls: ClassDecl) -> None:
-        if not cls.parent or cls.parent not in self.type_decls:
+        if cls.parent_key not in self.type_decls:
             return
-        parent_type = self.type_decls[cls.parent]
+        parent_type = self.type_decls[cls.parent_key]
         methods = {method.name: method for method in cls.methods}
         for skeleton in parent_type.methods:
             if not skeleton.is_skeleton:
@@ -950,7 +1122,7 @@ class TypeChecker:
             receiver = getattr(expr.obj, "inferred_type", None)
             if isinstance(receiver, PtrType_):
                 receiver = receiver.inner
-            prefix = f"{receiver.name}." if isinstance(receiver, ClassType) else ""
+            prefix = f"{receiver}." if isinstance(receiver, ClassType) else ""
             return f"{prefix}{expr.method}()"
         if isinstance(expr, CallExpr) and isinstance(expr.callee, IdentifierExpr):
             return f"{expr.callee.name}()"
@@ -1005,7 +1177,10 @@ class TypeChecker:
                     span=self._expr_span(stmt.target),
                     hint="assign to a variable, field, pointer dereference, or indexed pointer element",
                 )
-            target_ty = self._check_expr(stmt.target)
+            target_ty = self._check_expr(stmt.target, object_ok=True)
+            if isinstance(target_ty, (ClassType, TypeDeclType)):
+                self._check_object_copy(stmt, target_ty)
+                return
             self._reject_static_write(stmt.target)
             value_ty = self._check_expr(stmt.value)
             if (
@@ -1154,7 +1329,7 @@ class TypeChecker:
                 "ASM binding variable",
                 binding.location,
             )
-            sym = self.scopes.lookup(binding.variable)
+            sym = self._lookup_name(binding.variable, binding.location)
             if sym is None or sym.kind not in {"var", "param"}:
                 raise self._undefined_name_error(
                     "ASM binding variable",
@@ -1163,13 +1338,92 @@ class TypeChecker:
                     self._location_span(binding.location, len(binding.variable)),
                     self.scopes.visible_names(kinds={"var", "param"}),
                 )
+            binding.key = sym.declaration.key if sym.is_global else None
+
+        # ASM names a Vela function or global like a bare name in this scope.
+        references, _, _ = asm_control_flow(stmt.body)
+        branches = asm_branch_targets(stmt.body)
+        self._asm_labels.update(asm_label_names(stmt.body))
+        for name in sorted(references):
+            sym = self._lookup_name(name, stmt.location)
+            key = getattr(sym.declaration, "key", None) if sym is not None and sym.kind in {"func", "var"} else None
+            if key is not None:
+                stmt.names[name] = key
+            elif name in branches and name not in RUNTIME_NAMES:
+                self._asm_branches.append((name, stmt.location))
+
+    def _reject_module_member_access(self, obj: Expr | None, member: str) -> None:
+        """`geo.Area()`: '.' reaches into objects only; modules use '::'."""
+        if not isinstance(obj, IdentifierExpr):
+            return
+        sym = self._lookup_name(obj.name, obj.location)
+        if sym is not None and sym.kind in {"module", "folder"}:
+            raise SemanticError(
+                f"'{obj.name}' is a {sym.kind}, not an object; '.' reaches fields and methods of objects",
+                obj.location,
+                span=self._expr_span(obj, len(obj.name)),
+                hint=f"use {obj.name}::{member}",
+            )
 
     def _valid_asm_register(self, register: str) -> bool:
         if not register.startswith("R") or not register[1:].isdigit():
             return False
         return 0 <= int(register[1:]) <= 9
 
-    def _check_expr(self, expr: Expr) -> VelaType:
+    def _check_object_copy(self, stmt: Assignment, target_ty: VelaType) -> None:
+        """`*y = *x;` copies the fields of two objects of the same static class."""
+        if stmt.op != "=":
+            raise SemanticError(
+                f"operator '{stmt.op}' cannot be applied to a {target_ty} object",
+                stmt.location,
+                span=self._expr_span(stmt.target),
+                hint="objects are used by reference; only `*y = *x;` copies an object",
+            )
+        if isinstance(target_ty, TypeDeclType):
+            raise SemanticError(
+                f"cannot copy through type '{target_ty}': a type has no fields",
+                stmt.location,
+                span=self._expr_span(stmt.target),
+                hint="copy through references of the objects' class",
+            )
+        operand = stmt.target.operand if isinstance(stmt.target, DerefExpr) else None
+        if isinstance(operand, IdentifierExpr) and getattr(operand, "is_static_object", False):
+            raise SemanticError(
+                f"static object '{operand.name}' is immutable and has no writable binding address",
+                stmt.location,
+                span=self._expr_span(stmt.target),
+            )
+        value_ty = self._check_expr(stmt.value, object_ok=True)
+        if not isinstance(value_ty, ClassType):
+            raise SemanticError(
+                f"cannot assign {value_ty} to a {target_ty} object; objects are used by reference",
+                getattr(stmt.value, "location", None),
+                span=self._expr_span(stmt.value),
+                hint="copy an object with `*y = *x;`, or assign the reference itself",
+            )
+        if value_ty != target_ty:
+            raise SemanticError(
+                f"cannot copy a {value_ty} object into a {target_ty} object; "
+                "an object copy requires the same class",
+                stmt.location,
+                span=self._expr_span(stmt.value),
+                hint="copy between references of the same static class (no slicing)",
+            )
+        stmt.copied_class = target_ty
+
+    def _check_expr(self, expr: Expr, *, object_ok: bool = False) -> VelaType:
+        """Type of ``expr``. An object (`*x` of class type) is a value only where ``object_ok``."""
+        ty = self._check_expr_type(expr)
+        if isinstance(ty, (ClassType, TypeDeclType)) and not object_ok:
+            raise SemanticError(
+                f"a {ty} object cannot be used as a value; objects are used by reference",
+                getattr(expr, "location", None),
+                span=self._expr_span(expr),
+                hint="use the reference itself, or copy fields with `*y = *x;`",
+            )
+        return ty
+
+    def _check_expr_type(self, expr: Expr) -> VelaType:
         if isinstance(expr, IntLiteral):
             if expr.value < 0 or expr.value > 0xFFFF:
                 raise SemanticError(
@@ -1209,7 +1463,7 @@ class TypeChecker:
                 expr.location,
                 self._expr_span(expr, len(expr.name)),
             )
-            sym = self.scopes.lookup(expr.name)
+            sym = self._lookup_name(expr.name, expr.location)
             if sym is None:
                 raise self._undefined_name_error(
                     "identifier",
@@ -1218,6 +1472,13 @@ class TypeChecker:
                     self._expr_span(expr, len(expr.name)),
                     self.scopes.visible_names(),
                 )
+            if sym.kind in {"module", "folder"}:
+                raise SemanticError(
+                    f"'{expr.name}' is a {sym.kind}, not a value",
+                    expr.location,
+                    span=self._expr_span(expr, len(expr.name)),
+                    hint=f"reach its elements with a path: {expr.name}::Name",
+                )
             if sym.kind not in {"var", "param"}:
                 raise SemanticError(
                     f"'{expr.name}' is a {sym.kind}, not a value",
@@ -1225,9 +1486,15 @@ class TypeChecker:
                     span=self._expr_span(expr, len(expr.name)),
                     hint="use variables, parameters, fields, or call functions with parentheses",
                 )
+            if sym.class_name is not None and not self._accessible(sym):
+                raise self._private_error(
+                    f"field '{expr.name}' of class {self.class_types[sym.class_name]}", sym.owner,
+                    expr.location, self._expr_span(expr, len(expr.name)),
+                )
             expr.inferred_type = sym.type
             expr.resolved_declaration = sym.declaration
             expr.is_static_object = sym.is_static
+            expr.key = sym.declaration.key if sym.is_global else None
             return sym.type
         if isinstance(expr, BinaryExpr):
             lt = self._check_expr(expr.left)
@@ -1326,7 +1593,7 @@ class TypeChecker:
                 expr.callee.location,
                 self._expr_span(expr.callee, len(expr.callee.name)),
             )
-            sym = self.scopes.lookup(expr.callee.name)
+            sym = self._lookup_name(expr.callee.name, expr.callee.location)
             arg_types = [self._check_expr(a) for a in expr.args]
             if sym is None:
                 raise self._undefined_name_error(
@@ -1344,10 +1611,12 @@ class TypeChecker:
                 )
             self._check_call_arity(expr.callee.name, len(sym.params), len(expr.args), expr)
             self._check_argument_types(expr.callee.name, sym.params, arg_types, expr.args)
+            expr.callee.key = sym.declaration.key
             expr.inferred_type = sym.return_type
             return sym.return_type
         if isinstance(expr, MethodCallExpr):
-            obj_type = self._check_expr(expr.obj)
+            self._reject_module_member_access(expr.obj, f"{expr.method}()")
+            obj_type = self._check_expr(expr.obj, object_ok=True)
             for a in expr.args:
                 self._check_expr(a)
             # reject method calls on bare primitive types
@@ -1363,7 +1632,7 @@ class TypeChecker:
                 )
             # resolve return type from class methods if possible
             cls_type = None
-            if isinstance(obj_type, PtrType_) and isinstance(obj_type.inner, ClassType):
+            if isinstance(obj_type, PtrType_) and isinstance(obj_type.inner, (ClassType, TypeDeclType)):
                 cls_type = obj_type.inner
             elif isinstance(obj_type, ClassType):
                 cls_type = obj_type
@@ -1377,22 +1646,23 @@ class TypeChecker:
                         expr.method_location or expr.location,
                         self._location_span(expr.method_location or expr.location, len(expr.method)),
                         candidates,
-                        owner=f"type '{cls_type.name}'",
+                        owner=f"type '{cls_type}'",
                     )
                 arg_types = [getattr(a, "inferred_type", None) or self._check_expr(a) for a in expr.args]
                 param_types = [self._resolve_type(p.type_expr) for p in method_decl.params]
                 self._check_call_arity(
-                    f"{cls_type.name}.{expr.method}",
+                    f"{cls_type}.{expr.method}",
                     len(param_types),
                     len(expr.args),
                     expr,
                 )
                 self._check_argument_types(
-                    f"{cls_type.name}.{expr.method}",
+                    f"{cls_type}.{expr.method}",
                     param_types,
                     arg_types,
                     expr.args,
                 )
+                self._check_method_access(method_decl, expr.method_location or expr.location)
                 ret = self._resolve_type(method_decl.return_type)
                 expr.inferred_type = ret
                 return ret
@@ -1403,7 +1673,8 @@ class TypeChecker:
                 hint="use methods only on class values or Ptr<Class> values",
             )
         if isinstance(expr, FieldAccessExpr):
-            ot = self._check_expr(expr.obj)
+            self._reject_module_member_access(expr.obj, expr.field_name)
+            ot = self._check_expr(expr.obj, object_ok=True)
             # reject field access on bare primitive types
             actual = ot
             if isinstance(actual, PtrType_):
@@ -1420,6 +1691,13 @@ class TypeChecker:
                 class_type = self.class_types.get(ot.inner.name, ot.inner)
                 for fn, ft in class_type.fields:
                     if fn == expr.field_name:
+                        owner, fld = self._field_declaration(class_type.name, fn)
+                        ns = self._namespace_of(owner.key)
+                        if not self._field_is_public(fld) and not self._sees_privates_of(ns):
+                            raise self._private_error(
+                                f"field '{fn}' of class {self.class_types[owner.key]}", ns,
+                                expr.field_location or expr.location,
+                            )
                         expr.inferred_type = ft
                         return ft
                 raise self._undefined_name_error(
@@ -1428,7 +1706,7 @@ class TypeChecker:
                     expr.field_location or expr.location,
                     self._location_span(expr.field_location or expr.location, len(expr.field_name)),
                     [name for name, _ in class_type.fields],
-                    owner=f"type '{ot.inner.name}'",
+                    owner=f"type '{ot.inner}'",
                 )
             raise SemanticError(
                 f"field access requires a class instance, got {ot}",
@@ -1481,11 +1759,11 @@ class TypeChecker:
             expr.inferred_type = ot.inner
             return expr.inferred_type
         if isinstance(expr, AddressOfExpr):
-            ot = self._check_expr(expr.operand)
+            ot = self._check_expr(expr.operand, object_ok=True)
             if isinstance(expr.operand, IdentifierExpr):
                 self._reject_static_write(expr.operand)
             if isinstance(expr.operand, IdentifierExpr):
-                sym = self.scopes.lookup(expr.operand.name)
+                sym = self._lookup_name(expr.operand.name, expr.operand.location)
                 resolves_to_current_field = (
                     sym is not None
                     and self._current_class is not None
@@ -1505,8 +1783,8 @@ class TypeChecker:
             expr.inferred_type = PtrType_(inner=ot)
             return expr.inferred_type
         if isinstance(expr, InitExpr):
-            visible_class = self._lookup_visible_symbol(expr.class_name, {"class"})
-            if visible_class is None and self.scopes.current.depth != 0:
+            visible_class = self._lookup_name(expr.class_name, expr.location)
+            if visible_class is None or visible_class.kind != "class":
                 raise self._undefined_name_error(
                     "class",
                     expr.class_name,
@@ -1514,23 +1792,11 @@ class TypeChecker:
                     self._location_span(expr.location, len("Init")),
                     self.scopes.visible_names(kinds={"class"}),
                 )
-            ct = (
-                visible_class.type
-                if visible_class is not None and isinstance(visible_class.type, ClassType)
-                else self.class_types.get(expr.class_name)
-            )
-            if ct is None:
-                raise self._undefined_name_error(
-                    "class",
-                    expr.class_name,
-                    expr.location,
-                    self._location_span(expr.location, len("Init")),
-                    self.class_types.keys(),
-                )
+            ct = self.class_types.get(visible_class.type.name, visible_class.type)
+            expr.class_key = ct.name
             self._check_init_args(expr)
             # bool.vl itself must build true/false with Init<Bool>; everyone else uses them.
-            boolean_file = self._boolean_module.location.file if self._boolean_module and self._boolean_module.location else None
-            if ct.is_boolean and (expr.location is None or expr.location.file != boolean_file):
+            if ct.is_boolean and self._current_ns is not None and self._current_ns.key != "::".join(BOOL_MODULE):
                 self.diagnostics.warn(
                     "explicit Init<Bool> creates a separate mutable Bool; use true or false",
                     expr.location,
@@ -1575,43 +1841,44 @@ class TypeChecker:
             return expr.inferred_type
         if isinstance(expr, MultiDispatchExpr):
             arg_types = [self._check_expr(arg) for arg in expr.args]
+            target_types: list[ClassType | TypeDeclType] = []
             for t in expr.targets:
-                target_ty = self._check_expr(t)
-                cls_type = None
-                if isinstance(target_ty, PtrType_) and isinstance(target_ty.inner, ClassType):
-                    cls_type = target_ty.inner
-                elif isinstance(target_ty, ClassType):
-                    cls_type = target_ty
-                if cls_type is None:
+                target_ty = self._check_expr(t, object_ok=True)
+                if is_object_reference(target_ty):
+                    target_ty = target_ty.inner
+                if not isinstance(target_ty, (ClassType, TypeDeclType)):
                     raise SemanticError(
                         f"multi-dispatch target must be a class instance, got {target_ty}",
                         getattr(t, "location", None),
                         span=self._expr_span(t),
                         hint="use {a, b}.method(...) only with class values",
                     )
-                method_decl = self._find_method_decl(cls_type.name, expr.method)
-                if method_decl is None:
-                    raise self._undefined_name_error(
-                        "method",
-                        expr.method,
-                        expr.location,
-                        self._expr_span(expr),
-                        self._class_method_names(cls_type.name),
-                        owner=f"type '{cls_type.name}'",
-                    )
-                param_types = [self._resolve_type(p.type_expr) for p in method_decl.params]
-                self._check_call_arity(
-                    f"{cls_type.name}.{expr.method}",
-                    len(param_types),
-                    len(expr.args),
-                    expr,
+                target_types.append(target_ty)
+            owner = self._dispatch_owner(target_types, expr.method)
+            if owner is None:
+                names = [str(ty) for ty in dict.fromkeys(target_types)]
+                listed = " and ".join([", ".join(names[:-1]), names[-1]]) if len(names) > 1 else names[0]
+                raise SemanticError(
+                    f"multi-dispatch targets {listed} have no common ancestor other than "
+                    f"Storeable with a method '{expr.method}'",
+                    expr.location,
+                    span=self._expr_span(expr),
+                    hint="the targets must share a class or type ancestor that declares or inherits the method",
                 )
-                self._check_argument_types(
-                    f"{cls_type.name}.{expr.method}",
-                    param_types,
-                    arg_types,
-                    expr.args,
+            method_decl = self._find_method_decl(owner.name, expr.method)
+            self._check_method_access(method_decl, expr.location)
+            ret = self._resolve_type(method_decl.return_type)
+            if ret != U0:
+                raise SemanticError(
+                    f"multi-dispatch method '{owner}.{expr.method}' must return U0, got {ret}",
+                    expr.location,
+                    span=self._expr_span(expr),
+                    hint="a multi-dispatch call discards results, so its method shall return U0",
                 )
+            param_types = [self._resolve_type(p.type_expr) for p in method_decl.params]
+            self._check_call_arity(f"{owner}.{expr.method}", len(param_types), len(expr.args), expr)
+            self._check_argument_types(f"{owner}.{expr.method}", param_types, arg_types, expr.args)
+            expr.owner_key = owner.name
             expr.inferred_type = U0
             return U0
         raise SemanticError(
@@ -1744,11 +2011,11 @@ class TypeChecker:
             and not isinstance(source, PtrType_)
         ):
             return False
-        cls = self.class_decls.get(target.inner.name)
-        if cls is None or cls.on_alloc is None or not cls.on_alloc.params:
+        # A primitive converts only when it is the whole constructor argument list.
+        params = self._effective_on_alloc_params(target.inner.name)
+        if len(params) != 1:
             return False
-        first_param = cls.on_alloc.params[0]
-        expected = self._resolve_type(first_param.type_expr)
+        expected = self._resolve_type(params[0].type_expr)
         return self._argument_compatible(expected, source, expr)
 
     def _is_lvalue_expr(self, expr: Expr) -> bool:
@@ -1831,50 +2098,137 @@ class TypeChecker:
         )
 
     def _find_method_decl(self, class_name: str, method_name: str) -> FunctionDecl | None:
-        cls_decl = self.class_decls.get(class_name)
-        while cls_decl is not None:
-            for method in cls_decl.methods:
-                if method.name == method_name:
-                    return method
-            if not cls_decl.parent:
-                return None
-            cls_decl = self.class_decls.get(cls_decl.parent)
+        for method in self._visible_methods(class_name):
+            if method.name == method_name:
+                return method
         return None
 
     def _class_method_names(self, class_name: str) -> list[str]:
-        names: list[str] = []
-        cls_decl = self.class_decls.get(class_name)
+        return [method.name for method in self._visible_methods(class_name)]
+
+    @staticmethod
+    def _ancestors(ty: ClassType | TypeDeclType) -> list[ClassType | TypeDeclType]:
+        """``ty`` and its ancestors, nearest first: a class, its `type` chain, then its parent class."""
+        chain: list[ClassType | TypeDeclType] = []
+        while ty is not None:
+            chain.append(ty)
+            if isinstance(ty, ClassType):
+                interface = ty.interface
+                while interface is not None:
+                    chain.append(interface)
+                    interface = interface.parent
+            ty = ty.parent
+        return chain
+
+    def _dispatch_owner(self, targets: list[ClassType | TypeDeclType],
+                        method: str) -> ClassType | TypeDeclType | None:
+        """The nearest ancestor shared by every target, other than Storeable, that has ``method``."""
+        shared = set.intersection(*(set(self._ancestors(ty)) for ty in targets[1:])) if len(targets) > 1 else None
+        for candidate in self._ancestors(targets[0]):
+            if candidate.name == STOREABLE_KEY or (shared is not None and candidate not in shared):
+                continue
+            if self._find_method_decl(candidate.name, method) is not None:
+                return candidate
+        return None
+
+    def _visible_methods(self, owner: str) -> list[FunctionDecl]:
+        """Methods callable on a reference to class or `type` ``owner``, nearest first.
+
+        A `type` reference sees its skeletons, those of the types it extends,
+        and Storeable's methods.
+        """
+        methods: list[FunctionDecl] = []
+        if owner in self.type_decls:
+            for td in reversed(self.inheritance.type_chain(owner)):
+                methods.extend(td.methods)
+            owner = self.inheritance.root
+        cls_decl = self.class_decls.get(owner) if owner else None
         while cls_decl is not None:
-            names.extend(method.name for method in cls_decl.methods)
-            if not cls_decl.parent:
-                break
-            cls_decl = self.class_decls.get(cls_decl.parent)
-        return names
+            methods.extend(cls_decl.methods)
+            parent = self.class_parent(cls_decl)
+            cls_decl = self.class_decls.get(parent) if parent else None
+        return methods
+
+    def effective_on_alloc(self, class_name: str | None) -> ClassDecl | None:
+        """The class whose OnAlloc constructs ``class_name``: its own, else the nearest ancestor's."""
+        cls = self.class_decls.get(class_name) if class_name else None
+        while cls is not None:
+            if cls.on_alloc is not None:
+                return cls
+            parent = self.class_parent(cls)
+            cls = self.class_decls.get(parent) if parent else None
+        return None
+
+    def _effective_on_alloc_params(self, class_name: str | None) -> list[ParamDecl]:
+        owner = self.effective_on_alloc(class_name)
+        return owner.on_alloc.params if owner is not None else []
 
     def _check_init_args(self, expr: InitExpr) -> None:
-        cls = self.class_decls.get(expr.class_name)
-        if cls is None or cls.on_alloc is None:
-            expected_params: list[ParamDecl] = []
-        else:
-            expected_params = cls.on_alloc.params
-
-        self._check_call_arity(
+        self._check_named_args(
             f"Init<{expr.class_name}>",
-            len(expected_params),
-            len(expr.kwargs),
+            self._effective_on_alloc_params(expr.class_key),
+            expr.kwargs,
             expr,
         )
+
+    def _check_base_initializer(self, cls: ClassDecl, on_alloc: FunctionDecl) -> None:
+        """Validate how an OnAlloc passes arguments to its direct parent's OnAlloc."""
+        parent = cls.parent_key if cls.parent_key in self.class_decls else None
+        initializer = on_alloc.base_init
+        if initializer is None:
+            params = self._effective_on_alloc_params(parent)
+            if params:
+                expected = ", ".join(f"{p.name}: {self._resolve_type(p.type_expr)}" for p in params)
+                raise SemanticError(
+                    f"OnAlloc of class '{cls.name}' requires an initializer for its parent: "
+                    f": {cls.parent}({expected})",
+                    on_alloc.location,
+                    hint="write the initializer between the parameter list and the body",
+                )
+            return
+        if parent is None:
+            reason = (
+                f"'{cls.name}' extends type '{cls.parent}'" if cls.parent_key in self.type_decls
+                else f"'{cls.name}' has no explicit parent"
+            )
+            raise SemanticError(
+                f"OnAlloc initializer requires an explicit parent class; {reason}",
+                initializer.location,
+                hint="remove the initializer; only a parent class has an OnAlloc to call",
+            )
+        named = self._lookup_name(initializer.class_name, initializer.location)
+        if named is None or named.kind != "class" or named.type.name != parent:
+            raise SemanticError(
+                f"OnAlloc initializer names '{initializer.class_name}'; "
+                f"the direct parent class '{cls.parent}' must be initialized here",
+                initializer.location,
+                hint=f"write : {cls.parent}(...)",
+            )
+        initializer.class_key = parent
+        self._check_named_args(
+            initializer.class_name,
+            self._effective_on_alloc_params(parent),
+            initializer.kwargs,
+            initializer,
+        )
+
+    def _check_named_args(
+        self,
+        callable_name: str,
+        expected_params: list[ParamDecl],
+        kwargs: list[tuple[str, Expr]],
+        node: ASTNode,
+    ) -> None:
+        """Check `name: value` arguments against OnAlloc parameters, in order."""
+        self._check_call_arity(callable_name, len(expected_params), len(kwargs), node)
         expected_names = [param.name for param in expected_params]
-        for idx, ((name, value_expr), param) in enumerate(zip(expr.kwargs, expected_params), start=1):
+        for idx, ((name, value_expr), param) in enumerate(zip(kwargs, expected_params), start=1):
             if name != param.name:
                 hint = did_you_mean(name, expected_names)
                 if hint is None:
-                    hint = (
-                        "Init<T> arguments are named but currently lowered in "
-                        "OnAlloc parameter order"
-                    )
+                    hint = "named arguments follow the OnAlloc parameter order"
                 raise SemanticError(
-                    f"argument {idx} of Init<{expr.class_name}> is named '{name}', "
+                    f"argument {idx} of {callable_name} is named '{name}', "
                     f"expected '{param.name}'",
                     getattr(value_expr, "location", None),
                     span=self._expr_span(value_expr),
@@ -1884,7 +2238,7 @@ class TypeChecker:
             expected_ty = self._resolve_type(param.type_expr)
             if not self._argument_compatible(expected_ty, actual_ty, value_expr):
                 raise SemanticError(
-                    f"argument '{name}' of Init<{expr.class_name}> expects "
+                    f"argument '{name}' of {callable_name} expects "
                     f"{expected_ty}, got {self._mismatch_source_name(expected_ty, actual_ty)}",
                     getattr(value_expr, "location", None),
                     span=self._expr_span(value_expr),
@@ -1895,7 +2249,12 @@ class TypeChecker:
     def _mismatch_source_name(expected: VelaType, actual: VelaType) -> str:
         if isinstance(expected, PtrType_) and isinstance(expected.inner, ClassType):
             if isinstance(actual, ClassType):
-                return f"{actual.name} class value"
+                return f"{actual} class value"
+        if str(actual) == str(expected) and actual != expected:
+            # Same spelling, different entities: name the full path.
+            inner = actual.inner if isinstance(actual, PtrType_) else actual
+            if isinstance(inner, (ClassType, TypeDeclType)):
+                return f"{actual} ({inner.name})"
         return str(actual)
 
     @staticmethod
@@ -1907,6 +2266,11 @@ class TypeChecker:
         if isinstance(expected, PtrType_) and isinstance(expected.inner, ClassType):
             if isinstance(actual, ClassType):
                 return "pass an object reference, not a dereferenced class layout"
+        if is_object_reference(expected) and actual == NULL_PTR:
+            return f"a Ptr<U0> value becomes an object reference only through Cast<{expected}>(expr)"
+        if is_object_reference(expected) and is_object_reference(actual):
+            return (f"only references to {expected} or to its descendants convert implicitly; "
+                    f"use Cast<{expected}>(expr) to convert a reference to an ancestor or an unrelated class")
         return default
 
     def _numeric_common_type(
@@ -1933,7 +2297,9 @@ class TypeChecker:
             return self._int_literal_fits(literal_value, expected)
         if types_compatible(expected, actual):
             return True
-        return False
+        # The `null` literal itself converts to every pointer and reference;
+        # other Ptr<U0> values need Cast to become object references.
+        return isinstance(expr, NullLiteral) and isinstance(expected, PtrType_)
 
     def _int_literal_value(self, expr: Expr) -> int | None:
         if isinstance(expr, IntLiteral):
@@ -1978,28 +2344,34 @@ class TypeChecker:
         self._resolved_types[id(texpr)] = (texpr, resolved)
         return resolved
 
-    def _resolve_alias(self, name: str) -> VelaType:
-        declaration = self._pending_aliases.get(name)
-        if declaration is None:
-            return self.aliases[name]
-        if name in self._active_aliases:
+    def _resolve_alias(self, declaration: AliasDecl) -> VelaType:
+        """Resolve an alias in its own module, once; later uses read its symbol."""
+        pending = self._pending_aliases.get(id(declaration))
+        if pending is None:
+            raise SemanticError(f"alias '{declaration.name}' is already resolved", declaration.location)
+        _, ns, symbol = pending
+        if id(declaration) in self._active_aliases:
             raise SemanticError(
-                f"cyclic alias involving '{name}'",
+                f"cyclic alias involving '{declaration.name}'",
                 declaration.location,
                 hint="break the alias cycle by naming a concrete type",
             )
-        self._active_aliases.add(name)
+        self._active_aliases.add(id(declaration))
+        previous_scope, previous_ns = self.scopes.enter(ns.scope), self._current_ns
+        self._current_ns = ns
         try:
             resolved = self._resolve_type(declaration.target_type)
         finally:
-            self._active_aliases.remove(name)
-        self.aliases[name] = resolved
-        self._lookup_visible_symbol(name, {"alias"}).type = resolved
-        del self._pending_aliases[name]
+            self.scopes.enter(previous_scope)
+            self._current_ns = previous_ns
+            self._active_aliases.remove(id(declaration))
+        self.aliases[f"{ns.key}::{declaration.name}"] = resolved
+        symbol.type = resolved
+        del self._pending_aliases[id(declaration)]
         return resolved
 
     @staticmethod
-    def _class_reference(class_type: ClassType, source_name: str) -> PtrType_:
+    def _class_reference(class_type: ClassType | TypeDeclType, source_name: str) -> PtrType_:
         return PtrType_(
             inner=class_type, source_name=source_name, implicit_class_ref=True,
         )
@@ -2016,53 +2388,23 @@ class TypeChecker:
         if isinstance(texpr, NamedType):
             if texpr.name in PRIMITIVE_MAP:
                 return PRIMITIVE_MAP[texpr.name]
-            visible = self._lookup_visible_symbol(texpr.name, {"alias", "class", "type"})
+            visible = self._lookup_name(texpr.name, texpr.location)
             if visible is not None:
                 if visible.kind == "alias":
                     alias = (
-                        self._resolve_alias(texpr.name)
-                        if texpr.name in self._pending_aliases else visible.type
+                        self._resolve_alias(visible.declaration)
+                        if id(visible.declaration) in self._pending_aliases else visible.type
                     )
                     return (
                         replace(alias, source_name=texpr.name)
                         if isinstance(alias, PtrType_) else alias
                     )
                 if visible.kind == "class":
-                    if isinstance(visible.type, ClassType):
-                        return self._class_reference(visible.type, texpr.name)
-                    return self._class_reference(self.class_types.get(
-                        texpr.name,
-                        ClassType(name=texpr.name),
-                    ), texpr.name)
+                    return self._class_reference(
+                        self.class_types.get(visible.type.name, visible.type), texpr.name,
+                    )
                 if visible.kind == "type":
-                    return visible.type
-            # Outside an active module scope, keep the historical lookup path
-            # for IR generation and tests that resolve already-checked ASTs.
-            if self.scopes.current.depth != 0:
-                raise SemanticError(
-                    f"unknown type '{texpr.name}'",
-                    texpr.location,
-                    span=getattr(texpr, "span", None),
-                    hint="use a primitive type, class name, type declaration, alias, or Ptr<T>",
-                )
-            if texpr.name in self.aliases:
-                alias = self.aliases[texpr.name]
-                return replace(alias, source_name=texpr.name) if isinstance(alias, PtrType_) else alias
-            if texpr.name in self.class_types:
-                return self._class_reference(self.class_types[texpr.name], texpr.name)
-            if texpr.name in self.class_decls:
-                vt = self.vtables.get(texpr.name)
-                return self._class_reference(ClassType(
-                    name=texpr.name,
-                    parent=self.class_decls[texpr.name].parent,
-                    total_size=vt.class_size if vt else 2,
-                ), texpr.name)
-            if texpr.name in self.type_decls:
-                td = self.type_decls[texpr.name]
-                return TypeDeclType(
-                    name=td.name,
-                    methods=tuple(m.name for m in td.methods),
-                )
+                    return self._class_reference(visible.type, texpr.name)
             raise SemanticError(
                 f"unknown type '{texpr.name}'",
                 texpr.location,
@@ -2074,7 +2416,7 @@ class TypeChecker:
             if (
                 isinstance(inner, PtrType_)
                 and inner.implicit_class_ref
-                and isinstance(inner.inner, ClassType)
+                and isinstance(inner.inner, (ClassType, TypeDeclType))
             ):
                 inner = inner.inner
             return PtrType_(inner=inner, source_name=self._source_type_name(texpr))

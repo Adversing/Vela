@@ -1,7 +1,7 @@
 /*@docs
 Provides the boxed signed-integer type `Int`.
 
-Import it with `import stdlib::types::{int};`.
+`Int` belongs to the prelude: every module uses it without an import.
 */
 module int {
     import stdlib::types::{bool};
@@ -27,7 +27,7 @@ module int {
     }
     ```
     */
-    class Int {
+    [[visible]] class Int {
         /*@docs
         Stores the wrapped signed 16-bit value.
 
@@ -53,7 +53,7 @@ module int {
         its absolute value wraps and remains the minimum value. Does not mutate
         `value`.
         */
-        I16 Abs() {
+        [[visible]] I16 Abs() {
             I16 result = 0;
             ASM(
                 [[in]] R0 = value;
@@ -70,7 +70,7 @@ module int {
         Fixed-width overflow wraps; negating the minimum `I16` value therefore
         returns that same value.
         */
-        I16 Negate() {
+        [[visible]] I16 Negate() {
             ret 0 - value;
         }
 
@@ -80,7 +80,7 @@ module int {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsPositive() {
+        [[visible]] Bool IsPositive() {
             if (value > 0) {
                 ret true;
             }
@@ -93,7 +93,7 @@ module int {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsNegative() {
+        [[visible]] Bool IsNegative() {
             if (value < 0) {
                 ret true;
             }
@@ -106,7 +106,7 @@ module int {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsZero() {
+        [[visible]] Bool IsZero() {
             if (value == 0) {
                 ret true;
             }
@@ -121,7 +121,7 @@ module int {
         The operation uses fixed-width `I16` arithmetic and does not mutate
         `value`.
         */
-        I16 Add(I16 other) {
+        [[visible]] I16 Add(I16 other) {
             ret value + other;
         }
 
@@ -133,7 +133,7 @@ module int {
         The operation uses fixed-width `I16` arithmetic and does not mutate
         `value`.
         */
-        I16 Sub(I16 other) {
+        [[visible]] I16 Sub(I16 other) {
             ret value - other;
         }
 
@@ -144,7 +144,7 @@ module int {
 
         Products are truncated to `I16`; `value` is not modified.
         */
-        I16 Mul(I16 other) {
+        [[visible]] I16 Mul(I16 other) {
             ret value * other;
         }
 
@@ -157,7 +157,7 @@ module int {
         A zero divisor returns `0`. Fixed-width overflow wraps, and `value` is
         not modified.
         */
-        I16 Div(I16 other) {
+        [[visible]] I16 Div(I16 other) {
             ret value / other;
         }
 
@@ -169,7 +169,7 @@ module int {
         The quotient is truncated toward zero, so a nonzero remainder has the
         dividend's sign. A zero divisor returns `0`. Does not mutate `value`.
         */
-        I16 Mod(I16 other) {
+        [[visible]] I16 Mod(I16 other) {
             ret value % other;
         }
 
@@ -178,7 +178,7 @@ module int {
 
         The product is truncated to the fixed-width result.
         */
-        I16 Square() {
+        [[visible]] I16 Square() {
             ret value * value;
         }
 
@@ -189,7 +189,7 @@ module int {
         This also classifies negative even values correctly.
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsEven() {
+        [[visible]] Bool IsEven() {
             if (value % 2 == 0) {
                 ret true;
             }
@@ -203,7 +203,7 @@ module int {
         This also classifies negative odd values correctly.
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsOdd() {
+        [[visible]] Bool IsOdd() {
             if (value % 2 != 0) {
                 ret true;
             }
@@ -219,7 +219,7 @@ module int {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool Equals(I16 other) {
+        [[visible]] Bool Equals(I16 other) {
             if (value == other) {
                 ret true;
             }
@@ -235,7 +235,7 @@ module int {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool LessThan(I16 other) {
+        [[visible]] Bool LessThan(I16 other) {
             if (value < other) {
                 ret true;
             }
@@ -251,7 +251,7 @@ module int {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool GreaterThan(I16 other) {
+        [[visible]] Bool GreaterThan(I16 other) {
             if (value > other) {
                 ret true;
             }
@@ -265,7 +265,7 @@ module int {
         - Returns: `-1` when `value` is smaller, `1` when it is larger, or `0`
           when the values are equal.
         */
-        I16 Compare(I16 other) {
+        [[visible]] I16 Compare(I16 other) {
             if (value < other) {
                 ret 0 - 1;
             }
@@ -285,7 +285,7 @@ module int {
         difference above the positive `I16` range wraps. Does not mutate
         `value`.
         */
-        I16 AbsDiff(I16 other) {
+        [[visible]] I16 AbsDiff(I16 other) {
             if (value > other) {
                 ret value - other;
             }
@@ -299,7 +299,7 @@ module int {
 
         Does not mutate `value`.
         */
-        I16 MinWith(I16 other) {
+        [[visible]] I16 MinWith(I16 other) {
             I16 result = 0;
             ASM(
                 [[in]] R0 = value;
@@ -318,7 +318,7 @@ module int {
 
         Does not mutate `value`.
         */
-        I16 MaxWith(I16 other) {
+        [[visible]] I16 MaxWith(I16 other) {
             I16 result = 0;
             ASM(
                 [[in]] R0 = value;
@@ -341,7 +341,7 @@ module int {
         The bounds are not reordered or validated; the lower-bound check runs
         first when `lo > hi`. Does not mutate `value`.
         */
-        I16 Clamp(I16 lo, I16 hi) {
+        [[visible]] I16 Clamp(I16 lo, I16 hi) {
             if (value < lo) {
                 ret lo;
             }
@@ -362,7 +362,7 @@ module int {
         Reversed bounds produce false. Does not mutate `value`.
         The shared static result needs no allocation or `Free`.
         */
-        Bool Between(I16 lo, I16 hi) {
+        [[visible]] Bool Between(I16 lo, I16 hi) {
             if (value < lo) {
                 ret false;
             }
@@ -384,7 +384,7 @@ module int {
         so results involving that edge retain the implementation's wrapped
         semantics. Does not mutate `value`.
         */
-        I16 GcdWith(I16 other) {
+        [[visible]] I16 GcdWith(I16 other) {
             I16 a = value;
             I16 b = other;
             if (a < 0) {

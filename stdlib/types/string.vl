@@ -1,7 +1,7 @@
 /*@docs
 Provides the byte-oriented `String` view type.
 
-Import this module with `import stdlib::types::{string};`.
+`String` belongs to the prelude: every module uses it without an import.
 */
 module string {
     import stdlib::types::{bool};
@@ -29,7 +29,7 @@ module string {
     }
     ```
     */
-    class String {
+    [[visible]] class String {
         /*@docs
         Points to the first byte of the borrowed buffer.
 
@@ -69,7 +69,7 @@ module string {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsEmpty() {
+        [[visible]] Bool IsEmpty() {
             if (len == 0) {
                 ret true;
             }
@@ -84,7 +84,7 @@ module string {
         - `index`: Position to read. The caller must ensure
           `0 <= index < len`; this method performs no bounds check.
         */
-        U8 CharAt(I16 index) {
+        [[visible]] U8 CharAt(I16 index) {
             ret ptr[index];
         }
 
@@ -93,7 +93,7 @@ module string {
 
         The view must be non-empty; this method performs no bounds check.
         */
-        U8 First() {
+        [[visible]] U8 First() {
             ret ptr[0];
         }
 
@@ -102,7 +102,7 @@ module string {
 
         The view must be non-empty; this method performs no bounds check.
         */
-        U8 Last() {
+        [[visible]] U8 Last() {
             I16 idx = len - 1;
             ret ptr[idx];
         }
@@ -121,7 +121,7 @@ module string {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool Equals(Ptr<U8> otherPtr, I16 otherLen) {
+        [[visible]] Bool Equals(Ptr<U8> otherPtr, I16 otherLen) {
             if (len != otherLen) {
                 ret false;
             }
@@ -151,7 +151,7 @@ module string {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool StartsWith(Ptr<U8> otherPtr, I16 otherLen) {
+        [[visible]] Bool StartsWith(Ptr<U8> otherPtr, I16 otherLen) {
             if (otherLen > len) {
                 ret false;
             }
@@ -181,7 +181,7 @@ module string {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool EndsWith(Ptr<U8> otherPtr, I16 otherLen) {
+        [[visible]] Bool EndsWith(Ptr<U8> otherPtr, I16 otherLen) {
             if (otherLen > len) {
                 ret false;
             }
@@ -206,7 +206,7 @@ module string {
         The search compares raw `U8` values from the beginning of the view.
         The shared static result needs no allocation or `Free`.
         */
-        Bool Contains(U8 ch) {
+        [[visible]] Bool Contains(U8 ch) {
             I16 i = 0;
             while (i < len) {
                 U8 c = ptr[i];
@@ -227,7 +227,7 @@ module string {
 
         Returns the number of matching bytes as an `I16`.
         */
-        I16 Count(U8 ch) {
+        [[visible]] I16 Count(U8 ch) {
             I16 total = 0;
             I16 i = 0;
             while (i < len) {
@@ -245,7 +245,7 @@ module string {
 
         Returns its zero-based index, or `-1` when the byte is absent.
         */
-        I16 IndexOf(U8 ch) {
+        [[visible]] I16 IndexOf(U8 ch) {
             I16 i = 0;
             while (i < len) {
                 U8 c = ptr[i];
@@ -264,7 +264,7 @@ module string {
         produces no match. Returns the zero-based index, or `-1` when the byte
         is absent from the selected range.
         */
-        I16 IndexOfFrom(U8 ch, I16 start) {
+        [[visible]] I16 IndexOfFrom(U8 ch, I16 start) {
             if (start < 0) {
                 start = 0;
             }
@@ -285,7 +285,7 @@ module string {
         Returns its zero-based index, or `-1` when the byte is absent or the
         view is empty.
         */
-        I16 LastIndexOf(U8 ch) {
+        [[visible]] I16 LastIndexOf(U8 ch) {
             if (len == 0) {
                 ret 0 - 1;
             }
@@ -312,7 +312,7 @@ module string {
         Returns `min(len, maxLen)` when `maxLen` is positive, otherwise `0`.
         No terminator is appended, and the view itself is not modified.
         */
-        I16 CopyTo(Ptr<U8> dest, I16 maxLen) {
+        [[visible]] I16 CopyTo(Ptr<U8> dest, I16 maxLen) {
             if (maxLen <= 0) {
                 ret 0;
             }

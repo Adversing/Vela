@@ -22,8 +22,10 @@ class Symbol:
     return_type: VelaType | None = None
     # for class methods
     class_name: str | None = None
-    # visibility
+    # visibility: public (`[[visible]]`), else private to ``owner``, the
+    # namespace that declares it (for a field, its class's namespace)
     visible: bool = False
+    owner: object | None = None
 
 
 class Scope:
@@ -42,8 +44,12 @@ class Scope:
     def lookup_local(self, name: str) -> Symbol | None:
         return self._symbols.get(name)
 
+    def bind(self, name: str, symbol: Symbol) -> None:
+        """Make an existing symbol (an import) visible here without redefining it."""
+        self._symbols[name] = symbol
+
     def lookup(self, name: str) -> Symbol | None:
-        sym = self._symbols.get(name)
+        sym = self.lookup_local(name)
         if sym is not None:
             return sym
         if self.parent is not None:
@@ -78,6 +84,12 @@ class ScopeStack:
         child = Scope(parent=self._current, name=name, depth=self._current.depth + 1)
         self._current = child
         return child
+
+    def enter(self, scope: Scope) -> Scope:
+        """Make ``scope`` current (a module's scope); returns the previous one."""
+        previous = self._current
+        self._current = scope
+        return previous
 
     def pop(self) -> Scope:
         old = self._current

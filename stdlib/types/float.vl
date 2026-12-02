@@ -1,7 +1,7 @@
 /*@docs
 Provides the boxed binary16 floating-point type `Float`.
 
-Import it with `import stdlib::types::{float};`.
+`Float` belongs to the prelude: every module uses it without an import.
 */
 module float {
     import stdlib::types::{bool};
@@ -30,7 +30,7 @@ module float {
     }
     ```
     */
-    class Float {
+    [[visible]] class Float {
         /*@docs
         Stores the wrapped binary16 value.
 
@@ -57,7 +57,7 @@ module float {
         does not modify `value`.
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsPositive() {
+        [[visible]] Bool IsPositive() {
             if (value > 0.0) {
                 ret true;
             }
@@ -72,7 +72,7 @@ module float {
         does not modify `value`.
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsNegative() {
+        [[visible]] Bool IsNegative() {
             if (value < 0.0) {
                 ret true;
             }
@@ -87,7 +87,7 @@ module float {
         subnormals that it flushes to zero, as zero. Does not modify `value`.
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsZero() {
+        [[visible]] Bool IsZero() {
             if (value == 0.0) {
                 ret true;
             }
@@ -100,7 +100,7 @@ module float {
         Negative zero is returned unchanged because it is not less than zero.
         The result is `F16`, and `value` is not modified.
         */
-        F16 Abs() {
+        [[visible]] F16 Abs() {
             if (value < 0.0) {
                 ret 0.0 - value;
             }
@@ -112,7 +112,7 @@ module float {
 
         Special values and rounding follow the target's binary16 subtraction.
         */
-        F16 Negate() {
+        [[visible]] F16 Negate() {
             ret 0.0 - value;
         }
 
@@ -124,7 +124,7 @@ module float {
         Rounding and special values follow target `F16` arithmetic. Does not
         mutate `value`.
         */
-        F16 Add(F16 other) {
+        [[visible]] F16 Add(F16 other) {
             ret value + other;
         }
 
@@ -137,7 +137,7 @@ module float {
         Rounding and special values follow target `F16` arithmetic. Does not
         mutate `value`.
         */
-        F16 Sub(F16 other) {
+        [[visible]] F16 Sub(F16 other) {
             ret value - other;
         }
 
@@ -149,7 +149,7 @@ module float {
         Rounding and special values follow target `F16` arithmetic. Does not
         mutate `value`.
         */
-        F16 Mul(F16 other) {
+        [[visible]] F16 Mul(F16 other) {
             ret value * other;
         }
 
@@ -162,7 +162,7 @@ module float {
         numerator divided by zero produces a signed infinity, while zero
         divided by zero produces NaN. Does not mutate `value`.
         */
-        F16 Div(F16 other) {
+        [[visible]] F16 Div(F16 other) {
             ret value / other;
         }
 
@@ -176,7 +176,7 @@ module float {
         A comparison involving NaN is not equal.
         The shared static result needs no allocation or `Free`.
         */
-        Bool Equals(F16 other) {
+        [[visible]] Bool Equals(F16 other) {
             if (value == other) {
                 ret true;
             }
@@ -191,7 +191,7 @@ module float {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool GreaterThan(F16 other) {
+        [[visible]] Bool GreaterThan(F16 other) {
             if (value > other) {
                 ret true;
             }
@@ -206,7 +206,7 @@ module float {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool LessThan(F16 other) {
+        [[visible]] Bool LessThan(F16 other) {
             if (value < other) {
                 ret true;
             }
@@ -221,7 +221,7 @@ module float {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool GreaterOrEqual(F16 other) {
+        [[visible]] Bool GreaterOrEqual(F16 other) {
             if (value >= other) {
                 ret true;
             }
@@ -236,7 +236,7 @@ module float {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool LessOrEqual(F16 other) {
+        [[visible]] Bool LessOrEqual(F16 other) {
             if (value <= other) {
                 ret true;
             }
@@ -251,7 +251,7 @@ module float {
         Equal operands select `other`. Comparison behavior for special values
         follows the target's `F16` comparison. Does not mutate `value`.
         */
-        F16 MinWith(F16 other) {
+        [[visible]] F16 MinWith(F16 other) {
             if (value < other) {
                 ret value;
             }
@@ -266,7 +266,7 @@ module float {
         Equal operands select `other`. Comparison behavior for special values
         follows the target's `F16` comparison. Does not mutate `value`.
         */
-        F16 MaxWith(F16 other) {
+        [[visible]] F16 MaxWith(F16 other) {
             if (value > other) {
                 ret value;
             }
@@ -284,7 +284,7 @@ module float {
         Bounds are not reordered or validated; the lower-bound comparison runs
         first when `lo > hi`. Does not mutate `value`.
         */
-        F16 Clamp(F16 lo, F16 hi) {
+        [[visible]] F16 Clamp(F16 lo, F16 hi) {
             if (value < lo) {
                 ret lo;
             }

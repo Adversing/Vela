@@ -41,7 +41,6 @@ class AsmEmitter:
                     self._asm_blocks[(name, id(instr))] = block
                     self.symbols.register_inline(block, name, instr.asm_lines)
         func_ir = self._prune_unreachable_functions(func_ir, entry)
-        self._func_ir = func_ir  # store for OnFree resolution
         runtime_usage = self._compute_runtime_usage(func_ir)
         self._full_vtables = any(
             instr.op == IROp.VCALL
@@ -138,7 +137,8 @@ class AsmEmitter:
 
         roots = {entry}
         roots.update(f"__static_init_{name}" for name in self._tc.static_objects)
-        roots.update(name for name in func_ir if name.endswith("_OnFree"))
+        # Every emitted vtable stores its OnFree pointer.
+        roots.update(vt.on_free.mangled_name for vt in self._tc.vtables.values() if vt.on_free)
 
         reachable: set[str] = set()
         stack = list(roots)
@@ -163,6 +163,7 @@ class AsmEmitter:
                             targets.remove(target)
                     has_dynamic_asm_control |= dynamic
                     has_vcall |= "__vdispatch" in targets
+                    targets = {instr.asm_names.get(target, target) for target in targets}
                     stack.extend(target for target in targets if target in func_ir)
 
         if has_vcall or has_dynamic_asm_control:
@@ -218,15 +219,6 @@ class AsmEmitter:
                 if instr.op == IROp.FCONST and isinstance(instr.imm, float):
                     self._layout.get_float_label(instr.imm)
 
-    def _resolve_onfree_label(self, cls_name: str) -> str:
-        """Walk parent chain to find nearest class with its own OnFree."""
-        if f"{cls_name}_OnFree" in self._func_ir:
-            return f"{cls_name}_OnFree"
-        cls = self._tc.class_decls.get(cls_name)
-        if cls and cls.parent and cls.parent in self._tc.class_decls:
-            return self._resolve_onfree_label(cls.parent)
-        return f"{cls_name}_OnFree"  # fallback
-
     def _build_vtable_init(self) -> list[str]:
         """Build code to initialize vtable data with method pointers at startup.
 
@@ -241,9 +233,10 @@ class AsmEmitter:
             lines.append(f"    MOV R1, V{vt.class_size}")
             lines.append(f"    SAVEM R1, [R0]")
             lines.append(f"    ADD R0, R0, V2")
-            # slot 1: OnFree pointer - walk parent chain if needed
-            onfree_label = self._resolve_onfree_label(cls_name)
-            lines.extend(code_pointer("R1", self.symbols.function(onfree_label)))
+            # slot 1: the effective OnFree pointer
+            if vt.on_free is None:
+                raise CodeGenError(f"class '{cls_name}' has no OnFree; it must derive from Storeable")
+            lines.extend(code_pointer("R1", self.symbols.function(vt.on_free.mangled_name)))
             lines.append(f"    SAVEM R1, [R0]")
             lines.append(f"    ADD R0, R0, V2")
             if not getattr(self, "_full_vtables", True):
@@ -257,26 +250,23 @@ class AsmEmitter:
         return lines
 
     def _build_static_init(self) -> list[str]:
-        """Initialize source objects without allocating, granting only self writes."""
+        """Initialize source objects without allocating, granting only self writes.
+
+        Each ``__static_init_*`` body is the builder's construction path: it
+        writes the vtable, zeroes the fields and runs the OnAlloc chain.
+        """
         lines: list[str] = []
-        for name, declaration in self._tc.static_objects.items():
-            cls_name = declaration.initializer.class_name
-            lines.extend([
-                f"    MOV R0, ={self.symbols.data(name)}",
-                f"    MOV R1, ={self.symbols.data('__vtable_' + cls_name)}",
-                "    SAVEM R1, [R0]",
-            ])
         # Initialize ordinary reference globals before invoking constructors.
         from src.parser.ast_nodes import IdentifierExpr
         for name, _, initializer in self._tc.globals:
             if name not in self._tc.static_objects and isinstance(initializer, IdentifierExpr):
                 lines.extend([
-                    f"    MOV R0, ={self.symbols.data(initializer.name)}",
+                    f"    MOV R0, ={self.symbols.data(initializer.key)}",
                     f"    MOV R1, ={self.symbols.data(name)}",
                     "    SAVEM R0, [R1]",
                 ])
         for name, declaration in self._tc.static_objects.items():
-            size = self._tc.vtables[declaration.initializer.class_name].class_size
+            size = self._tc.vtables[declaration.initializer.class_key].class_size
             lines.extend([
                 f"    MOV R0, ={self.symbols.data(name)}",
                 f"    MOV R1, ={self.symbols.data('__static_region_begin')}",
@@ -898,7 +888,7 @@ class AsmEmitter:
             # when 2+ PARAM instructions have shuffled arguments into
             # R1/R2/R3 after the obj->R0 move.
             slot = instr.imm if instr.imm is not None else 0
-            # vtable offset: 2 (size) + 2 (OnFree) + slot * 2
+            # vtable offset: 2 (size) + 2 (OnFree) + slot * 2; ONFREE_SLOT (-1) reads offset 2
             offset = 4 + int(slot) * 2
             lines.append(f"    MOVM R12, [R0]")
             if offset > 0:
@@ -930,7 +920,7 @@ class AsmEmitter:
             block = self._asm_blocks.get((func_name, id(instr)))
             if block is None:
                 block = (func_name, self._next_uid())
-            lines.extend(bind_inline_asm(instr.asm_lines, self.symbols, block))
+            lines.extend(bind_inline_asm(instr.asm_lines, self.symbols, block, instr.asm_names))
 
         elif op == IROp.PTR_ADD:
             d = dreg(instr.dest, "R8")

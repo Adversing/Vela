@@ -99,8 +99,8 @@ space:
 main:
     optional heap setup
     optional vtable setup
-    optional static object headers and reference-global bindings
-    optional source static OnAlloc calls, one object at a time
+    optional reference-global bindings
+    optional static object construction, one object at a time
     BL _vela_f0
     B _vela_end
 
@@ -119,15 +119,21 @@ Runtime helpers are emitted only if referenced. For example, a program that
 does not call `Print` does not include `__syscall`, and a program that does not
 allocate does not include `__malloc`.
 
-Static objects occupy the data image, not heap blocks. Startup writes their
-vtable headers and binds ordinary globals that reference them before invoking
-their source constructors. Each static object's `OnAlloc` runs once before
-Vela `main`, with write permission restricted to that object. Reading a static
+Static objects occupy the data image, not heap blocks. Startup binds ordinary
+globals that reference them, then constructs each object once before Vela
+`main`, with write permission restricted to that object. Construction is the
+same sequence as for heap objects (see Object Construction). Reading a static
 truth value or selecting a predicate result does not allocate heap storage.
 
-Names such as `__malloc`, `__vtable_Class` and `Class_method` in this reference
-identify internal compiler entities. Emitted symbols use separate numbered
-function, data, runtime, control-label and inline-label families. User names
+Internal compiler entities are identified by full path: a function or
+global `mod::sub::Name`, a method `mod::Class.Method`, construction and
+destruction hooks `mod::Class.OnAlloc` and `mod::Class.OnFree`, a vtable
+`__vtable_mod::Class`, a static object's constructor `__static_init_mod::name`,
+and the entry function `main`. Runtime helpers keep their `__malloc`-style
+names. These identities are injective: equal names in different modules, a
+function `P_M` and a method `P.M`, or `A.B_C` and `A_B.C` never collide.
+Emitted symbols use separate numbered function, data, runtime, control-label
+and inline-label families. User names
 are mapped too, so register-like or Unicode Vela identifiers remain usable
 without colliding with CPU operands. Only the boot entry is named `main`;
 calls to the Vela `main` function target its body, `_vela_f0`.
@@ -203,6 +209,23 @@ offset n: following fields
 
 Inherited fields are laid out before fields declared by a child class.
 
+### Object Construction
+
+`Init<T>`, implicit conversions such as `Int n = 5;`, and `[[static]]`
+objects share one construction sequence:
+
+1. obtain the storage: `__malloc(class size)` or the static object's data
+   label;
+2. store the vtable pointer at offset 0;
+3. store zero into every field, one ordinary store per field;
+4. evaluate the arguments and call the class's effective `OnAlloc`.
+
+Each `OnAlloc` body first evaluates its parent initializer arguments and calls
+the parent's effective `OnAlloc`. Calls to an `OnAlloc` chain that does
+nothing (empty bodies up to `Storeable`) are omitted. Because the zeroing
+stores are plain field stores, a local object that does not escape is still
+replaced by scalar registers.
+
 ### Static Objects
 
 Module-level `[[static]]` object declarations reserve complete object storage
@@ -230,6 +253,19 @@ offset 6: method slot 1
 ...
 ```
 
+The OnFree word holds the class's effective `OnFree`: its own, else the
+nearest ancestor's. The same value drives `Free` and the `OnFree` chain.
+
+Method slots are ordered from the root down: first the slots of `Storeable`,
+then those of each ancestor down to the class itself, where a `type` parent
+contributes the skeleton methods of its whole `type` chain, root `type`
+first. A method that overrides an inherited one keeps the inherited slot; a
+new method takes the next free slot. A `type` therefore has one layout,
+`Storeable`'s slots followed by its skeleton slots, shared by every class that
+implements it directly or through an ancestor class, and a call through a
+`type` reference uses the slot from that layout. Types have no vtable of their
+own in the image.
+
 ### Virtual Calls
 
 A virtual call loads the object's vtable pointer, reads the selected method
@@ -237,7 +273,9 @@ slot, places the target address in `R12`, and branches through the runtime
 helper identified internally as `__vdispatch`.
 
 When devirtualization proves the concrete class, the call may be emitted as a
-direct `CALL` instead.
+direct `CALL` instead. Because every class of the program is known, a call is
+also direct when all classes below the receiver's static class or `type`
+share one implementation of the slot.
 
 ## 7. Heap Runtime
 
@@ -265,9 +303,12 @@ cleanup. An explicit `Init<Bool>(val: ...)` remains an ordinary owned, mutable
 heap object. Outside `stdlib/types/bool.vl` the type checker reports a warning
 for it (not an error), pointing programs to `true` and `false`.
 
-For heap class pointers, `Free(p)` first calls the resolved `OnFree` path. If that
-path is `Storeable_OnFree`, it already performs raw deallocation. Otherwise the
-compiler emits a following call to `__free`.
+For a heap object referenced through a class or `type` reference, `Free(p)`
+reads the `OnFree` pointer at offset 2 of the object's vtable, calls it, and
+then calls `__free`. `OnFree` hooks never deallocate; `Storeable`'s `OnFree`
+is empty. Each `OnFree` body ends, on every exit path, with a call to the
+parent class's effective `OnFree`; calls to a chain that does nothing are
+omitted. `Free` on `Ptr<U0>` or primitive pointers calls `__free` directly.
 
 `Free(null)` returns without doing work.
 
@@ -300,9 +341,15 @@ the final `.de1` for the external CPU assembler.
 
 Labels are local to an inline block when that block defines them. A reference
 outside the defining block can bind a uniquely named inline label; multiple
-nonlocal definitions are an ambiguity error. Function, global and runtime
-references bind to the same target symbols as generated code. Literal text
-and register operands are not renamed.
+nonlocal definitions are an ambiguity error. Because `::` is not DE1 syntax,
+a Vela function or global named in an inline block is a bare name resolved like
+any name without prefix in the scope of the enclosing function: an element of
+another module must be visible to it (`[[visible]]`) and imported first, and
+an ambiguous name is an error. A
+`B`/`BL` target that is neither an inline label nor a visible function is a
+compile-time error. Function, global and runtime references bind to the same
+target symbols as generated code. Literal text and register operands are not
+renamed.
 
 The register allocator reserves physical registers that inline assembly uses.
 If an inline assembly block mentions callee-saved registers, the function frame
@@ -378,18 +425,25 @@ The peephole pass operates on emitted assembly text. It:
 
 ### Reserved Labels
 
-The labels `main` and `space` are reserved by the generated program layout.
-Vela reserves source names beginning with `__` for internal compiler and runtime
-identities. The current CPU rejects that prefix in emitted symbols, so the
-backend maps those identities to its owned target namespace.
+Only the boot entry `main:` and the data section `space:` are spelled
+literally in the emitted program; every Vela entity, including a function or
+global named `main` in a nested module or named `space`, receives a numbered
+symbol. Vela reserves source names beginning with `__` for internal compiler
+and runtime identities. The current CPU rejects that prefix in emitted
+symbols, so the backend maps those identities to its owned target namespace.
 
 ### Common Rejections
 
 The semantic checker rejects:
 
 - unknown types and identifiers;
-- duplicate top-level declarations in a module;
-- imported declarations that collide in the flat assembly namespace;
+- duplicate declarations in a module, including a nested module named like
+  another declaration;
+- an explicit import that names a declaration of the module, or two explicit
+  imports of one name;
+- a name brought by two `*` imports when it is used;
+- an imported file that does not declare exactly one module named like the
+  file;
 - method calls on primitive values;
 - field access on primitive values;
 - `U0` variables, parameters, and fields;

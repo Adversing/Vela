@@ -261,6 +261,25 @@ def asm_control_flow(lines: list[str]) -> tuple[set[str], bool, bool]:
     return references, dynamic, linked
 
 
+def asm_branch_targets(lines: list[str]) -> set[str]:
+    """Symbolic B/BL targets that are not labels of the block itself."""
+    local = asm_label_names(lines)
+    targets: set[str] = set()
+    for line in comment_free_lines(lines):
+        stripped = line.strip()
+        if not stripped or _LABEL.fullmatch(stripped):
+            continue
+        parts = normalize_asm_line(stripped).split(None, 1)
+        mnemonic = parts[0].upper()
+        base = mnemonic[:-2] if mnemonic[-2:] in CONDITIONS else mnemonic
+        operands = _split_operands(parts[1]) if len(parts) > 1 else []
+        if base in {"B", "BL"} and operands:
+            target = operands[0]
+            if target not in local and re.fullmatch(_IDENT, target) and not _OPERAND_TOKEN.fullmatch(target):
+                targets.add(target)
+    return targets
+
+
 def validate_inline_asm(blocks: list[list[str]]) -> None:
     """Apply the inline ASM label rules to every block of the program as written.
 
@@ -332,9 +351,17 @@ def normalize_asm_line(line: str) -> str:
     return f"{mnemonic} {shifted_or_literal.sub(normalize_span, rest)}"
 
 
-def bind_inline_asm(lines: list[str], symbols: CpuSymbols, block: Hashable) -> list[str]:
-    """Bind one ASM block's labels and operand references to current symbols."""
+def bind_inline_asm(lines: list[str], symbols: CpuSymbols, block: Hashable,
+                    names: dict[str, str] | None = None) -> list[str]:
+    """Bind one ASM block's labels and operand references to current symbols.
+
+    ``names`` maps the Vela names the block uses to their full path identities.
+    """
     local = asm_label_names(lines)
+    names = names or {}
+
+    def lookup(name: str) -> tuple[str, str] | None:
+        return symbols.resolve(names.get(name, name))
     # Definition order, not set iteration, determines numbering.
     for line in comment_free_lines(lines):
         if match := _LABEL.fullmatch(line):
@@ -346,7 +373,7 @@ def bind_inline_asm(lines: list[str], symbols: CpuSymbols, block: Hashable) -> l
         inline = symbols.inline_definition(block, name)
         if inline:
             return inline[1]
-        resolved = symbols.resolve(name)
+        resolved = lookup(name)
         return resolved[1] if resolved else name
 
     output: list[str] = []
@@ -379,7 +406,7 @@ def bind_inline_asm(lines: list[str], symbols: CpuSymbols, block: Hashable) -> l
                         for index, op in enumerate(operands)]
         if base == "MOV" and len(operands) == 2:
             original = _split_operands(parts[1])[1].lstrip("= ")
-            target = symbols.resolve(original)
+            target = lookup(original)
             inline = symbols.inline_definition(block, original)
             symbolic = not _OPERAND_TOKEN.fullmatch(original)
             if symbolic and (original in local or inline):
@@ -400,7 +427,7 @@ def bind_inline_asm(lines: list[str], symbols: CpuSymbols, block: Hashable) -> l
             original = _split_operands(parts[1])[1]
             memory = re.fullmatch(r"\[\s*(.*?)\s*\]", original)
             if memory and not _OPERAND_TOKEN.fullmatch(memory.group(1)):
-                target = symbols.resolve(memory.group(1))
+                target = lookup(memory.group(1))
                 if target and target[0] == "d":
                     output.extend(_named_memory_access(base, operands[0], target[1], condition))
                     continue

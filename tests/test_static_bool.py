@@ -49,6 +49,11 @@ def vendored_bool(tmp_path, source=None):
     directory.mkdir(parents=True)
     original = (ROOT / "stdlib/types/bool.vl").read_text(encoding="utf-8")
     (directory / "bool.vl").write_text(source or original, encoding="utf-8")
+    # Storeable roots every class, so a vendored stdlib carries it too.
+    core = tmp_path / "stdlib" / "core"
+    core.mkdir()
+    storeable = (ROOT / "stdlib/core/storeable.vl").read_text(encoding="utf-8")
+    (core / "storeable.vl").write_text(storeable, encoding="utf-8")
     return original
 
 
@@ -60,12 +65,12 @@ def test_source_definitions_are_actual_symbols_and_literal_syntax_is_identifier(
         assert isinstance(declaration, VarDecl) and "static" in declaration.tags
         assert isinstance(declaration.initializer, InitExpr)
         assert Path(declaration.location.file).resolve() == ROOT / "stdlib/types/bool.vl"
-        assert checker.static_objects[name] is declaration
+        assert checker.static_objects[f"stdlib::types::bool::{name}"] is declaration
     init = ast.modules[0].body[0].body[0].initializer
     assert isinstance(init, IdentifierExpr)
     assert isinstance(init.inferred_type, PtrType_) and is_bool_like(init.inferred_type)
     ir = IRBuilder(checker).build(ast)["main"]
-    assert any(i.op == IROp.LOAD_GLOBAL_ADDR and i.label == "true" for i in ir)
+    assert any(i.op == IROp.LOAD_GLOBAL_ADDR and i.label == "stdlib::types::bool::true" for i in ir)
     assert not any(i.op == IROp.CALL and i.label == "__malloc" for i in ir)
 
 
@@ -119,9 +124,9 @@ def test_shared_objects_have_real_headers_payloads_and_survive_repeated_free():
     """)
     assert snapshot["registers"]["R0"]["dec"] == 4
     labels = snapshot["labels"]
-    true_address = labels[assembly.symbols.data("true")]
-    false_address = labels[assembly.symbols.data("false")]
-    vtable = labels[assembly.symbols.data("__vtable_Bool")]
+    true_address = labels[assembly.symbols.data("stdlib::types::bool::true")]
+    false_address = labels[assembly.symbols.data("stdlib::types::bool::false")]
+    vtable = labels[assembly.symbols.data("__vtable_stdlib::types::bool::Bool")]
     assert word(snapshot, true_address) == word(snapshot, false_address) == vtable
     assert memory(snapshot)[true_address + 2] == 1
     assert memory(snapshot)[false_address + 2] == 0
@@ -131,8 +136,8 @@ def test_shared_objects_have_real_headers_payloads_and_survive_repeated_free():
 
 
 @pytest.mark.parametrize("write", [
-    "p.value = 0;",
-    "Ptr<I8> payload = &p.value; *payload = 0;",
+    "Ptr<I8> payload = Cast<Ptr<I8>>(p); payload[2] = 0;",
+    "Ptr<I8> payload = Cast<Ptr<I8>>(Cast<I16>(p) + 2); *payload = 0;",
     "Ptr<I16> header = Cast<Ptr<I16>>(p); *header = 0;",
     "Ptr<I16> overlap = Cast<Ptr<I16>>(Cast<I16>(p) - 1); *overlap = 0;",
     "Ptr<I16> guard = Cast<Ptr<I16>>(Cast<I16>(p) - 4); *guard = 0;",
@@ -143,12 +148,12 @@ def test_alias_and_overlapping_word_mutation_traps_without_corruption(write):
         I16 main() {{ Mutate(true); ret 42; }}
     """)
     assert snapshot["registers"]["R0"]["dec"] == 65535
-    address = snapshot["labels"][assembly.symbols.data("true")]
+    address = snapshot["labels"][assembly.symbols.data("stdlib::types::bool::true")]
     assert memory(snapshot)[address + 2] == 1
-    assert word(snapshot, address) == snapshot["labels"][assembly.symbols.data("__vtable_Bool")]
+    assert word(snapshot, address) == snapshot["labels"][assembly.symbols.data("__vtable_stdlib::types::bool::Bool")]
 
 
-@pytest.mark.parametrize("statement", ["true = false;", "true.value = 0;", "Ptr<Bool> slot = &true;"])
+@pytest.mark.parametrize("statement", ["true = false;", "*true = *false;", "Ptr<Bool> slot = &true;"])
 def test_direct_static_binding_and_payload_mutation_is_diagnosed(statement):
     with pytest.raises(SemanticError, match="static object 'true' is immutable"):
         checked(f"I16 main() {{ {statement} ret 0; }}")
@@ -157,9 +162,9 @@ def test_direct_static_binding_and_payload_mutation_is_diagnosed(statement):
 def test_heap_bool_boxes_remain_mutable_and_owned_and_raw_static_free_is_safe():
     _, snapshot = execute("""
         I16 main() {
-            Bool owned = Init<Bool>(val: 7); owned.value = 42;
+            Bool owned = Init<Bool>(val: 7); Ptr<I8> payload = Cast<Ptr<I8>>(owned); payload[2] = 42;
             I16 result = Cast<I16>(owned.GetValue());
-            Free(Cast<Ptr<U0>>(true)); Free(&true.value);
+            Free(Cast<Ptr<U0>>(true)); Free(Cast<Ptr<U0>>(Cast<I16>(true) + 2));
             Free(owned);
             ret result;
         }
@@ -180,17 +185,17 @@ def test_generic_static_constructor_runs_once_and_free_skips_destructor():
         I16 main() { Free(reference); Free(stable); ret reference.value + constructed + destroyed + 1; }
     """)
     assert snapshot["registers"]["R0"]["dec"] == 42
-    assert memory(snapshot)[snapshot["labels"][assembly.symbols.data("destroyed")]] == 0
+    assert memory(snapshot)[snapshot["labels"][assembly.symbols.data("app::destroyed")]] == 0
 
 
 def test_later_static_constructor_cannot_poison_canonical_objects():
     assembly, snapshot = execute("""
-        class Poison { OnAlloc(Bool p) { p.value = 0; } }
+        class Poison { OnAlloc(Bool p) { Ptr<I8> payload = Cast<Ptr<I8>>(p); payload[2] = 0; } }
         [[static]] Poison poison = Init<Poison>(p: true);
         I16 main() { ret 42; }
     """)
     assert snapshot["registers"]["R0"]["dec"] == 65535
-    assert memory(snapshot)[snapshot["labels"][assembly.symbols.data("true")] + 2] == 1
+    assert memory(snapshot)[snapshot["labels"][assembly.symbols.data("stdlib::types::bool::true")] + 2] == 1
 
 
 def test_source_payload_change_is_observed_by_literals_and_generated_results(tmp_path):
@@ -229,8 +234,8 @@ def test_generic_static_initializer_rejects_dynamic_or_nonobject_storage(declara
 
 def test_same_named_class_cannot_spoof_boolean_semantics():
     _, checker = checked("class Bool {I8 value;} I16 main(){ret 0;}")
-    assert not is_bool_like(PtrType_(inner=checker.class_types["Bool"]))
-    with pytest.raises(SemanticError, match="conflicts with included"):
+    assert not is_bool_like(PtrType_(inner=checker.class_types["app::Bool"]))
+    with pytest.raises(SemanticError, match=r"cannot initialise Bool from Bool \(stdlib::types::bool::Bool\)"):
         checked("class Bool {I8 value;} I16 main(){Bool p=true;ret 0;}")
 
 
@@ -298,7 +303,7 @@ def test_loop_completion_proof_uses_actual_source_initializer_and_constructor(tm
 
 
 def test_raw_class_layout_is_not_a_boolean_value():
-    with pytest.raises(SemanticError, match="condition must be Bool"):
+    with pytest.raises(SemanticError, match="objects are used by reference"):
         checked("I16 main(){if (*false) {ret 1;} ret 0;}")
 
 

@@ -84,8 +84,8 @@ def test_integer_division_and_modulo_execute(
         }}
     """, "DIV", "MUL", "SUB")
     assert snapshot["registers"]["R0"]["dec"] == (quotient & 0xFFFF), snapshot
-    assert _word(snapshot, assembly.symbols.data("quotient")) == (quotient & 0xFFFF), snapshot
-    assert _word(snapshot, assembly.symbols.data("remainder")) == (remainder & 0xFFFF), snapshot
+    assert _word(snapshot, assembly.symbols.data("numeric::quotient")) == (quotient & 0xFFFF), snapshot
+    assert _word(snapshot, assembly.symbols.data("numeric::remainder")) == (remainder & 0xFFFF), snapshot
 
 
 @pytest.mark.parametrize(
@@ -120,9 +120,9 @@ def test_byte_narrowing_stores_and_signed_unsigned_reloads(
             }}
         }}
     """, "SAVE", "AND", "CMP")
-    assert _byte(snapshot, assembly.symbols.data("signedByte")) == unsigned, snapshot
-    assert _byte(snapshot, assembly.symbols.data("unsignedByte")) == unsigned, snapshot
-    assert _word(snapshot, assembly.symbols.data("widenedUnsigned")) == unsigned, snapshot
+    assert _byte(snapshot, assembly.symbols.data("bytes::signedByte")) == unsigned, snapshot
+    assert _byte(snapshot, assembly.symbols.data("bytes::unsignedByte")) == unsigned, snapshot
+    assert _word(snapshot, assembly.symbols.data("bytes::widenedUnsigned")) == unsigned, snapshot
     assert snapshot["registers"]["R0"]["dec"] == (signed & 0xFFFF), snapshot
 
 
@@ -240,10 +240,10 @@ def test_stack_argument_swaps_and_values_live_across_nested_calls() -> None:
             }
         }
     """, "BL", "MOVM", "SAVEM")
-    assert assembly.count(f"BL {assembly.symbols.function('relay')}\n") == 2
-    assert f"BL {assembly.symbols.function('weigh')}\n" in assembly
-    assert _word(snapshot, assembly.symbols.data("firstOut")) == 231, snapshot
-    assert _word(snapshot, assembly.symbols.data("secondOut")) == 322, snapshot
+    assert assembly.count(f"BL {assembly.symbols.function('stack::relay')}\n") == 2
+    assert f"BL {assembly.symbols.function('stack::weigh')}\n" in assembly
+    assert _word(snapshot, assembly.symbols.data("stack::firstOut")) == 231, snapshot
+    assert _word(snapshot, assembly.symbols.data("stack::secondOut")) == 322, snapshot
     assert snapshot["registers"]["R0"]["dec"] == 574, snapshot
 
 
@@ -278,8 +278,8 @@ def test_stack_eight_mixed_width_arguments_survive_another_call(nested_call: boo
         # argument-entry normalization that formerly corrupted c before it.
         source = source.replace("I16 marker = keep(77);", "I16 marker = 77;")
     assembly, snapshot = _run(source, "BL", "MOVM", "SAVEM")
-    assert f"BL {assembly.symbols.function('eight')}\n" in assembly
-    keep_call = f"BL {assembly.symbols.function('keep')}\n"
+    assert f"BL {assembly.symbols.function('stack::eight')}\n" in assembly
+    keep_call = f"BL {assembly.symbols.function('stack::keep')}\n"
     assert (keep_call in assembly) is nested_call
     assert snapshot["registers"]["R0"]["dec"] == 77, snapshot
 
@@ -295,7 +295,7 @@ def test_stack_argument_rotation_through_recursive_calls() -> None:
             I16 main() { ret rotate(depth, 1, 2, 3, 4, 5); }
         }
     """, "BL", "MOVM", "SAVEM")
-    assert assembly.count(f"BL {assembly.symbols.function('rotate')}\n") == 2
+    assert assembly.count(f"BL {assembly.symbols.function('stack::rotate')}\n") == 2
     assert snapshot["registers"]["R0"]["dec"] == 21543, snapshot
 
 
@@ -323,9 +323,9 @@ def test_short_circuit_skips_or_executes_rhs_side_effects(
             }}
         }}
     """, "CMP", "BL")
-    assert f"BL {assembly.symbols.function('rhs')}\n" in assembly
+    assert f"BL {assembly.symbols.function('control::rhs')}\n" in assembly
     assert snapshot["registers"]["R0"]["dec"] == result, snapshot
-    assert _word(snapshot, assembly.symbols.data("calls")) == calls, snapshot
+    assert _word(snapshot, assembly.symbols.data("control::calls")) == calls, snapshot
 
 
 @pytest.mark.parametrize("gate, answer, trace", [(0, 1, 2), (1, 0, 12), (1, 1, 1)])
@@ -344,6 +344,6 @@ def test_short_circuit_nested_rhs_order(gate: int, answer: int, trace: int) -> N
             }}
         }}
     """, "CMP", "BL")
-    assert assembly.count(f"BL {assembly.symbols.function('probe')}\n") == 2
+    assert assembly.count(f"BL {assembly.symbols.function('control::probe')}\n") == 2
     assert snapshot["registers"]["R0"]["dec"] == 1, snapshot
-    assert _word(snapshot, assembly.symbols.data("trace")) == trace, snapshot
+    assert _word(snapshot, assembly.symbols.data("control::trace")) == trace, snapshot

@@ -21,7 +21,7 @@ def test_extended_math_functions_compile_and_use_native_scalar_ops():
     asm = compile_project(
         """
         module test {
-            import stdlib::{math};
+            import stdlib::math::*;
             import stdlib::types::{bool};
 
             I16 main() {

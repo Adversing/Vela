@@ -3,7 +3,7 @@
 
 Provides `Matrix`, an owned, heap-backed, row-major matrix of `I16` values.
 
-Import the module with `import stdlib::types::{matrix};`.
+`Matrix` belongs to the prelude: every module uses it without an import.
 */
 module matrix {
     import stdlib::types::{bool};
@@ -34,7 +34,7 @@ module matrix {
     }
     ```
     */
-    class Matrix {
+    [[visible]] class Matrix {
         /*@docs
         Pointer to the owned row-major backing storage allocated by `OnAlloc`.
 
@@ -96,7 +96,7 @@ module matrix {
         Storage is addressed as `row * cols + col`. No bounds check is
         performed.
         */
-        I16 Get(I16 row, I16 col) {
+        [[visible]] I16 Get(I16 row, I16 col) {
             I16 offset = row * cols;
             I16 index = offset + col;
             ret data[index];
@@ -112,7 +112,7 @@ module matrix {
         Storage is addressed as `row * cols + col`. No bounds check is
         performed.
         */
-        U0 Set(I16 row, I16 col, I16 value) {
+        [[visible]] U0 Set(I16 row, I16 col, I16 value) {
             I16 offset = row * cols;
             I16 index = offset + col;
             data[index] = value;
@@ -121,7 +121,7 @@ module matrix {
         /*@docs
         Returns the number of elements in the matrix, `rows * cols`, as `I16`.
         */
-        I16 Size() {
+        [[visible]] I16 Size() {
             ret rows * cols;
         }
 
@@ -131,7 +131,7 @@ module matrix {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsSquare() {
+        [[visible]] Bool IsSquare() {
             if (rows == cols) {
                 ret true;
             }
@@ -143,7 +143,7 @@ module matrix {
 
         - `value`: `I16` value written to all `rows * cols` positions.
         */
-        U0 Fill(I16 value) {
+        [[visible]] U0 Fill(I16 value) {
             I16 total = rows * cols;
             I16 i = 0;
             while (i < total) {
@@ -158,7 +158,7 @@ module matrix {
         A matrix with no elements returns `0`. Accumulation uses an `I16`
         accumulator rather than a wider intermediate type.
         */
-        I16 Sum() {
+        [[visible]] I16 Sum() {
             I16 total = rows * cols;
             I16 result = 0;
             I16 i = 0;
@@ -192,7 +192,7 @@ module matrix {
         because the DE1 `MMUL` accelerator accepts assembler-known `U8`
         matrices, not this dynamic `I16` layout.
         */
-        I16 MulWith(I16 otherData, I16 otherRows, I16 otherCols) {
+        [[visible]] I16 MulWith(I16 otherData, I16 otherRows, I16 otherCols) {
             Ptr<I16> other = Cast<Ptr<I16>>(otherData);
             I16 rC = rows;
             I16 cC = otherCols;
@@ -233,7 +233,7 @@ module matrix {
         For a rectangular matrix, exactly `min(rows, cols)` elements contribute.
         A matrix with no diagonal elements returns `0`.
         */
-        I16 Trace() {
+        [[visible]] I16 Trace() {
             I16 result = 0;
             I16 i = 0;
             while (i < rows) {
@@ -253,7 +253,7 @@ module matrix {
 
         - `value`: `I16` addend applied to all `rows * cols` positions.
         */
-        U0 AddScalar(I16 value) {
+        [[visible]] U0 AddScalar(I16 value) {
             I16 total = rows * cols;
             I16 i = 0;
             while (i < total) {
@@ -268,7 +268,7 @@ module matrix {
 
         - `factor`: `I16` multiplier applied to all `rows * cols` positions.
         */
-        U0 Scale(I16 factor) {
+        [[visible]] U0 Scale(I16 factor) {
             I16 total = rows * cols;
             I16 i = 0;
             while (i < total) {

@@ -11,8 +11,9 @@ from src.errors import SemanticError
 from src.ir.instructions import IROp, IRInstr
 from src.optimizer.devirtualizer import devirtualize
 from src.optimizer.inliner import inline_functions
-from src.semantic.inheritance import VtableEntry, VtableInfo
+from src.semantic.inheritance import ONFREE_SLOT, VtableEntry, VtableInfo
 from src.semantic.type_checker import TypeChecker
+from tests.cpu_helpers import run_program
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,7 +35,7 @@ module bool_performance {
 
 END_TO_END_SOURCE = """
 module bool_e2e_performance {
-    import stdlib::{math};
+    import stdlib::math::*;
     import stdlib::types::{int, array, string, bool};
     I16 main() {
         Int number = 8;
@@ -106,13 +107,13 @@ def test_pipeline_eliminates_vcall_after_inlined_branching_bool_factory(monkeypa
     assert any(instruction.op == IROp.BRANCH_NE for instruction in post_inline_ir)
     assert sum(
         instruction.op == IROp.LOAD_GLOBAL_ADDR
-        and instruction.label in {"true", "false"}
+        and instruction.label in {"stdlib::types::bool::true", "stdlib::types::bool::false"}
         for instruction in post_inline_ir
     ) == 2
 
     main_ir = captured["main"]
     assert not any(
-        instruction.op == IROp.CALL and instruction.label == "Bool_ToInt"
+        instruction.op == IROp.CALL and instruction.label == "stdlib::types::bool::Bool.ToInt"
         for instruction in main_ir
     )
     assert not any(instruction.op == IROp.VCALL for instruction in main_ir)
@@ -120,45 +121,45 @@ def test_pipeline_eliminates_vcall_after_inlined_branching_bool_factory(monkeypa
 
 def test_large_single_use_inline_policy_does_not_duplicate_multiple_callsites():
     callee = _body(
-        "Large_Value",
+        "Large.Value",
         *(IRInstr(op=IROp.CONST, dest=f"value_{index}", imm=index)
           for index in range(58)),
     )
     one_call = _body(
         "one_call",
-        IRInstr(op=IROp.CALL, label="Large_Value", arg_count=0),
+        IRInstr(op=IROp.CALL, label="Large.Value", arg_count=0),
     )
     two_calls = _body(
         "two_calls",
-        IRInstr(op=IROp.CALL, label="Large_Value", arg_count=0),
-        IRInstr(op=IROp.CALL, label="Large_Value", arg_count=0),
+        IRInstr(op=IROp.CALL, label="Large.Value", arg_count=0),
+        IRInstr(op=IROp.CALL, label="Large.Value", arg_count=0),
     )
 
-    single_snapshot = {"one_call": one_call, "Large_Value": callee}
-    multiple_snapshot = {"two_calls": two_calls, "Large_Value": callee}
+    single_snapshot = {"one_call": one_call, "Large.Value": callee}
+    multiple_snapshot = {"two_calls": two_calls, "Large.Value": callee}
 
     single_result = inline_functions(one_call, single_snapshot)
     multiple_result = inline_functions(two_calls, multiple_snapshot)
 
     assert not any(
-        instruction.op == IROp.CALL and instruction.label == "Large_Value"
+        instruction.op == IROp.CALL and instruction.label == "Large.Value"
         for instruction in single_result
     )
     assert sum(
-        instruction.op == IROp.CALL and instruction.label == "Large_Value"
+        instruction.op == IROp.CALL and instruction.label == "Large.Value"
         for instruction in multiple_result
     ) == 2
 
 
 def test_large_single_use_inline_policy_counts_possible_virtual_calls():
     callee = _body(
-        "Large_Value",
+        "Large.Value",
         *(IRInstr(op=IROp.CONST, dest=f"value_{index}", imm=index)
           for index in range(58)),
     )
     caller = _body(
         "caller",
-        IRInstr(op=IROp.CALL, label="Large_Value", arg_count=0),
+        IRInstr(op=IROp.CALL, label="Large.Value", arg_count=0),
     )
     virtual_caller = _body(
         "virtual_caller",
@@ -173,26 +174,26 @@ def test_large_single_use_inline_policy_counts_possible_virtual_calls():
     snapshot = {
         "caller": caller,
         "virtual_caller": virtual_caller,
-        "Large_Value": callee,
+        "Large.Value": callee,
     }
 
     result = inline_functions(caller, snapshot)
 
     assert any(
-        instruction.op == IROp.CALL and instruction.label == "Large_Value"
+        instruction.op == IROp.CALL and instruction.label == "Large.Value"
         for instruction in result
     )
 
 
 def test_large_single_use_inline_policy_does_not_duplicate_nested_callsite():
     callee = _body(
-        "Large_Value",
+        "Large.Value",
         *(IRInstr(op=IROp.CONST, dest=f"value_{index}", imm=index)
           for index in range(58)),
     )
     outer = _body(
         "Outer",
-        IRInstr(op=IROp.CALL, label="Large_Value", arg_count=0),
+        IRInstr(op=IROp.CALL, label="Large.Value", arg_count=0),
     )
     caller = _body(
         "caller",
@@ -202,13 +203,13 @@ def test_large_single_use_inline_policy_does_not_duplicate_nested_callsite():
     snapshot = {
         "caller": caller,
         "Outer": outer,
-        "Large_Value": callee,
+        "Large.Value": callee,
     }
 
     result = inline_functions(caller, snapshot)
 
     assert sum(
-        instruction.op == IROp.CALL and instruction.label == "Large_Value"
+        instruction.op == IROp.CALL and instruction.label == "Large.Value"
         for instruction in result
     ) == 2
 
@@ -267,9 +268,9 @@ def test_end_to_end_single_use_targets_are_inlined_before_sroa(monkeypatch):
     # no Bool allocation may enter either optimization stage at all.
     for instructions in main_sroa.values():
         assert not any(instruction.op == IROp.LOAD_GLOBAL_ADDR
-                       and instruction.label == "__vtable_Bool" for instruction in instructions)
+                       and instruction.label == "__vtable_stdlib::types::bool::Bool" for instruction in instructions)
         assert any(instruction.op == IROp.LOAD_GLOBAL_ADDR
-                   and instruction.label in {"true", "false"} for instruction in instructions)
+                   and instruction.label in {"stdlib::types::bool::true", "stdlib::types::bool::false"} for instruction in instructions)
     assert mallocs["after"] <= mallocs["before"]
 
 
@@ -310,6 +311,10 @@ def test_static_reachability_keeps_direct_lifecycle_recursion_global_and_asm_pat
     }
 
     emitter = AsmEmitter(TypeChecker())
+    # Widget's vtable stores its OnFree pointer, which keeps the hook alive.
+    emitter._tc.vtables["Widget"] = VtableInfo(
+        "Widget", on_free=VtableEntry("OnFree", "Widget_OnFree", ONFREE_SLOT),
+    )
     pruned = emitter._prune_unreachable_functions(func_ir, "main")
 
     assert set(pruned) == {
@@ -560,7 +565,7 @@ def test_devirtualizer_propagates_alias_but_forgets_reassigned_receiver():
     assert reassigned[-1].op == IROp.VCALL
 
 
-def test_type_system_rejects_mixed_concrete_classes_at_a_branch_merge():
+def test_mixed_concrete_classes_at_a_branch_merge_keep_virtual_dispatch():
     source = """
     module mixed_receiver {
         class Parent {
@@ -575,12 +580,12 @@ def test_type_system_rejects_mixed_concrete_classes_at_a_branch_merge():
             }
             ret Init<Child>();
         }
-        I16 main() { ret 0; }
+        I16 main() { ret choose(0).Value() * 10 + choose(1).Value(); }
     }
     """
 
-    with pytest.raises(SemanticError, match=r"returns Parent, got Child"):
-        compiler_main.compile_source(source, "mixed-receiver.vl")
+    assembly = compiler_main.compile_source(source, "mixed-receiver.vl")
+    assert run_program(assembly)["registers"]["R0"]["dec"] == 21
 
 
 @pytest.mark.parametrize(

@@ -25,10 +25,10 @@ def test_compile_resolves_imports_across_ordered_project_roots(tmp_path):
     (left / "lib").mkdir(parents=True)
     right.mkdir()
     (left / "lib" / "math.vl").write_text(
-        "module math { I16 SharedProbe() { ret 7; } }",
+        "module math { [[visible]] I16 SharedProbe() { ret 7; } }",
         encoding="utf-8",
     )
-    source = "module app { import lib::{math}; I16 main() { ret SharedProbe(); } }"
+    source = "module app { import lib::{math}; I16 main() { ret math::SharedProbe(); } }"
 
     asm = compile_with_symbols(
         source,
@@ -49,10 +49,10 @@ def test_compile_requires_main_function():
 def test_imports_with_same_declared_module_name_from_different_files_compile(tmp_path):
     (tmp_path / "pkg_a").mkdir()
     (tmp_path / "pkg_b").mkdir()
-    (tmp_path / "pkg_a" / "foo.vl").write_text(
+    (tmp_path / "pkg_a" / "util.vl").write_text(
         """
         module util {
-            I16 a() {
+            [[visible]] I16 a() {
                 I16 out = 1;
                 ASM([[out]] R0 = out;) { MOV R0, V1 }
                 ret out;
@@ -61,10 +61,10 @@ def test_imports_with_same_declared_module_name_from_different_files_compile(tmp
         """,
         encoding="utf-8",
     )
-    (tmp_path / "pkg_b" / "foo.vl").write_text(
+    (tmp_path / "pkg_b" / "util.vl").write_text(
         """
         module util {
-            I16 b() {
+            [[visible]] I16 b() {
                 I16 out = 2;
                 ASM([[out]] R0 = out;) { MOV R0, V2 }
                 ret out;
@@ -77,8 +77,8 @@ def test_imports_with_same_declared_module_name_from_different_files_compile(tmp
     asm = compile_with_symbols(
         """
         module test {
-            import pkg_a::{foo};
-            import pkg_b::{foo};
+            import pkg_a::util::{a};
+            import pkg_b::util::{b};
             I16 main() { ret a() + b(); }
         }
         """,
@@ -86,43 +86,43 @@ def test_imports_with_same_declared_module_name_from_different_files_compile(tmp
         project_root=tmp_path,
     )
 
-    assert f"{asm.symbols.function('a')}:" in asm
-    assert f"{asm.symbols.function('b')}:" in asm
+    assert f"{asm.symbols.function('pkg_a::util::a')}:" in asm
+    assert f"{asm.symbols.function('pkg_b::util::b')}:" in asm
 
 
 def test_imported_global_variable_can_be_referenced(tmp_path):
     (tmp_path / "pkg").mkdir()
     (tmp_path / "pkg" / "config.vl").write_text(
-        "module config { I16 answer = 42; }",
+        "module config { [[visible]] I16 answer = 42; }",
         encoding="utf-8",
     )
 
     asm = compile_with_symbols(
         """
         module test {
-            import pkg::{config};
-            I16 main() { ret answer; }
+            import pkg::{config, config::{answer}};
+            I16 main() { ret answer + config::answer; }
         }
         """,
         str(tmp_path / "main.vl"),
         project_root=tmp_path,
     )
 
-    assert f"{asm.symbols.data('answer')} = 0010101000000000" in asm
+    assert f"{asm.symbols.data('pkg::config::answer')} = 0010101000000000" in asm
     assert "MOVM" in asm
 
 
 def test_imported_alias_can_be_referenced(tmp_path):
     (tmp_path / "pkg").mkdir()
     (tmp_path / "pkg" / "types.vl").write_text(
-        "module types { alias Word <- I16; }",
+        "module types { [[visible]] alias Word <- I16; }",
         encoding="utf-8",
     )
 
     asm = compile_with_symbols(
         """
         module test {
-            import pkg::{types};
+            import pkg::types::{Word};
             Word answer = 42;
             I16 main() { ret answer; }
         }
@@ -131,13 +131,13 @@ def test_imported_alias_can_be_referenced(tmp_path):
         project_root=tmp_path,
     )
 
-    assert f"{asm.symbols.data('answer')} = 0010101000000000" in asm
+    assert f"{asm.symbols.data('test::answer')} = 0010101000000000" in asm
 
 
 def test_imported_alias_does_not_leak_to_sibling_module(tmp_path):
     (tmp_path / "pkg").mkdir()
     (tmp_path / "pkg" / "types.vl").write_text(
-        "module types { alias Word <- I16; }",
+        "module types { [[visible]] alias Word <- I16; }",
         encoding="utf-8",
     )
 
@@ -157,40 +157,42 @@ def test_imported_alias_does_not_leak_to_sibling_module(tmp_path):
         )
 
 
-def test_storeable_auto_import_conflict_is_reported(tmp_path):
-    with pytest.raises(SemanticError, match="top-level declaration 'Storeable' conflicts"):
-        compile_source(
-            """
-            module test {
-                I16 Storeable() { ret 0; }
-                class A { OnAlloc() {} }
-                I16 main() { ret 0; }
-            }
-            """,
-            str(tmp_path / "main.vl"),
-            project_root=tmp_path,
-        )
+def test_local_storeable_name_does_not_replace_the_implicit_root(tmp_path):
+    # The root is found by its full path; a local `Storeable` only shadows the prelude name.
+    asm = compile_with_symbols(
+        """
+        module test {
+            I16 Storeable() { ret 3; }
+            class A { OnAlloc() {} }
+            I16 main() { A a = Init<A>(); I16 size = a.GetSize(); Free(a); ret Storeable() + size; }
+        }
+        """,
+        str(tmp_path / "main.vl"),
+        project_root=tmp_path,
+    )
+    assert f"{asm.symbols.function('stdlib::core::storeable::Storeable.GetSize')}:" in asm
 
 
 def test_imported_functions_with_same_flat_label_are_rejected(tmp_path):
     (tmp_path / "pkg_a").mkdir()
     (tmp_path / "pkg_b").mkdir()
     (tmp_path / "pkg_a" / "math.vl").write_text(
-        "module math { I16 value() { ret 1; } }",
+        "module math { [[visible]] I16 value() { ret 1; } }",
         encoding="utf-8",
     )
     (tmp_path / "pkg_b" / "math.vl").write_text(
-        "module math { I16 value() { ret 2; } }",
+        "module math { [[visible]] I16 value() { ret 2; } }",
         encoding="utf-8",
     )
 
-    with pytest.raises(SemanticError, match="top-level declaration 'value' conflicts"):
+    # Rule 6: two explicit imports of different entities with one name.
+    with pytest.raises(SemanticError, match="'math' is imported more than once"):
         compile_source(
             """
             module test {
                 import pkg_a::{math};
                 import pkg_b::{math};
-                I16 main() { ret value(); }
+                I16 main() { ret math::value(); }
             }
             """,
             str(tmp_path / "main.vl"),
@@ -198,25 +200,25 @@ def test_imported_functions_with_same_flat_label_are_rejected(tmp_path):
         )
 
 
-def test_local_declaration_conflicting_with_imported_label_is_rejected(tmp_path):
+def test_local_declaration_and_imported_module_element_with_one_name_coexist(tmp_path):
     (tmp_path / "pkg").mkdir()
     (tmp_path / "pkg" / "math.vl").write_text(
-        "module math { I16 value() { ret 1; } }",
+        "module math { [[visible]] I16 value() { ret 1; } }",
         encoding="utf-8",
     )
 
-    with pytest.raises(SemanticError, match="top-level declaration 'value' conflicts"):
-        compile_source(
-            """
-            module test {
-                import pkg::{math};
-                I16 value() { ret 2; }
-                I16 main() { ret value(); }
-            }
-            """,
-            str(tmp_path / "main.vl"),
-            project_root=tmp_path,
-        )
+    asm = compile_with_symbols(
+        """
+        module test {
+            import pkg::{math};
+            I16 value() { ret 2; }
+            I16 main() { ret value() * 10 + math::value(); }
+        }
+        """,
+        str(tmp_path / "main.vl"),
+        project_root=tmp_path,
+    )
+    assert run_program(asm)["registers"]["R0"]["dec"] == 21
 
 
 class TestHelloWorld:
@@ -386,7 +388,7 @@ class TestFunctionCalls:
                 }
             }
         """)
-        assert f"BL {asm.symbols.function('keep')}\n" in asm
+        assert f"BL {asm.symbols.function('test::keep')}\n" in asm
 
     def test_function_label_present(self):
         asm = compile("""
@@ -403,7 +405,7 @@ class TestFunctionCalls:
                 }
             }
         """)
-        assert f"{asm.symbols.function('keep')}:" in asm
+        assert f"{asm.symbols.function('test::keep')}:" in asm
 
     def test_callee_function_referenced(self):
         asm = compile("""
@@ -421,7 +423,7 @@ class TestFunctionCalls:
                 }
             }
         """)
-        target = asm.symbols.function("double")
+        target = asm.symbols.function("test::double")
         assert f"BL {target}\n" in asm or f"{target}:" in asm
 
     def test_recursive_function(self):
@@ -437,8 +439,8 @@ class TestFunctionCalls:
                 }
             }
         """)
-        assert f"{asm.symbols.function('factorial')}:" in asm
-        assert f"BL {asm.symbols.function('factorial')}\n" in asm
+        assert f"{asm.symbols.function('test::factorial')}:" in asm
+        assert f"BL {asm.symbols.function('test::factorial')}\n" in asm
 
 
 class TestConditionals:
@@ -524,22 +526,24 @@ class TestClassAllocation:
 
     def test_on_alloc_is_inlined_when_statically_reachable(self):
         asm = compile(self.BASIC_CLASS)
-        assert f"{asm.symbols.function('Foo_OnAlloc')}:" not in asm
-        assert asm.symbols.data("__vtable_Foo") in asm
+        assert f"{asm.symbols.function('test::Foo.OnAlloc')}:" not in asm
+        assert asm.symbols.data("__vtable_test::Foo") in asm
         assert f"BL {asm.symbols.runtime('__malloc')}\n" in asm
         assert "SAVEM" in asm
 
     def test_on_free_label(self):
         asm = compile(self.BASIC_CLASS)
-        # Foo has empty OnFree so it falls back to Storeable_OnFree
-        target = asm.symbols.function("Storeable_OnFree")
+        # Foo's own empty OnFree fills its vtable slot; no hook deallocates,
+        # Free releases the memory after the hook.
+        target = asm.symbols.function("test::Foo.OnFree")
         assert f"{target}:" in asm
-        storeable_body = asm.split(f"{target}:", 1)[1].split("\n\n", 1)[0]
-        assert f"BL {asm.symbols.runtime('__free')}\n" in storeable_body
+        on_free_body = asm.split(f"{target}:", 1)[1].split("\n\n", 1)[0]
+        assert f"BL {asm.symbols.runtime('__free')}\n" not in on_free_body
+        assert f"BL {asm.symbols.runtime('__free')}\n" in asm
 
     def test_bundled_storeable_resolves_outside_project_root(self, tmp_path):
         asm = compile_with_symbols(self.BASIC_CLASS, str(tmp_path / "program.vl"))
-        assert f"{asm.symbols.function('Storeable_OnFree')}:" in asm
+        assert f"{asm.symbols.function('stdlib::core::storeable::Storeable.OnFree')}:" in asm
 
     def test_field_stored_by_offset(self):
         asm = compile(self.BASIC_CLASS)
@@ -734,8 +738,8 @@ class TestPointers:
                 }
             }
         """)
-        assert f"{asm.symbols.function('Node_OnAlloc')}:" not in asm
-        assert asm.symbols.data("__vtable_Node") in asm
+        assert f"{asm.symbols.function('test::Node.OnAlloc')}:" not in asm
+        assert asm.symbols.data("__vtable_test::Node") in asm
         # Verify field access uses offsets, even when OnAlloc is inlined.
         assert "SAVEM" in asm
 
@@ -761,8 +765,8 @@ class TestMultipleFunctions:
                 }
             }
         """)
-        assert f"{asm.symbols.function('foo')}:" in asm
-        assert f"{asm.symbols.function('bar')}:" in asm
+        assert f"{asm.symbols.function('test::foo')}:" in asm
+        assert f"{asm.symbols.function('test::bar')}:" in asm
         assert "main:" in asm
 
 
@@ -776,7 +780,7 @@ class TestGlobalVariables:
                 }
             }
         """)
-        assert f"{asm.symbols.data('counter')} =" in asm
+        assert f"{asm.symbols.data('test::counter')} =" in asm
 
     def test_negative_global_integer_initializer_is_encoded(self):
         asm = compile("""
@@ -785,7 +789,7 @@ class TestGlobalVariables:
                 I16 main() { ret counter; }
             }
         """)
-        assert f"{asm.symbols.data('counter')} = 1111111111111111" in asm
+        assert f"{asm.symbols.data('test::counter')} = 1111111111111111" in asm
 
     def test_byte_global_initializer_and_load_use_byte_width(self):
         asm = compile("""
@@ -794,7 +798,7 @@ class TestGlobalVariables:
                 I16 main() { ret flag; }
             }
         """)
-        assert f"{asm.symbols.data('flag')} = 11111111" in asm
+        assert f"{asm.symbols.data('test::flag')} = 11111111" in asm
         assert any(
             line.strip().startswith("MOV ") and "[R" in line
             for line in asm.splitlines()
@@ -808,7 +812,7 @@ class TestGlobalVariables:
                 I16 main() { ret letter; }
             }
         """)
-        assert f"{asm.symbols.data('letter')} = 01000001" in asm
+        assert f"{asm.symbols.data('test::letter')} = 01000001" in asm
 
     def test_negative_global_float_initializer_is_encoded(self):
         asm = compile("""
@@ -817,7 +821,7 @@ class TestGlobalVariables:
                 F16 main() { ret temp; }
             }
         """)
-        assert f"{asm.symbols.data('temp')} = F-1.5" in asm
+        assert f"{asm.symbols.data('test::temp')} = F-1.5" in asm
 
 
 class TestExamplePrograms:
@@ -850,8 +854,8 @@ class TestExamplePrograms:
                 }
             }
         """)
-        assert f"{asm.symbols.function('factorial')}:" in asm
-        assert f"BL {asm.symbols.function('factorial')}\n" in asm
+        assert f"{asm.symbols.function('factorial::factorial')}:" in asm
+        assert f"BL {asm.symbols.function('factorial::factorial')}\n" in asm
         assert "MUL" in asm
 
     def test_linked_list_structure(self):
@@ -880,10 +884,10 @@ class TestExamplePrograms:
                 }
             }
         """)
-        assert f"{asm.symbols.function('Node_OnAlloc')}:" not in asm
-        # Node has empty OnFree → falls back to Storeable_OnFree
-        assert f"{asm.symbols.function('Storeable_OnFree')}:" in asm
-        assert f"{asm.symbols.function('Node_getValue')}:" not in asm
+        assert f"{asm.symbols.function('linked_list::Node.OnAlloc')}:" not in asm
+        # Node's empty OnFree is a real OnFree and fills its vtable slot
+        assert f"{asm.symbols.function('linked_list::Node.OnFree')}:" in asm
+        assert f"{asm.symbols.function('linked_list::Node.getValue')}:" not in asm
         assert f"{asm.symbols.runtime('__malloc')}:" in asm
         assert f"{asm.symbols.runtime('__free')}:" in asm
 
@@ -955,13 +959,13 @@ class TestCompletedRuntimeFeatures:
     def test_imported_module_function_is_callable(self):
         asm = compile_project("""
             module test {
-                import stdlib::{math};
+                import stdlib::math::*;
                 I16 main() {
                     ret Abs(5);
                 }
             }
         """)
-        target = asm.symbols.function("Abs")
+        target = asm.symbols.function("stdlib::math::Abs")
         assert f"{target}:" in asm
         assert f"BL {target}\n" in asm
 
@@ -1066,9 +1070,9 @@ class TestCompletedRuntimeFeatures:
                 }
             }
         """)
-        assert asm.symbols.data("destroyed") in asm
+        assert asm.symbols.data("test::destroyed") in asm
         assert "V7" in asm
-        destructor = f"BL {asm.symbols.function('Foo_OnFree')}\n"
+        destructor = f"BL {asm.symbols.function('test::Foo.OnFree')}\n"
         free = f"BL {asm.symbols.runtime('__free')}\n"
         if destructor in asm and free in asm:
             assert asm.index(destructor) < asm.index(free)
@@ -1090,7 +1094,7 @@ class TestCompletedRuntimeFeatures:
                 }
             }
         """)
-        constructor = asm.symbols.function("Plain_OnAlloc")
+        constructor = asm.symbols.function("test::Plain.OnAlloc")
         assert f"{constructor}:" not in asm
         assert f"BL {constructor}\n" not in asm
         assert f"BL {asm.symbols.runtime('__malloc')}\n" in asm
@@ -1105,8 +1109,7 @@ class TestCompletedRuntimeFeatures:
                 }
                 class Child : Base {
                     I16 value;
-                    OnAlloc(I8 f, I16 v) {
-                        flag = f;
+                    OnAlloc(I8 f, I16 v) : Base(f: f) {
                         value = v;
                     }
                     I16 Sum() {
@@ -1146,7 +1149,7 @@ class TestCompletedRuntimeFeatures:
                 }
             }
         """)
-        assert f"BL {asm.symbols.function('combine')}\n" in asm
+        assert f"BL {asm.symbols.function('test::combine')}\n" in asm
         assert "SAVEM" in asm and "MOVM R0" in asm
 
     def test_stack_arguments_are_loaded_from_frame(self):
@@ -1167,7 +1170,7 @@ class TestCompletedRuntimeFeatures:
                 }
             }
         """)
-        assert f"BL {asm.symbols.function('six')}\n" in asm
+        assert f"BL {asm.symbols.function('test::six')}\n" in asm
         assert "MOV R12, R11" in asm
         assert "ADD R12, R12, V4" in asm
 
@@ -1214,7 +1217,7 @@ class TestCompletedRuntimeFeatures:
                 }
             }
         """)
-        assert "MOV" in asm and asm.symbols.data("g") in asm
+        assert "MOV" in asm and asm.symbols.data("test::g") in asm
         assert "MOVM" in asm
 
     def test_inline_asm_callee_saved_register_is_preserved(self):
@@ -1348,7 +1351,7 @@ class TestCompletedRuntimeFeatures:
             }
         """)
         assert f"BL {asm.symbols.runtime('__malloc')}\n" in asm
-        sink = asm.symbols.data("sink")
+        sink = asm.symbols.data("test::sink")
         assert re.search(
             rf"MOV\s+(R\d+),\s*={re.escape(sink)}\s*\n\s*SAVEM\s+R0,\s*\[\1\]",
             asm,

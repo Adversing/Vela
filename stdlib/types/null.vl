@@ -1,8 +1,8 @@
 /*@docs
 Provides the named generic-pointer alias `NULL`.
 
-Import it with `import stdlib::types::{null};`. The built-in literal `null`
-does not require this module.
+`NULL` belongs to the prelude: every module uses it without an import.
+The built-in literal `null` does not require this module.
 */
 module null {
     /*@docs
@@ -29,5 +29,5 @@ module null {
     }
     ```
     */
-    alias NULL <- Ptr<U0>;
+    [[visible]] alias NULL <- Ptr<U0>;
 }

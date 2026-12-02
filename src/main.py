@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from pathlib import Path
 
 from src.lexer.lexer import Lexer
@@ -44,18 +45,28 @@ def _require_main_function(ast: Program) -> None:
 def _devirtualize_unique_vcalls(
     instrs: list[IRInstr],
     vtables: dict[str, VtableInfo],
+    is_subtype: Callable[[str, str], bool] | None = None,
 ) -> list[IRInstr]:
-    """Resolve a VCALL only when its method and slot have one implementation."""
-    targets: dict[tuple[str, int], set[str]] = {}
-    for vtable in vtables.values():
-        for entry in vtable.entries:
-            key = (entry.method_name, entry.slot_index)
-            targets.setdefault(key, set()).add(entry.mangled_name)
+    """Resolve a VCALL only when its method and slot have one implementation.
+
+    With ``is_subtype``, only classes below the receiver's static class or
+    type count: the whole program's classes are known.
+    """
+    def candidates_for(instr: IRInstr) -> set[str]:
+        found: set[str] = set()
+        for vtable in vtables.values():
+            if (instr.receiver_class is not None and is_subtype is not None
+                    and not is_subtype(vtable.class_name, instr.receiver_class)):
+                continue
+            entry = vtable.entry_at(instr.imm)
+            if entry is not None and entry.method_name == instr.label:
+                found.add(entry.mangled_name)
+        return found
 
     result: list[IRInstr] = []
     for instr in instrs:
         candidates = (
-            targets.get((instr.label, instr.imm), set())
+            candidates_for(instr)
             if instr.op == IROp.VCALL
             and instr.label is not None
             and isinstance(instr.imm, int)
@@ -116,18 +127,7 @@ def compile_source(
     checker.check(ast)
     _require_main_function(ast)
 
-    # IR generation: include imported modules so their functions/classes
-    # get code generated too.
-    def module_key(mod):
-        filename = mod.location.file if mod.location is not None else ""
-        return (filename, mod.name)
-
-    existing_modules = {module_key(m) for m in ast.modules}
-    for imp_mod in checker.imported_modules:
-        key = module_key(imp_mod)
-        if key not in existing_modules:
-            ast.modules.insert(0, imp_mod)
-            existing_modules.add(key)
+    # IR generation covers every module the checker loaded, not only this file.
     builder = IRBuilder(checker)
     func_ir = builder.build(ast)
     # Inline ASM rules hold for the source, not only for the code optimization keeps.
@@ -141,7 +141,7 @@ def compile_source(
         ir = devirtualize(ir, checker.vtables)
         # Resolve receiver-independent virtual calls before taking the
         # snapshot used for call-count-aware inlining.
-        ir = _devirtualize_unique_vcalls(ir, checker.vtables)
+        ir = _devirtualize_unique_vcalls(ir, checker.vtables, checker.is_subtype)
         func_ir[name] = ir
 
     inline_bodies = {n: list(body) for n, body in func_ir.items()}
@@ -155,7 +155,7 @@ def compile_source(
         ir = devirtualize(ir, checker.vtables)
         # A receiver-independent proof is also possible when every known
         # vtable maps this exact method/slot pair to the same implementation.
-        ir = _devirtualize_unique_vcalls(ir, checker.vtables)
+        ir = _devirtualize_unique_vcalls(ir, checker.vtables, checker.is_subtype)
         ir = escape_analyze(ir)
         ir = eliminate_dead_code(ir)
         func_ir[name] = ir

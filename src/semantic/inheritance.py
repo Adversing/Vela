@@ -6,6 +6,10 @@ from src.errors import SemanticError
 from src.parser.ast_nodes import ClassDecl, TypeDecl, FunctionDecl
 
 
+# Slot of the OnFree pointer, the vtable word before method slot 0.
+ONFREE_SLOT = -1
+
+
 @dataclass
 class VtableEntry:
     method_name: str
@@ -18,12 +22,26 @@ class VtableInfo:
     class_name: str
     entries: list[VtableEntry] = field(default_factory=list)
     class_size: int = 0  # total instance size in bytes
+    # Effective OnFree: the class's own, else the nearest ancestor's.
+    on_free: VtableEntry | None = None
 
     def slot_for(self, method: str) -> int | None:
         for e in self.entries:
             if e.method_name == method:
                 return e.slot_index
         return None
+
+    def entry_at(self, slot: int) -> VtableEntry | None:
+        if slot == ONFREE_SLOT:
+            return self.on_free
+        for e in self.entries:
+            if e.slot_index == slot:
+                return e
+        return None
+
+    def slots(self) -> list[VtableEntry]:
+        """Every dispatchable vtable word: OnFree, then the method slots."""
+        return ([self.on_free] if self.on_free is not None else []) + self.entries
 
 
 class InheritanceResolver:
@@ -33,13 +51,20 @@ class InheritanceResolver:
         self._classes: dict[str, ClassDecl] = {}
         self._types: dict[str, TypeDecl] = {}
         self._vtables: dict[str, VtableInfo] = {}
+        # Slot layout seen through a `type` reference: Storeable's slots, then
+        # the skeletons of the type chain from its root down.
+        self.type_layouts: dict[str, VtableInfo] = {}
         self._field_sizes: dict[str, int] = {}
+        # The Storeable root class, once loaded.
+        self.root: str | None = None
 
+    # Classes and types are keyed by full path identity (ClassDecl.key);
+    # their parents by ClassDecl.parent_key.
     def register_class(self, cls: ClassDecl) -> None:
-        self._classes[cls.name] = cls
+        self._classes[cls.key] = cls
 
     def register_type(self, td: TypeDecl) -> None:
-        self._types[td.name] = td
+        self._types[td.key] = td
 
     def resolve_all(self, type_size_fn) -> dict[str, VtableInfo]:
         """Build vtables for all registered classes. type_size_fn(TypeExpr) -> int."""
@@ -47,11 +72,14 @@ class InheritanceResolver:
         # is attached. Rebuild after every registration/parent update rather
         # than retaining a layout computed from that incomplete graph.
         self._vtables = {}
-        for name, cls in self._classes.items():
-            if cls.parent and cls.parent not in self._classes and cls.parent not in self._types:
+        for cls in self._classes.values():
+            if cls.parent and cls.parent_key not in self._classes and cls.parent_key not in self._types:
                 raise SemanticError(
-                    f"class '{name}' extends unknown class or type '{cls.parent}'"
+                    f"class '{cls.name}' extends unknown class or type '{cls.parent}'",
+                    cls.location,
                 )
+        for name in self._types:
+            self._check_type_cycle(name)
         for name in self._classes:
             self._check_cycle(name, set())
         for name, cls in self._classes.items():
@@ -59,35 +87,60 @@ class InheritanceResolver:
         for name in self._classes:
             if name not in self._vtables:
                 self._build_vtable(name, type_size_fn)
+        self.type_layouts = {}
+        if self.root in self._vtables:
+            for name in self._types:
+                self.type_layouts[name] = self._extend_with_type(self._vtables[self.root], name)
         return self._vtables
 
+    def type_chain(self, name: str) -> list[TypeDecl]:
+        """The `type` ``name`` and the types it extends, from the root down."""
+        chain: list[TypeDecl] = []
+        td = self._types.get(name)
+        while td is not None:
+            chain.append(td)
+            td = self._types.get(td.parent_key)
+        return chain[::-1]
+
+    def _check_type_cycle(self, name: str) -> None:
+        seen: set[str] = set()
+        while name in self._types:
+            td = self._types[name]
+            if name in seen:
+                raise SemanticError(
+                    f"inheritance cycle detected involving type '{td.name}'",
+                    td.location,
+                )
+            seen.add(name)
+            name = td.parent_key
+
     def _check_cycle(self, name: str, visited: set[str]) -> None:
-        if name in visited:
-            raise SemanticError(f"inheritance cycle detected involving '{name}'")
-        visited.add(name)
         cls = self._classes.get(name)
-        if cls and cls.parent:
-            if cls.parent in self._classes:
-                self._check_cycle(cls.parent, visited)
+        if name in visited:
+            raise SemanticError(
+                f"inheritance cycle detected involving '{cls.name if cls else name}'",
+                cls.location if cls else None,
+            )
+        visited.add(name)
+        if cls and cls.parent_key in self._classes:
+            self._check_cycle(cls.parent_key, visited)
 
     def _validate_skeletons(self, cls: ClassDecl) -> None:
         """Ensure all skeleton methods from parent type are implemented."""
         if not cls.parent:
             return
-        parent_type = self._types.get(cls.parent)
-        if not parent_type:
-            parent_cls = self._classes.get(cls.parent)
-            if parent_cls:
-                # inheriting from a class: gonna check its parent chain too
-                return
+        if cls.parent_key not in self._types:
+            # A class parent already implements its own type's skeletons.
             return
         impl_names = {m.name for m in cls.methods}
-        for m in parent_type.methods:
-            if m.is_skeleton and m.name not in impl_names:
-                raise SemanticError(
-                    f"class '{cls.name}' must implement skeleton method '{m.name}' "
-                    f"from type '{parent_type.name}'"
-                )
+        for parent_type in self.type_chain(cls.parent_key):
+            for m in parent_type.methods:
+                if m.is_skeleton and m.name not in impl_names:
+                    raise SemanticError(
+                        f"class '{cls.name}' must implement skeleton method '{m.name}' "
+                        f"from type '{parent_type.name}'",
+                        cls.location,
+                    )
 
     def _build_vtable(self, name: str, type_size_fn) -> VtableInfo:
         if name in self._vtables:
@@ -96,13 +149,19 @@ class InheritanceResolver:
         cls = self._classes[name]
         parent_vtable: VtableInfo | None = None
 
-        if cls.parent:
-            if cls.parent in self._classes:
-                parent_vtable = self._build_vtable(cls.parent, type_size_fn)
-            elif cls.parent in self._types:
-                parent_vtable = self._build_type_vtable(cls.parent)
+        if cls.parent_key in self._classes:
+            parent_vtable = self._build_vtable(cls.parent_key, type_size_fn)
+        elif name != self.root and self.root in self._classes:
+            # Storeable's slots first, then the `type` chain from its root down.
+            parent_vtable = self._build_vtable(self.root, type_size_fn)
+            if cls.parent_key in self._types:
+                parent_vtable = self._extend_with_type(parent_vtable, cls.parent_key)
 
         vt = VtableInfo(class_name=name, entries=[], class_size=0)
+        if cls.on_free is not None:
+            vt.on_free = VtableEntry("OnFree", cls.on_free.key, ONFREE_SLOT)
+        elif parent_vtable is not None:
+            vt.on_free = parent_vtable.on_free
 
         # copy parent vtable entries
         if parent_vtable:
@@ -115,7 +174,7 @@ class InheritanceResolver:
 
         # add/override with own methods
         for method in cls.methods:
-            mangled = f"{name}_{method.name}"
+            mangled = method.key
             existing_slot = vt.slot_for(method.name)
             if existing_slot is not None:
                 # override
@@ -131,23 +190,25 @@ class InheritanceResolver:
                     slot_index=slot,
                 ))
 
-        # compute class size: parent instance layout + own fields. Class
-        # parents already include the vtable pointer and inherited fields.
-        size = parent_vtable.class_size if parent_vtable and cls.parent in self._classes else 2
+        # compute class size: parent instance layout + own fields. The parent
+        # layout already includes the vtable pointer and inherited fields.
+        size = parent_vtable.class_size if parent_vtable else 2
         for f in cls.fields:
             size += type_size_fn(f.type_expr)
         vt.class_size = size
         self._vtables[name] = vt
         return vt
 
-    def _build_type_vtable(self, name: str) -> VtableInfo:
-        """Build a skeleton vtable for a type declaration."""
-        td = self._types[name]
-        vt = VtableInfo(class_name=name, entries=[])
-        for i, m in enumerate(td.methods):
-            vt.entries.append(VtableEntry(
-                method_name=m.name,
-                mangled_name=f"{name}_{m.name}",
-                slot_index=i,
-            ))
+    def _extend_with_type(self, base: VtableInfo, name: str) -> VtableInfo:
+        """``base`` followed by the skeleton slots of the chain of type ``name``, root first."""
+        vt = VtableInfo(class_name=name, entries=list(base.entries),
+                        class_size=base.class_size, on_free=base.on_free)
+        for td in self.type_chain(name):
+            for m in td.methods:
+                if vt.slot_for(m.name) is None:
+                    vt.entries.append(VtableEntry(
+                        method_name=m.name,
+                        mangled_name=m.key,
+                        slot_index=len(vt.entries),
+                    ))
         return vt

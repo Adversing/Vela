@@ -1,7 +1,7 @@
 /*@docs
 Provides the ASCII-oriented `Char` wrapper type.
 
-Import this module with `import stdlib::types::{char};`.
+`Char` belongs to the prelude: every module uses it without an import.
 */
 module char {
     import stdlib::types::{bool};
@@ -29,7 +29,7 @@ module char {
     }
     ```
     */
-    class Char {
+    [[visible]] class Char {
         /*@docs
         Stores the wrapped `U8` code unit.
 
@@ -52,7 +52,7 @@ module char {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsAlpha() {
+        [[visible]] Bool IsAlpha() {
             if (value >= 65) {
                 if (value <= 90) {
                     ret true;
@@ -72,7 +72,7 @@ module char {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsDigit() {
+        [[visible]] Bool IsDigit() {
             if (value >= 48) {
                 if (value <= 57) {
                     ret true;
@@ -87,7 +87,7 @@ module char {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsAlnum() {
+        [[visible]] Bool IsAlnum() {
             if (value >= 48) {
                 if (value <= 57) {
                     ret true;
@@ -112,7 +112,7 @@ module char {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsHexDigit() {
+        [[visible]] Bool IsHexDigit() {
             if (value >= 48) {
                 if (value <= 57) {
                     ret true;
@@ -137,7 +137,7 @@ module char {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsUpper() {
+        [[visible]] Bool IsUpper() {
             if (value >= 65) {
                 if (value <= 90) {
                     ret true;
@@ -152,7 +152,7 @@ module char {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsLower() {
+        [[visible]] Bool IsLower() {
             if (value >= 97) {
                 if (value <= 122) {
                     ret true;
@@ -169,7 +169,7 @@ module char {
         also match.
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsSpace() {
+        [[visible]] Bool IsSpace() {
             if (value == 32) {
                 ret true;
             }
@@ -184,7 +184,7 @@ module char {
         otherwise false.
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsWhitespace() {
+        [[visible]] Bool IsWhitespace() {
             if (value == 32) {
                 ret true;
             }
@@ -206,7 +206,7 @@ module char {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsAscii() {
+        [[visible]] Bool IsAscii() {
             if (value <= 127) {
                 ret true;
             }
@@ -219,7 +219,7 @@ module char {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsControl() {
+        [[visible]] Bool IsControl() {
             if (value < 32) {
                 ret true;
             }
@@ -235,7 +235,7 @@ module char {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsPrintable() {
+        [[visible]] Bool IsPrintable() {
             if (value >= 32) {
                 if (value <= 126) {
                     ret true;
@@ -250,7 +250,7 @@ module char {
         Returns the original `U8` value when it is outside `a`-`z`. The wrapped
         value is not modified.
         */
-        U8 ToUpper() {
+        [[visible]] U8 ToUpper() {
             if (value >= 97) {
                 if (value <= 122) {
                     ret value - 32;
@@ -265,7 +265,7 @@ module char {
         Returns the original `U8` value when it is outside `A`-`Z`. The wrapped
         value is not modified.
         */
-        U8 ToLower() {
+        [[visible]] U8 ToLower() {
             if (value >= 65) {
                 if (value <= 90) {
                     ret value + 32;
@@ -277,7 +277,7 @@ module char {
         /*@docs
         Returns the wrapped byte's numeric value as an `I16`.
         */
-        I16 ToInt() {
+        [[visible]] I16 ToInt() {
             ret value;
         }
 
@@ -287,7 +287,7 @@ module char {
         Returns `0`-`15` for `0`-`9`, `A`-`F`, or `a`-`f`; returns `-1` for
         every other byte. The wrapped value is not modified.
         */
-        I16 HexValue() {
+        [[visible]] I16 HexValue() {
             if (value >= 48) {
                 if (value <= 57) {
                     ret value - 48;
@@ -315,7 +315,7 @@ module char {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool Equals(U8 other) {
+        [[visible]] Bool Equals(U8 other) {
             if (value == other) {
                 ret true;
             }

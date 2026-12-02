@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 
 from src.ir.instructions import IROp, IRInstr
 
@@ -257,17 +258,7 @@ def _rename_label(label: str | None, prefix: str) -> str | None:
 
 def _clone_instr(instr: IRInstr) -> IRInstr:
     """Shallow-clone an IRInstr."""
-    return IRInstr(
-        op=instr.op,
-        dest=instr.dest,
-        src1=instr.src1,
-        src2=instr.src2,
-        imm=instr.imm,
-        label=instr.label,
-        asm_lines=list(instr.asm_lines),
-        arg_count=instr.arg_count,
-        type_size=instr.type_size,
-    )
+    return replace(instr, asm_lines=list(instr.asm_lines))
 
 
 def _compute_eligible(
@@ -368,5 +359,5 @@ def _possible_virtual_targets(
     return {
         name
         for name in all_funcs
-        if any(name.endswith(f"_{method}") for method in method_labels)
+        if any(name.endswith(f".{method}") for method in method_labels)
     }

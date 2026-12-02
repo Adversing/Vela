@@ -8,8 +8,7 @@ for the program lifetime; no allocation or `Free` is required.
 
 ```vela
 module example {
-    import stdlib::{math};
-    import stdlib::types::{bool};
+    import stdlib::math::{Abs, Clamp, InRange};
 
     I16 main() {
         Bool within = InRange(Clamp(Abs(-20), 0, 10), 0, 10);
@@ -28,7 +27,7 @@ module math {
     The minimum value, `-32768`, cannot be represented as a positive `I16` and
     therefore remains `-32768`; no overflow error is reported.
     */
-    I16 Abs(I16 x) {
+    [[visible]] I16 Abs(I16 x) {
         I16 result = 0;
         ASM(
             [[in]] R0 = x;
@@ -42,7 +41,7 @@ module math {
     /*@docs
     Returns the smaller of `a` and `b` using signed `I16` ordering.
     */
-    I16 Min(I16 a, I16 b) {
+    [[visible]] I16 Min(I16 a, I16 b) {
         I16 result = 0;
         ASM(
             [[in]] R0 = a;
@@ -57,7 +56,7 @@ module math {
     /*@docs
     Returns the larger of `a` and `b` using signed `I16` ordering.
     */
-    I16 Max(I16 a, I16 b) {
+    [[visible]] I16 Max(I16 a, I16 b) {
         I16 result = 0;
         ASM(
             [[in]] R0 = a;
@@ -75,7 +74,7 @@ module math {
     Multiplication overflow is not checked; only the machine-width result is
     retained.
     */
-    I16 Square(I16 x) {
+    [[visible]] I16 Square(I16 x) {
         ret x * x;
     }
 
@@ -85,7 +84,7 @@ module math {
     Multiplication overflow is not checked; only the machine-width result is
     retained.
     */
-    I16 Cube(I16 x) {
+    [[visible]] I16 Cube(I16 x) {
         ret x * x * x;
     }
 
@@ -96,7 +95,7 @@ module math {
     otherwise. The test applies equally to positive and negative `I16` values.
     The shared static result needs no allocation or `Free`.
     */
-    Bool IsEven(I16 x) {
+    [[visible]] Bool IsEven(I16 x) {
         if (x % 2 == 0) {
             ret true;
         }
@@ -110,7 +109,7 @@ module math {
     otherwise. The test applies equally to positive and negative `I16` values.
     The shared static result needs no allocation or `Free`.
     */
-    Bool IsOdd(I16 x) {
+    [[visible]] Bool IsOdd(I16 x) {
         if (x % 2 != 0) {
             ret true;
         }
@@ -123,7 +122,7 @@ module math {
     The subtraction is exact when the mathematical difference fits in `I16`;
     overflow is not checked.
     */
-    I16 AbsDiff(I16 a, I16 b) {
+    [[visible]] I16 AbsDiff(I16 a, I16 b) {
         if (a > b) {
             ret a - b;
         }
@@ -137,7 +136,7 @@ module math {
     If `lo > hi`, the range is empty and the result is false.
     The shared static result needs no allocation or `Free`.
     */
-    Bool InRange(I16 x, I16 lo, I16 hi) {
+    [[visible]] Bool InRange(I16 x, I16 lo, I16 hi) {
         if (x < lo) {
             ret false;
         }
@@ -154,7 +153,7 @@ module math {
     must provide ordered bounds with `lo <= hi`; the function does not validate
     their order.
     */
-    I16 Clamp(I16 x, I16 lo, I16 hi) {
+    [[visible]] I16 Clamp(I16 x, I16 lo, I16 hi) {
         if (x < lo) {
             ret lo;
         }
@@ -171,7 +170,7 @@ module math {
     negative exponents are not evaluated as reciprocals. Positive exponents
     perform `exp` multiplications, with no overflow check.
     */
-    I16 Pow(I16 base, I16 exp) {
+    [[visible]] I16 Pow(I16 base, I16 exp) {
         I16 result = 1;
         I16 i = 0;
         while (i < exp) {
@@ -190,7 +189,7 @@ module math {
     magnitude, calls involving that value follow machine-width arithmetic and
     may return `-32768`.
     */
-    I16 Gcd(I16 a, I16 b) {
+    [[visible]] I16 Gcd(I16 a, I16 b) {
         if (a < 0) {
             a = 0 - a;
         }
@@ -211,7 +210,7 @@ module math {
     The result is `1` for positive values, `-1` for negative values, and `0`
     when `x` is zero.
     */
-    I16 Sign(I16 x) {
+    [[visible]] I16 Sign(I16 x) {
         if (x > 0) {
             ret 1;
         }

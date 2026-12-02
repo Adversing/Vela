@@ -2,7 +2,7 @@
 Provides the boxed truth-value type `Bool` and the canonical `true` and `false`
 objects.
 
-Import it with `import stdlib::types::{bool};`.
+`Bool` and the static objects `true` and `false` belongs to the prelude: every module uses it without an import.
 */
 module bool {
     /*@docs
@@ -32,7 +32,7 @@ module bool {
     }
     ```
     */
-    class Bool {
+    [[visible]] class Bool {
         /*@docs
         Stores the wrapped `I8` payload.
 
@@ -64,7 +64,7 @@ module bool {
         Does not modify `value`.
         The shared static result needs no allocation or `Free`.
         */
-        Bool Not() {
+        [[visible]] Bool Not() {
             if (value == 0) {
                 ret true;
             }
@@ -77,7 +77,7 @@ module bool {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsTrue() {
+        [[visible]] Bool IsTrue() {
             if (value != 0) {
                 ret true;
             }
@@ -90,7 +90,7 @@ module bool {
 
         The shared static result needs no allocation or `Free`.
         */
-        Bool IsFalse() {
+        [[visible]] Bool IsFalse() {
             if (value == 0) {
                 ret true;
             }
@@ -104,7 +104,7 @@ module bool {
         `value`, or payload `0` for zero. Does not modify the stored payload.
         The shared static result needs no allocation or `Free`.
         */
-        Bool Normalize() {
+        [[visible]] Bool Normalize() {
             if (value != 0) {
                 ret true;
             }
@@ -122,7 +122,7 @@ module bool {
         Does not modify `value`.
         The shared static result needs no allocation or `Free`.
         */
-        Bool And(Bool other) {
+        [[visible]] Bool And(Bool other) {
             if (value != 0) {
                 if (other.GetValue() != 0) {
                     ret true;
@@ -142,7 +142,7 @@ module bool {
         Does not modify `value`.
         The shared static result needs no allocation or `Free`.
         */
-        Bool Or(Bool other) {
+        [[visible]] Bool Or(Bool other) {
             if (value != 0) {
                 ret true;
             }
@@ -163,7 +163,7 @@ module bool {
         different nonzero payloads also produce true. Does not mutate `value`.
         The shared static result needs no allocation or `Free`.
         */
-        Bool Xor(Bool other) {
+        [[visible]] Bool Xor(Bool other) {
             if (value != other.GetValue()) {
                 ret true;
             }
@@ -181,7 +181,7 @@ module bool {
         Does not modify `value`.
         The shared static result needs no allocation or `Free`.
         */
-        Bool Nand(Bool other) {
+        [[visible]] Bool Nand(Bool other) {
             if (value != 0) {
                 if (other.GetValue() != 0) {
                     ret false;
@@ -201,7 +201,7 @@ module bool {
         Does not modify `value`.
         The shared static result needs no allocation or `Free`.
         */
-        Bool Nor(Bool other) {
+        [[visible]] Bool Nor(Bool other) {
             if (value != 0) {
                 ret false;
             }
@@ -222,7 +222,7 @@ module bool {
         Does not modify `value`.
         The shared static result needs no allocation or `Free`.
         */
-        Bool Implies(Bool other) {
+        [[visible]] Bool Implies(Bool other) {
             if (value == 0) {
                 ret true;
             }
@@ -238,7 +238,7 @@ module bool {
         Returns `1` for any nonzero `value`, or `0` for zero. Does not modify
         the stored payload.
         */
-        I16 ToInt() {
+        [[visible]] I16 ToInt() {
             if (value != 0) {
                 ret 1;
             }
@@ -257,7 +257,7 @@ module bool {
         Does not mutate `value`.
         The shared static result needs no allocation or `Free`.
         */
-        Bool Equals(Bool other) {
+        [[visible]] Bool Equals(Bool other) {
             if (value == other.GetValue()) {
                 ret true;
             }
@@ -272,7 +272,7 @@ module bool {
     or returning it does not allocate. Its binding and object bytes are
     read-only; writes through an alias trap. `Free` is a safe no-op for this object.
     */
-    [[static]] Bool true = Init<Bool>(val: 1);
+    [[static, visible]] Bool true = Init<Bool>(val: 1);
 
     /*@docs
     The canonical false `Bool`, initialized once with payload `0`.
@@ -281,5 +281,5 @@ module bool {
     or returning it does not allocate. Its binding and object bytes are
     read-only; writes through an alias trap. `Free` is a safe no-op for this object.
     */
-    [[static]] Bool false = Init<Bool>(val: 0);
+    [[static, visible]] Bool false = Init<Bool>(val: 0);
 }

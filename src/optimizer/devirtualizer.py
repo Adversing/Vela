@@ -4,7 +4,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 
 from src.ir.instructions import IROp, IRInstr
-from src.semantic.inheritance import VtableInfo, VtableEntry
+from src.semantic.inheritance import VtableInfo
 
 
 @dataclass(frozen=True)
@@ -95,7 +95,7 @@ def devirtualize(
             instr = instrs[index]
             obj = facts.objects.get(instr.src1)
             table = vtables.get(obj.class_name) if obj is not None else None
-            entry = (_slot_lookup(table, instr.imm)
+            entry = (table.entry_at(instr.imm)
                      if instr.op == IROp.VCALL and table is not None
                      and isinstance(instr.imm, int) else None)
             result.append(replace(instr, op=IROp.CALL, src1=None, src2=None,
@@ -245,8 +245,3 @@ def _derived_address(facts: _Facts, instr: IRInstr) -> _Address | None:
     return None
 
 
-def _slot_lookup(vt: VtableInfo, slot: int) -> VtableEntry | None:
-    for entry in vt.entries:
-        if entry.slot_index == slot:
-            return entry
-    return None

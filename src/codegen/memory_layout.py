@@ -117,7 +117,7 @@ class MemoryLayout:
         self._entries.append(DataEntry("__static_region_begin", 2, ": 2"))
         self._entries.append(DataEntry("__static_init_end", 2, ": 2"))
         for name, declaration in self._tc.static_objects.items():
-            size = self._tc.vtables[declaration.initializer.class_name].class_size
+            size = self._tc.vtables[declaration.initializer.class_key].class_size
             self._entries.append(DataEntry(name, size, f": {size}"))
         self._entries.append(DataEntry("__static_region_end", 1, ": 1"))
 

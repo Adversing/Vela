@@ -88,32 +88,59 @@ class PtrType_(VelaType):
 
 @dataclass(frozen=True)
 class ClassType(VelaType):
+    # Full path identity (`mod::Name`). Layout data must not change nominal
+    # identity or recursively participate in equality/hash.
     name: str = ""
-    # Class names are unique in the compilation's flat namespace. Layout
-    # snapshots (including forward/self-reference placeholders) must not
-    # change nominal identity or recursively participate in equality/hash.
-    parent: str | None = field(default=None, compare=False)
+    # The parent class (Storeable for a class without one) and the `type`
+    # the class declares as parent: inheritance lives in the type objects.
+    parent: ClassType | None = field(default=None, compare=False, repr=False)
+    interface: TypeDeclType | None = field(default=None, compare=False, repr=False)
     fields: tuple[tuple[str, VelaType], ...] = field(default=(), compare=False)
     methods: tuple[str, ...] = field(default=(), compare=False)
     vtable_index: dict[str, int] = field(default_factory=dict, hash=False, compare=False)
     total_size: int = field(default=0, compare=False)
     is_boolean: bool = field(default=False, compare=False)
+    # Source spelling used in messages.
+    display: str = field(default="", compare=False)
+
+    def complete(self, **layout) -> None:
+        """Fill in this class's layout and ancestors once they are known.
+
+        The checker keeps a single ClassType object per class, created when the
+        class is declared, so references resolved before its layout (fields
+        naming later classes) never hold a stale snapshot. Only fields that do
+        not take part in equality or hashing may change.
+        """
+        for name, value in layout.items():
+            if self.__dataclass_fields__[name].compare:
+                raise TypeError(f"'{name}' is part of the type's identity")
+            object.__setattr__(self, name, value)
 
     def size(self) -> int:
         return self.total_size
 
     def __str__(self) -> str:
-        return self.name
+        return self.display or self.name
 
 
 @dataclass(frozen=True)
 class TypeDeclType(VelaType):
-    """Represents a 'type' (interface/abstract)."""
+    """Represents a 'type' (interface/abstract). ``name`` is its full path identity."""
     name: str = ""
     methods: tuple[str, ...] = ()
+    display: str = field(default="", compare=False)
+    # The `type` this one extends (`type B : A`), set once it is resolved.
+    parent: TypeDeclType | None = field(default=None, compare=False, repr=False)
+
+    def complete(self, **values) -> None:
+        """Set the parent of this type's single object (see ClassType.complete)."""
+        for name, value in values.items():
+            if self.__dataclass_fields__[name].compare:
+                raise TypeError(f"'{name}' is part of the type's identity")
+            object.__setattr__(self, name, value)
 
     def __str__(self) -> str:
-        return self.name
+        return self.display or self.name
 
 
 # singleton primitive types
@@ -138,6 +165,26 @@ def is_bool_like(ty: VelaType) -> bool:
     return False
 
 
+def is_subtype(source: VelaType, target: VelaType) -> bool:
+    """Whether ``source`` (a class or `type`) is ``target`` or derives from it.
+
+    Classes derive from their parent class and from their `type` parent;
+    a `type` derives from the `type` it extends.
+    """
+    if source == target:
+        return True
+    if isinstance(source, ClassType):
+        return any(up is not None and is_subtype(up, target) for up in (source.parent, source.interface))
+    if isinstance(source, TypeDeclType):
+        return source.parent is not None and is_subtype(source.parent, target)
+    return False
+
+
+def is_object_reference(ty: VelaType) -> bool:
+    """A reference to an object: `Ptr<C>` (spelled `C`) for a class or `type` C."""
+    return isinstance(ty, PtrType_) and isinstance(ty.inner, (ClassType, TypeDeclType))
+
+
 def types_compatible(target: VelaType, source: VelaType) -> bool:
     """Check if source can be assigned to target."""
     if target == source:
@@ -155,10 +202,11 @@ def types_compatible(target: VelaType, source: VelaType) -> bool:
         return True
     # pointer compatibility
     if isinstance(target, PtrType_) and isinstance(source, PtrType_):
+        if is_object_reference(target):
+            # Upcast only at the object-reference level. Ptr<U0> needs Cast;
+            # the checker admits the `null` literal itself.
+            return is_object_reference(source) and is_subtype(source.inner, target.inner)
         if isinstance(target.inner, VoidType) or isinstance(source.inner, VoidType):
             return True
         return target.inner == source.inner
-    # Null to any pointer
-    if isinstance(target, PtrType_) and source == NULL_PTR:
-        return True
     return False

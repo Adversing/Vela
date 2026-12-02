@@ -20,6 +20,7 @@ module-name:
 
 module-item:
     import-declaration
+    module-declaration
     alias-declaration
     variable-declaration
     function-definition
@@ -29,18 +30,22 @@ module-item:
 
 ### Constraints
 
-Two modules in the same source file shall not have the same module name. A
-source file shall begin with a `module` declaration.
+Two top-level modules in the same source file shall not have the same module
+name. A source file shall begin with a `module` declaration. Modules may be
+nested (section 3). Declarations whose names begin with `__` are reserved.
 
-The generated assembly namespace is flat. Top-level declarations from the
-current module and imported modules shall not produce the same assembly label.
-Names beginning with `__` are reserved.
+Every class, `type`, function, global and method is identified by its full
+path (`app::geo::Point`, `app::geo::Point.Scale`), so equal names in
+different modules, a function `P_M` next to a method `P.M`, or a function
+named `space` never collide; the emitted CPU labels are numbered by the
+compiler and never spell source names.
 
 ### Semantics
 
-A compiled program shall define a top-level function named `main` in the source
-translation unit. Missing `main` is a semantic error. Imported functions named
-`main` do not satisfy this entry point requirement.
+The entry point is the function `main` declared directly in a top-level module
+of the source file being compiled; exactly one shall exist. Missing `main` is a
+semantic error. A `main` in a nested or imported module is an ordinary
+function.
 
 ### Example
 
@@ -125,8 +130,10 @@ Identifiers begin with a letter or `_` and continue with letters, digits, or
 `_`. Keywords and built-in names listed below are reserved in the positions
 where the grammar recognizes them. The name `this` is reserved and invalid;
 use `self` for the current object inside class methods. The literal spelling
-`null` is additionally accepted in module-name and import-path positions so
-the public `stdlib::types::{null}` module remains importable.
+`null` is additionally accepted as a module name and as a path segment, so
+the public `stdlib::types::null` module remains reachable
+(`import stdlib::types::{null};`, `stdlib::types::null::NULL`). Alone, `null`
+is always the literal.
 
 ### Keywords
 
@@ -168,46 +175,199 @@ Integer literals shall fit in the 16-bit range accepted by the compiler.
 Negative integer literals are parsed as unary `-` applied to a positive
 integer literal.
 
-## 3. Imports
+## 3. Modules, Paths and Imports
 
 ### Syntax
 
 ```text
-import-declaration:
-    import package-path::{ import-list } ;
+qualified-name:
+    identifier (:: identifier)*
 
-package-path:
-    module-name (:: module-name)*
+import-declaration:
+    import import-tree ;
+
+import-tree:
+    path
+    path :: *
+    path :: { import-list }
 
 import-list:
+    import-item (, import-item)* ,?
+
+import-item:
+    import-tree
     *
-    module-name (, module-name)*
+
+path:
+    identifier (:: identifier)*
 ```
 
-### Semantics
+A path segment may also be `null`, the name of the `stdlib::types::null`
+module. `pkg::{*}` and `pkg::*` are equivalent.
 
-An import makes top-level declarations from the imported module visible in the
-importing module.
+### Modules as Namespaces
 
-Resolution is path based:
+A module is a namespace. It contains imports, nested modules, classes, `type`
+declarations, aliases, functions and global variables. A module is neither a
+value nor a type and cannot be instantiated. Classes contain no modules and no
+classes.
+
+`::` reaches into modules; `.` reaches fields and methods of objects. A
+qualified name `a::b::Name` may appear wherever a name may appear: calls
+(`geo::Area()`), globals (`geo::count`), types (`geo::Point p`,
+`Ptr<geo::Point>`, `alias P <- geo::Point;`, a class parent
+`class C : geo::Base`), `Init<geo::Point>`, `Cast<geo::Point>` and
+`SizeOf(geo::Point)`. `geo.Area()` is an error that suggests `geo::Area()`.
+`Point::x` and `Point::Method()` are errors: classes are not namespaces and
+there are no static methods.
+
+Within one module, a nested module shall not have the name of a class, `type`,
+alias, function or global of that module. Declarations with the same name in
+different modules are distinct.
+
+### Name Lookup
+
+A name without prefix is looked up from the innermost scope outwards: locals
+and parameters, the fields of the current class, the current module, the
+modules enclosing it from the nearest to the farthest, and finally the prelude.
+A name found at one level hides the same name at outer levels, so a nested
+module uses, without prefix, what the modules around it declare or import.
+
+The first segment of a path is looked up, in order: with the lookup above;
+among the top-level modules of the same source file; among the folders and
+files of the project roots and of the standard library. The following segments
+descend into folders, then into the file, then into nested modules, down to
+the element:
 
 ```text
-import pkg::sub::{mod} -> <project_root>/pkg/sub/mod.vl
+pkg::sub::mod::Name -> <root>/pkg/sub/mod.vl, module mod, element Name
 ```
 
-For `stdlib`, the resolver also searches Vela's bundled `stdlib/` directory.
+A path that starts at a root works without an import, for example
+`stdlib::math::Abs(-5)`. A file reached by a path shall declare exactly one
+top-level module, named like the file; otherwise the program is rejected.
+
+### Imports
+
+- A path that ends on a module brings the module's name into scope:
+  `import pkg::{geo};` lets you write `geo::Area()`.
+- A path that ends on an element (function, global, class, `type`, alias)
+  brings that element into scope without prefix: `import pkg::geo::{Area};`
+  lets you write `Area()`.
+- `path::*` brings every element of the module `path` that the importing
+  module may access (see Visibility) into scope; when `path` is a folder, it
+  brings the modules of its files.
+
+Imports are allowed in every module, nested ones included. An import applies
+to the module that declares it and, through name lookup, to the modules nested
+inside it.
+
+Within one module, its declarations and its explicit imports take precedence
+over the names brought by its `*` imports. Two explicit imports of different
+elements with the same name, or an explicit import with the name of a
+declaration of the module, are errors reported on the import. Two `*` imports
+that bring the same name are an error only when that name is used without
+prefix and the lookup reaches that module.
+
+### Visibility
+
+Every declaration is private to the module that declares it: fields, methods,
+functions, globals, classes, `type` declarations, aliases and nested modules.
+The module is the `module name { ... }` declaration, not the file. A private
+declaration is accessible in its module and in every module nested in it, at
+any depth: a nested module sees the private declarations of the modules around
+it, and a module does not see those of the modules nested in it. Within a
+module, the private fields and methods of every class of that module are
+accessible.
+
+The tag `[[visible]]` makes a declaration accessible from every module, both
+through an import and through a path. Top-level modules, of an imported file
+or of the entry file, are always accessible; a nested module is private
+unless it is tagged `[[visible]]`. A private element cannot be imported, is
+not brought by `*`, and cannot be reached with a path from a module that
+cannot access it:
+
+```text
+error: 'lib::hidden' is private to module 'pkg::lib'
+help: mark it [[visible]] in module pkg::lib
+```
+
+Members follow these rules:
+
+- a field tagged `[[visible]]` without `get` or `set` can be read and written
+  from every module; with `get`/`set`, `[[visible]]` applies to the generated
+  accessors, and the field itself stays private (see Tags, §14);
+- a method tagged `[[visible]]` can be called from every module; so can a
+  method that implements a skeleton of a visible `type`, or that overrides a
+  public method of an ancestor, even without the tag;
+- the skeleton methods of a `type` have the visibility of the `type`;
+- `OnAlloc` and `OnFree` follow the visibility of their class, and
+  `Init<T>` from another module requires `T` to be visible;
+- a subclass in another module does not see the private fields and methods of
+  its ancestors, neither with `self.` nor by bare name, and it shall not
+  declare a method with the name of an ancestor's private method it cannot
+  see, which would otherwise take over that method's vtable slot.
+
+A public signature may use private types of its module: the caller can pass
+and receive such values, but cannot name the private types (see Alias
+Declarations).
+
+```vl
+module app {
+    module shapes {
+        [[visible]] class Square {
+            I16 side;                  // private to app::shapes
+            [[visible, get]] I16 area; // GetArea() is public, area is not
+            OnAlloc(I16 s) { side = s; area = s * s; }
+            [[visible]] I16 Side() { ret side; }
+        }
+    }
+
+    I16 main() {
+        shapes::Square s = Init<shapes::Square>(s: 3);
+        ret s.Side() + s.GetArea();
+    }
+}
+```
+
+`main` reaches `shapes` because the nested module is declared in `app`, and
+`Square`, `Side` and `GetArea` because they are visible.
+
+### Prelude
+
+`true`, `false`, `Bool`, `Int`, `Char`, `Float`, `String`, `Array`, `Matrix`,
+`NULL` and `Storeable` are available in every module without import and
+without prefix. The module declaring one of them is loaded only when one of its
+names is used, so a program that uses none of them generates no code for them.
+A declaration or import with the same name takes precedence over the prelude.
+Comparisons and logical operators always produce the canonical
+`stdlib::types::bool::Bool`, even where a local class named `Bool` exists.
+`math` and the rest of the standard library are not in the prelude.
 
 ### Example
 
 ```vl
 module app {
-    import stdlib::{math};
-    import stdlib::types::{int, bool};
+    import stdlib::math::{Abs, Max};
+
+    module util {
+        [[visible]] I16 Twice(I16 value) { ret Max(value, 0) * 2; }
+    }
 
     I16 main() {
-        ret Abs(-5);
+        ret util::Twice(Abs(-5)) + stdlib::math::Min(1, 2);
     }
 }
+```
+
+An import tree can group several paths:
+
+```text
+import pkg::{
+    geo::{Area, Point},
+    other,
+    shapes::round::{Circle, Ellipse},
+};
 ```
 
 ## 4. Types
@@ -245,8 +405,9 @@ field.
 
 Pointer types are 2 bytes wide. `Ptr<U0>` is the generic pointer type.
 
-When an identifier names a class, its type denotes a pointer to an instance of
-that class. The following declarations both store object references:
+When an identifier names a class or a `type`, its type denotes a pointer to an
+object of that class, or of a class that implements that `type`. The following
+declarations both store object references:
 
 ```vl
 Box a = Init<Box>();
@@ -265,7 +426,8 @@ distinction: after `alias P <- Ptr<Box>;`, `Ptr<P>` has two pointer levels.
 
 ### Type Compatibility
 
-Assignment, arguments, and return statements use these compatibility rules:
+Initialization, assignment, arguments, return statements and the `==`/`!=`
+comparisons use these compatibility rules:
 
 - identical types are compatible;
 - integer widening is allowed when the target can represent every source
@@ -274,9 +436,39 @@ Assignment, arguments, and return statements use these compatibility rules:
 - `U16` does not implicitly convert to `I16`;
 - signed integer values do not implicitly convert to unsigned types;
 - `F16` does not implicitly convert to or from integer or pointer types;
-- `Ptr<U0>` is compatible with concrete pointer types;
-- `null` is compatible with any pointer type;
+- a reference to a class converts implicitly to a reference to any of its
+  ancestor classes, to the `type` it or an ancestor extends, and to the types
+  that `type` extends (upcast);
+- the conversion from an ancestor to a descendant (downcast), and between
+  unrelated classes, requires `Cast`;
+- covariance applies only at the object-reference level: `Derived` and
+  `Ptr<Derived>` convert to `Base`, but `Ptr<Ptr<Derived>>` does not convert
+  to `Ptr<Ptr<Base>>`;
+- `Ptr<U0>` converts implicitly to and from pointers to non-object types
+  (`Ptr<I16> p = Malloc(4);`), and an object reference converts implicitly to
+  `Ptr<U0>`; a `Ptr<U0>` value becomes an object reference only through
+  `Cast`;
+- the `null` literal is compatible with any pointer type and object
+  reference;
 - Bool is not implicitly compatible with integer types.
+
+```vl
+class Base {}
+class Derived : Base {}
+
+U0 Use(Base b) {}
+
+I16 main() {
+    Derived d = Init<Derived>();
+    Base b = d;                  // upcast
+    Use(d);                      // upcast
+    Derived back = Cast<Derived>(b);
+    Ptr<U0> raw = d;
+    Base again = Cast<Base>(raw);
+    Free(d);
+    ret 0;
+}
+```
 
 ### Casts
 
@@ -407,7 +599,8 @@ Word count = 3;
 Module-level aliases may refer to later type or alias declarations in the
 same module. Alias cycles are errors. Imported fields and callable signatures
 resolve their types in the declaring module; private dependency names do not
-become visible to callers merely because a signature uses them.
+become visible to callers merely because a signature uses them. A public
+(`[[visible]]`) signature may use private types of its module.
 
 ### Variable Declarations
 
@@ -655,6 +848,40 @@ The object operand of `[]` shall be a pointer. The index shall be an integer.
 Pointer indexing scales by the pointed type size. `Ptr<U8>` indexes bytes.
 `Ptr<I16>` indexes 16-bit elements.
 
+#### Object Copy
+
+Dereferencing an object reference (`*x` where `x` is a `Box`) denotes the
+object itself. Such an expression is valid only as a method receiver and on
+either side of the copy assignment:
+
+```vl
+class Box { I16 a; }
+
+I16 main() {
+    Box x = Init<Box>();
+    Box y = Init<Box>();
+    x.a = 5;
+    *y = *x;      // copies every field; y.a == 5
+    Free(x);
+    Free(y);
+    ret 0;
+}
+```
+
+`*y = *x;` copies every field byte, from offset 2 to the class size, of the
+object `x` refers to into the object `y` refers to. The vtable pointer is not
+copied. Both references shall have the same static class; references to
+different classes are rejected even when one inherits from the other (no
+slicing), and references to a `type` are rejected because a `type` has no
+fields. The size is that of the static class: the dynamic classes of the
+objects are not checked at run time, as with `Cast`. The copy is ordinary
+field loads and stores, so writing into a static object through an alias
+traps like any other write; naming a static object directly as the
+destination (`*true = *h;`) is a compile-time error.
+
+An object expression used anywhere else (argument, initializer, `ret`,
+operand) is an error: objects are used by reference.
+
 ### Example
 
 ```vl
@@ -682,6 +909,11 @@ Ptr<U0> Malloc(integer-size)
 The size expression shall have integer type. A literal size shall be
 non-negative.
 
+#### Semantics
+
+`Malloc` returns uninitialized memory: its bytes keep whatever the heap block
+held before. Only `Init<T>` zeroes object fields.
+
 ### Free
 
 #### Synopsis
@@ -694,8 +926,11 @@ Free(pointer-expression);
 
 `Free(null)` has no effect. Freeing static object storage, including aliases
 and interior addresses, also has no effect and skips both `OnFree` and raw
-deallocation. For a heap object with class pointer type, the resolved `OnFree`
-path is called before raw deallocation.
+deallocation. For any other object reference (a class or `type` reference),
+`Free` calls the `OnFree` stored in the object's vtable, so the dynamic class
+decides which hook runs, and then releases the memory. `OnFree` hooks never
+deallocate. `Free` on `Ptr<U0>` or on a pointer to a primitive type is a raw
+deallocation without hooks.
 
 ### Init
 
@@ -710,8 +945,17 @@ named-argument:
 
 #### Constraints
 
-The argument names and order shall match the parameters of `OnAlloc`. If the
-class has no `OnAlloc` or `OnAlloc` is defined with no parameters, the argument list shall be empty.
+The argument names and order shall match the parameters of the class's
+effective `OnAlloc` (see §12). If that `OnAlloc` has no parameters, the
+argument list shall be empty.
+
+#### Semantics
+
+`Init<T>(...)` allocates the object, writes its vtable pointer, sets every
+field byte (offset 2 up to the class size) to zero, evaluates the arguments,
+and then runs the `OnAlloc` chain of `T`. Static objects and implicitly
+converted values (`Int n = 5;`) are built by the same sequence; only the
+storage differs.
 
 #### Example
 
@@ -747,14 +991,17 @@ class-declaration:
     class identifier class-parent? { class-member* }
 
 class-parent:
-    : identifier
+    : qualified-name
 
 class-member:
     field-declaration
     method-definition
-    OnAlloc ( parameter-list? ) block
+    OnAlloc ( parameter-list? ) parent-initializer? block
     OnFree block
     OnFree ( ) block
+
+parent-initializer:
+    : qualified-name ( named-argument-list? )
 ```
 
 ### Constraints
@@ -763,8 +1010,9 @@ Class field names shall be unique across inherited and local fields. Method
 names shall be unique within a class. An override shall keep the same return
 type and parameter types as the inherited method.
 
-A class shall not explicitly extend `Storeable`; parentless classes receive it
-implicitly.
+A class shall not explicitly extend `Storeable`. `Storeable` is the root of
+every class: a class without a parent class, including a class whose parent is
+a `type`, has `Storeable` as its parent class and inherits its methods.
 
 ### Semantics
 
@@ -772,8 +1020,61 @@ Class values are object references. Inside methods and `OnAlloc` or `OnFree`,
 field names may be used directly. The name `self` refers to the current object.
 Class fields, method parameters, and local variables cannot be named `self`.
 
-`OnAlloc` is called by `Init<T>`. `OnFree` is called by `Free` for class
-pointers.
+A reference to a class may hold an object of that class or of any descendant
+(see Type Compatibility). A method call through the reference runs the method
+of the object's own class, found through its vtable.
+
+`OnFree` is called by `Free` for class pointers.
+
+#### Destruction
+
+A class without `OnFree` uses the effective `OnFree` of its parent class; an
+empty `OnFree {}` is an `OnFree` like any other. After the body of every
+`OnFree`, the effective `OnFree` of the parent class runs, up to the root
+`Storeable`: the most derived hook runs first, then its ancestors, the reverse
+of the `OnAlloc` order. The parent's hook runs on every exit path, including
+an early `ret;`. The compiler generates this chain; there is no syntax to call
+it by hand.
+
+#### Construction
+
+The effective `OnAlloc` of a class is the one it declares; a class without
+`OnAlloc` uses the effective `OnAlloc` of its parent class, up to the root
+`Storeable`, whose `OnAlloc() {}` does nothing. `Init<T>(...)` and implicit
+conversions check their arguments against the effective `OnAlloc` of `T`.
+
+Before the body of an `OnAlloc` runs, the effective `OnAlloc` of the parent
+class runs, recursively, so constructors execute from the root to the most
+derived class. A `type` parent has no `OnAlloc` and does not take part in the
+chain. When the parent's effective `OnAlloc` has parameters, the child passes
+them with a parent initializer between its parameter list and its body. The
+initializer arguments are named like `Init` arguments, may use the child's
+parameters, and are evaluated before the parent's `OnAlloc` runs:
+
+```vela
+class Base {
+    I16 a;
+    OnAlloc(I16 v) { a = v; }
+}
+
+class Derived : Base {
+    I16 b;
+    OnAlloc(I16 v, I16 w) : Base(v: v * 2) {
+        b = w;
+    }
+}
+```
+
+`Init<Derived>(v: 3, w: 1)` produces `a == 6` and `b == 1`.
+
+The initializer shall name the direct parent class. It is required when the
+parent's effective `OnAlloc` has parameters, optional (`: Base()`) when it has
+none, and an error in a class without an explicit parent or whose parent is a
+`type`. Its arguments follow the rules for `Init` arguments.
+
+A primitive value initializes a class reference (`Int n = 5;`) only when the
+class's effective `OnAlloc` has exactly one parameter compatible with the
+value; the value becomes that argument.
 
 ### Example
 
@@ -800,6 +1101,9 @@ class Counter {
 type-declaration:
     type identifier type-parent? { skeleton-method* }
 
+type-parent:
+    : qualified-name
+
 skeleton-method:
     skeleton type-name identifier ( parameter-list? ) ;
 ```
@@ -809,6 +1113,21 @@ skeleton-method:
 A `type` declares an interface-like method set and vtable slots. A class that
 extends a `type` shall implement every skeleton method with the exact
 signature.
+
+A `type` may extend another `type` (`type B : A`) and inherits its skeleton
+methods: a class that extends `B` shall implement those of `A` and of `B`. A
+`type` parent shall be a `type`, and a cycle of `type` parents is an error.
+
+The name of a `type`, used as a type, denotes a reference, exactly like a class
+name: it accepts `null`, `==` and `!=`, and `Free`, which runs the `OnFree` of
+the object's own class. On a reference to a `type` you can call its skeleton
+methods, those inherited from the types it extends, and the methods of
+`Storeable`. A reference to a class converts implicitly to a reference to the
+`type` it, or one of its ancestors, extends. A `type` reference has no fields.
+
+Every class that implements a `type`, directly or through an ancestor class,
+puts each skeleton method in the same vtable slot, so a call through the
+`type` reference reaches the implementation of the object's class.
 
 ### Example
 
@@ -822,30 +1141,62 @@ class Square : Shape {
     OnAlloc(I16 s) { side = s; }
     I16 Area() { ret side * side; }
 }
+
+I16 TwiceArea(Shape s) {
+    ret s.Area() * 2;
+}
 ```
 
-## 14. Field Tags
+## 14. Tags
 
 ### Syntax
 
 ```text
-tagged-field:
-    [[ tag-list ]] type-name identifier ;
+tags:
+    [[ tag-list ]]
 
 tag-list:
     identifier (, identifier)*
 ```
 
+A tag list may precede a field, a global, a function, a method, a class, a
+`type`, an alias, a module, `OnAlloc`, `OnFree`, a skeleton method, and a
+binding of an `ASM(...)` block.
+
+### Constraints
+
+Each position accepts only these tags:
+
+| Position | Accepted tags |
+|---|---|
+| field | `get`, `set`, `visible` |
+| global | `static`, `visible` |
+| function, method, class, `type`, alias, nested module | `visible` |
+| `ASM(...)` binding | `in`, `out` |
+| `OnAlloc`, `OnFree`, skeleton method, top-level module | none |
+
+Any other tag is an error, with a suggestion when it looks like a misspelling
+(`[[gett]]`: "did you mean 'get'?"). A tag repeated in one list is an error
+that names it.
+
 ### Semantics
 
-The recognized code-generating tags are `get` and `set`.
+`visible` makes the declaration accessible from every module (see Visibility
+in §3). `static` places a global object in static storage (see Static
+Objects).
 
 For a field named `value`, `[[get]]` generates `GetValue()`, and `[[set]]`
 generates `SetValue(T value)`. A collision with an explicitly declared method
-is an error.
+is an error. On a field with `get` or `set`, `visible` applies to the
+generated accessors and not to the field:
 
-The standard library also uses `visible` as metadata. The current compiler
-does not generate code for `visible`.
+| Field tags | Accessors | Field |
+|---|---|---|
+| `[[get]]` | `GetX()` private | private |
+| `[[visible, get]]` | `GetX()` public | private |
+| `[[visible, set]]` | `SetX(T)` public | private |
+| `[[visible, get, set]]` | both public | private |
+| `[[visible]]` | none | public, read and write |
 
 ## 15. Multi-Dispatch
 
@@ -857,12 +1208,45 @@ does not generate code for `visible`.
 
 ### Constraints
 
-Every target shall be a class value or class pointer that has the named
-method. The arguments shall match that method's parameter list.
+Every target shall be an object reference (to a class or a `type`). The
+targets shall have a common ancestor other than `Storeable`, a class or a
+`type`, possibly one of the targets themselves, in which the method is
+available, declared or inherited. The nearest such ancestor is used. So
+`{base, derived}.M()` and `{circle, square}.Draw()`, where `Circle` and
+`Square` both extend the `type` `Drawable`, are valid; two unrelated classes
+are not, even when both declare a method with that name, and neither are two
+siblings whose common ancestor lacks the method.
+
+The method, as declared in the common ancestor, shall return `U0`. The
+arguments are checked once against its parameter list.
 
 ### Semantics
 
-The same method call is emitted for each target. The expression type is `U0`.
+Arguments are evaluated once, before the targets. Then, for each target from
+left to right, the method is called through the vtable slot it has in the
+common ancestor, so each target runs the method of its own class. The
+expression type is `U0`.
+
+```vl
+type Drawable {
+    skeleton U0 Draw();
+}
+
+class Circle : Drawable {
+    U0 Draw() { Print(1); }
+}
+
+class Square : Drawable {
+    U0 Draw() { Print(2); }
+}
+
+I16 main() {
+    Circle c = Init<Circle>();
+    Square s = Init<Square>();
+    {c, s}.Draw();
+    ret 0;
+}
+```
 
 ## 16. Inline Assembly
 
@@ -921,8 +1305,12 @@ I16 absAsm(I16 x) {
 
 ## 17. Implementation Limits
 
-- Generated assembly labels are flat.
-- `main`, `space`, and names beginning with `__` are reserved.
+- Declarations whose names begin with `__` are reserved.
+- Imports cannot rename (`as`) or re-export, and paths cannot start with
+  `self::`, `super::` or `crate::`.
+- A cycle of imports that name elements (`import a::{F};` in `b` and
+  `import b::{G};` in `a`) is rejected; modules that only reach each other
+  through paths inside function bodies may refer to each other.
 - Memory management is manual.
 - Pointer indexing has no bounds checks.
 - Primitive values do not have fields or methods.

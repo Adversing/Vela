@@ -129,8 +129,9 @@ def _assert_bool_return_surface(mapping: dict[str, tuple[str, ...]]) -> None:
 def _has_bool_import(relative_path: str) -> bool:
     _, module = _parse(relative_path)
     return any(
-        declaration.package == ["stdlib", "types"] and declaration.modules == ["bool"]
+        item.path == ["stdlib", "types", "bool"]
         for declaration in module.imports
+        for item in declaration.items
     )
 
 
@@ -299,7 +300,7 @@ def test_math_compile():
     asm = _compile(
         """
         module math_bool_api {
-            import stdlib::{math};
+            import stdlib::math::*;
             import stdlib::types::{bool};
             I16 main() {
                 Bool even = IsEven(-4);
@@ -324,7 +325,7 @@ def test_transitive_import_compile():
     _compile(
         """
         module transitive_math_import {
-            import stdlib::{math};
+            import stdlib::math::*;
             I16 main() {
                 Free(IsEven(4));
                 ret Abs(-9);
@@ -339,7 +340,7 @@ def test_import_order_compile():
     sources = (
         """
         module math_then_bool {
-            import stdlib::{math};
+            import stdlib::math::*;
             import stdlib::types::{bool};
             I16 main() {
                 Bool result = IsEven(4);
@@ -352,7 +353,7 @@ def test_import_order_compile():
         """
         module bool_then_math {
             import stdlib::types::{bool};
-            import stdlib::{math};
+            import stdlib::math::*;
             I16 main() {
                 Bool result = IsEven(4);
                 I16 value = result.ToInt();
@@ -457,7 +458,7 @@ def test_complete_public_api():
 
 BOOL_END_TO_END_SOURCE = """
         module bool_e2e {
-            import stdlib::{math};
+            import stdlib::math::*;
             import stdlib::types::{int, array, string, bool};
             I16 main() {
                 Int number = 8;

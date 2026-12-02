@@ -4,10 +4,11 @@ from src.parser.ast_nodes import *
 from src.ir.instructions import IROp, IRInstr
 from src.ir.virtual_register import VirtualRegisterAllocator
 from src.semantic.types import (
-    VelaType, FloatType, IntType, PtrType_, VoidType, ClassType,
+    VelaType, FloatType, IntType, PtrType_, VoidType, ClassType, TypeDeclType,
     U0, I8, U8, I16, U16, F16,
 )
-from src.semantic.type_checker import TypeChecker
+from src.semantic.type_checker import BOOL_KEY, TypeChecker
+from src.semantic.inheritance import ONFREE_SLOT
 from src.errors import CodeGenError
 
 class IRBuilder:
@@ -27,13 +28,14 @@ class IRBuilder:
         self._current_return_type: VelaType = U0
         # current class context for bare field resolution
         self._current_class: ClassDecl | None = None
+        # OnFree bodies leave through this label so the parent chain always runs.
+        self._exit_label: str | None = None
 
     def build(self, program: Program) -> dict[str, list[IRInstr]]:
-        modules = list(program.modules)
-        modules.extend(mod for mod in self._tc.imported_modules if mod not in modules)
-        for mod in modules:
-            self._module_name = mod.name
-            for node in mod.body:
+        """Lower every module the checker loaded (``program`` is its entry file)."""
+        for ns in self._tc.namespaces:
+            self._module_name = ns.key
+            for node in ns.decl.body:
                 if isinstance(node, FunctionDecl) and not node.is_skeleton:
                     self._build_function(node)
                 elif isinstance(node, ClassDecl):
@@ -49,17 +51,71 @@ class IRBuilder:
         self._locals = {}
         self._local_types = {}
         self._instrs = [IRInstr(op=IROp.LABEL, label=self._current_func)]
-        args = [self._build_expr(value) for _, value in init.kwargs]
-        obj = self._tmp()
-        self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=obj, label=name))
-        cls = self._tc.class_decls[init.class_name]
-        if cls.on_alloc is not None:
-            self._emit(IRInstr(op=IROp.PARAM, src1=obj, imm=0))
-            for index, value in enumerate(args, start=1):
-                self._emit(IRInstr(op=IROp.PARAM, src1=value, imm=index))
-            self._emit(IRInstr(op=IROp.CALL, label=f"{init.class_name}_OnAlloc", arg_count=len(args) + 1))
+        self._construct(init.class_key, [value for _, value in init.kwargs], static_label=name)
         self._emit(IRInstr(op=IROp.RET))
         self._func_ir[self._current_func] = self._instrs
+
+    def _construct(
+        self,
+        class_name: str,
+        args: list[Expr],
+        *,
+        static_label: str | None = None,
+        arg_regs: list[str] | None = None,
+    ) -> str:
+        """The one object construction path: allocate, set vtable, zero fields, run OnAlloc.
+
+        Zeroing is ordinary per-field IR stores, so a local object that never
+        escapes stays visible to scalar replacement.
+        """
+        vt = self._tc.vtables[class_name]
+        obj = self._tmp()
+        if static_label is None:
+            size_r = self._tmp()
+            self._emit(IRInstr(op=IROp.CONST, dest=size_r, imm=vt.class_size))
+            self._emit(IRInstr(op=IROp.PARAM, src1=size_r, imm=0))
+            self._emit(IRInstr(op=IROp.CALL, dest=obj, label="__malloc", arg_count=1))
+        else:
+            self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=obj, label=static_label))
+        vt_addr = self._tmp()
+        self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=vt_addr, label=f"__vtable_{class_name}"))
+        self._emit(IRInstr(op=IROp.STORE_16, src1=vt_addr, src2=obj))
+        fields = self._tc.class_types[class_name].fields
+        if fields:
+            zero = self._tmp()
+            self._emit(IRInstr(op=IROp.CONST, dest=zero, imm=0))
+            offset = 2  # after the vtable pointer
+            for _, field_ty in fields:
+                addr = self._tmp()
+                off_r = self._tmp()
+                self._emit(IRInstr(op=IROp.CONST, dest=off_r, imm=offset))
+                self._emit(IRInstr(op=IROp.ADD, dest=addr, src1=obj, src2=off_r))
+                self._emit_store_to_addr(zero, addr, field_ty)
+                offset += self._storage_size(field_ty)
+        # Argument expressions can allocate or call methods themselves. Finish
+        # those calls before setting up the constructor's receiver and
+        # parameters; a nested call consumes its own PARAM window.
+        values = arg_regs if arg_regs is not None else [self._build_expr(arg) for arg in args]
+        self._emit_on_alloc_call(class_name, obj, values)
+        return obj
+
+    def _emit_on_alloc_call(self, class_name: str | None, obj: str, values: list[str]) -> None:
+        """Call the effective OnAlloc of ``class_name`` on ``obj`` unless it does nothing."""
+        owner = self._tc.effective_on_alloc(class_name)
+        if owner is None or self._on_alloc_is_noop(owner):
+            return
+        self._emit(IRInstr(op=IROp.PARAM, src1=obj, imm=0))
+        for index, value in enumerate(values, start=1):
+            self._emit(IRInstr(op=IROp.PARAM, src1=value, imm=index))
+        self._emit(IRInstr(op=IROp.CALL, label=owner.on_alloc.key, arg_count=len(values) + 1))
+
+    def _on_alloc_is_noop(self, owner: ClassDecl) -> bool:
+        """An empty OnAlloc whose own parent chain is empty has no observable effect."""
+        on_alloc = owner.on_alloc
+        if on_alloc.body or (on_alloc.base_init is not None and on_alloc.base_init.kwargs):
+            return False
+        parent = self._tc.effective_on_alloc(self._tc.class_parent(owner))
+        return parent is None or self._on_alloc_is_noop(parent)
 
     def _next_uid(self) -> int:
         self._uid += 1
@@ -76,11 +132,6 @@ class IRBuilder:
             return name
         return name
 
-    def _mangle_func(self, cls_name: str | None, func_name: str) -> str:
-        if cls_name:
-            return f"{cls_name}_{func_name}"
-        return func_name
-
     def _resolve_type(self, texpr) -> VelaType:
         return self._tc._resolve_type(texpr)
 
@@ -88,14 +139,14 @@ class IRBuilder:
         """Check if name is a field of the current class."""
         if self._current_class is None:
             return False
-        ct = self._tc.class_types.get(self._current_class.name)
+        ct = self._tc.class_types.get(self._current_class.key)
         return bool(ct and any(field_name == name for field_name, _ in ct.fields))
 
     def _field_offset_by_name(self, name: str) -> int:
         """Compute field byte offset from the current class."""
         if self._current_class is None:
             return 2
-        offset, _ = self._class_field_info(self._current_class.name, name)
+        offset, _ = self._class_field_info(self._current_class.key, name)
         return offset
 
     def _storage_size(self, ty: VelaType | None) -> int:
@@ -110,6 +161,13 @@ class IRBuilder:
                 return ty
         sym = self._tc.scopes.lookup(name)
         return sym.type if sym and sym.kind == "var" else None
+
+    @staticmethod
+    def _global_key(expr: IdentifierExpr) -> str:
+        """The identity of the module-level variable the checker resolved ``expr`` to."""
+        if expr.key is None:
+            raise CodeGenError(f"global variable '{expr.name}' has no type information")
+        return expr.key
 
     def _require_global_type(self, name: str) -> VelaType:
         ty = self._global_type(name)
@@ -171,7 +229,7 @@ class IRBuilder:
             and inferred.inner.is_boolean
         ):
             return value_reg
-        offset, ty = self._class_field_info("Bool", "value")
+        offset, ty = self._class_field_info(BOOL_KEY, "value")
         addr = self._tmp()
         off_r = self._tmp()
         self._emit(IRInstr(op=IROp.CONST, dest=off_r, imm=offset))
@@ -189,7 +247,7 @@ class IRBuilder:
     def _emit_field_load(self, field_name: str) -> str:
         """Emit IR for loading self.field_name, return result register."""
         self_reg = self._locals["self"]
-        offset, ty = self._class_field_info(self._current_class.name, field_name) if self._current_class else (2, I16)
+        offset, ty = self._class_field_info(self._current_class.key, field_name) if self._current_class else (2, I16)
         addr = self._tmp()
         off_r = self._tmp()
         self._emit(IRInstr(op=IROp.CONST, dest=off_r, imm=offset))
@@ -199,7 +257,7 @@ class IRBuilder:
     def _emit_field_store(self, field_name: str, val_reg: str) -> None:
         """Emit IR for storing val_reg into self.field_name."""
         self_reg = self._locals["self"]
-        offset, ty = self._class_field_info(self._current_class.name, field_name) if self._current_class else (2, I16)
+        offset, ty = self._class_field_info(self._current_class.key, field_name) if self._current_class else (2, I16)
         addr = self._tmp()
         off_r = self._tmp()
         self._emit(IRInstr(op=IROp.CONST, dest=off_r, imm=offset))
@@ -207,7 +265,7 @@ class IRBuilder:
         self._emit_store_to_addr(val_reg, addr, ty)
 
     def _build_function(self, fn: FunctionDecl, cls_name: str | None = None) -> None:
-        mangled = self._mangle_func(cls_name, fn.name)
+        mangled = fn.key
         self._current_func = mangled
         self._vr.reset()
         self._instrs = []
@@ -237,9 +295,21 @@ class IRBuilder:
             coerced = self._coerce_value_to_type(vr, pty)
             if coerced != vr:
                 self._emit(IRInstr(op=IROp.MOV, dest=vr, src1=coerced))
+        if self._current_class is not None and fn is self._current_class.on_alloc:
+            # The parent's effective OnAlloc runs first, after its initializer arguments.
+            initializer = fn.base_init.kwargs if fn.base_init is not None else []
+            values = [self._build_expr(value) for _, value in initializer]
+            self._emit_on_alloc_call(self._tc.class_parent(self._current_class), self._locals["self"], values)
+        is_on_free = self._current_class is not None and fn is self._current_class.on_free
+        self._exit_label = f"__onfree_{self._next_uid()}_exit" if is_on_free else None
         # build body
         for stmt in fn.body:
             self._build_stmt(stmt)
+        if is_on_free:
+            # Every exit path, including an early `ret;`, continues with the parent's OnFree.
+            self._emit(IRInstr(op=IROp.LABEL, label=self._exit_label))
+            self._emit_on_free_call(self._tc.class_parent(self._current_class), self._locals["self"])
+            self._exit_label = None
 
         # implicit return for U0 (Void) functions
         ret_ty = self._current_return_type
@@ -248,33 +318,34 @@ class IRBuilder:
 
         self._func_ir[mangled] = list(self._instrs)
 
+    def _emit_on_free_call(self, class_name: str | None, obj: str) -> None:
+        """Call the effective OnFree of ``class_name`` on ``obj`` unless it does nothing."""
+        vt = self._tc.vtables.get(class_name) if class_name in self._tc.class_decls else None
+        if vt is None or vt.on_free is None or self._on_free_is_noop(class_name):
+            return
+        self._emit(IRInstr(op=IROp.PARAM, src1=obj, imm=0))
+        self._emit(IRInstr(op=IROp.CALL, label=vt.on_free.mangled_name, arg_count=1))
+
+    def _on_free_is_noop(self, class_name: str | None) -> bool:
+        """An empty effective OnFree whose parent chain is empty has no observable effect."""
+        cls = self._tc.class_decls.get(class_name) if class_name else None
+        while cls is not None and cls.on_free is None:
+            parent = self._tc.class_parent(cls)
+            cls = self._tc.class_decls.get(parent) if parent else None
+        if cls is None:
+            return True
+        return not cls.on_free.body and self._on_free_is_noop(self._tc.class_parent(cls))
+
     def _build_class(self, cls: ClassDecl) -> None:
         self._current_class = cls
         if cls.on_alloc:
-            self._build_function(cls.on_alloc, cls.name)
-
-        # OnFree: generate only if the class has a non-empty body or has no
-        # class parent to inherit from.  Classes that inherit from another
-        # class (e.g. Storeable) fall back to the parent's OnFree.
-        has_real_onfree = cls.on_free and cls.on_free.body
-        has_class_parent = (
-            cls.parent is not None
-            and cls.parent in self._tc.class_decls
-        )
-        if has_real_onfree:
-            self._build_function(cls.on_free, cls.name)
-        elif not has_class_parent:
-            # root class (no class parent) - generate empty OnFree stub
-            stub = FunctionDecl(
-                return_type=NamedType(name="U0"), name="OnFree",
-                params=[], body=[], location=cls.location if hasattr(cls, 'location') else None,
-            )
-            self._build_function(stub, cls.name)
-        # else: inherits parent's OnFree - no code generated
-
+            self._build_function(cls.on_alloc, cls.key)
+        # A class without OnFree uses its parent's (see VtableInfo.on_free).
+        if cls.on_free:
+            self._build_function(cls.on_free, cls.key)
         for m in cls.methods:
             if not m.is_skeleton:
-                self._build_function(m, cls.name)
+                self._build_function(m, cls.key)
         self._current_class = None
 
     def _build_stmt(self, stmt: Stmt) -> None:
@@ -329,6 +400,9 @@ class IRBuilder:
         self._local_types[stmt.name] = ty
 
     def _build_assignment(self, stmt: Assignment) -> None:
+        if stmt.copied_class is not None:
+            self._build_object_copy(stmt)
+            return
         val_reg = self._build_expr(stmt.value)
 
         if isinstance(stmt.target, IdentifierExpr):
@@ -339,7 +413,7 @@ class IRBuilder:
                     if stmt.op != "=":
                         old = self._emit_field_load(stmt.target.name)
                         _, field_ty = self._class_field_info(
-                            self._current_class.name,
+                            self._current_class.key,
                             stmt.target.name,
                         )
                         val_reg = self._apply_compound_op(stmt.op, old, val_reg, field_ty)
@@ -347,8 +421,8 @@ class IRBuilder:
                     return
                 # global variable
                 addr = self._tmp()
-                self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=addr, label=stmt.target.name))
-                ty = self._require_global_type(stmt.target.name)
+                self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=addr, label=self._global_key(stmt.target)))
+                ty = self._require_global_type(self._global_key(stmt.target))
                 if stmt.op != "=":
                     old = self._emit_load_from_addr(addr, ty)
                     val_reg = self._apply_compound_op(stmt.op, old, val_reg, ty)
@@ -405,6 +479,22 @@ class IRBuilder:
             self._emit_store_to_addr(val_reg, addr, elem_ty)
             return
 
+    def _build_object_copy(self, stmt: Assignment) -> None:
+        """Copy every field (offset 2 to the class size); the vtable word stays."""
+        source = self._build_class_receiver(stmt.value)
+        target = self._build_class_receiver(stmt.target)
+        offset = 2
+        for _, field_ty in self._tc.class_types[stmt.copied_class.name].fields:
+            off_r = self._tmp()
+            self._emit(IRInstr(op=IROp.CONST, dest=off_r, imm=offset))
+            src_addr = self._tmp()
+            self._emit(IRInstr(op=IROp.ADD, dest=src_addr, src1=source, src2=off_r))
+            value = self._emit_load_from_addr(src_addr, field_ty)
+            dst_addr = self._tmp()
+            self._emit(IRInstr(op=IROp.ADD, dest=dst_addr, src1=target, src2=off_r))
+            self._emit_store_to_addr(value, dst_addr, field_ty)
+            offset += self._storage_size(field_ty)
+
     def _apply_compound_op(
         self,
         op: str,
@@ -434,6 +524,9 @@ class IRBuilder:
         return IROp.MOD
 
     def _build_return(self, stmt: ReturnStmt) -> None:
+        if self._exit_label is not None:
+            self._emit(IRInstr(op=IROp.BRANCH, label=self._exit_label))
+            return
         if stmt.value:
             val = self._build_expr(stmt.value)
             val = self._coerce_value_to_type(val, self._current_return_type)
@@ -621,37 +714,15 @@ class IRBuilder:
             self._emit(IRInstr(op=IROp.BRANCH_LO, label=end_label))
             self._emit(IRInstr(op=IROp.LABEL, label=heap_label))
 
-        cls_name = self._free_class_name(stmt.expr)
-        onfree_label = None
-        if cls_name:
-            onfree_label = self._resolve_onfree_label(cls_name)
+        ty = getattr(stmt.expr, "inferred_type", None)
+        if isinstance(ty, PtrType_) and isinstance(ty.inner, (ClassType, TypeDeclType)):
+            # The object's own OnFree, read from its vtable, then deallocation.
             self._emit(IRInstr(op=IROp.PARAM, src1=ptr, imm=0))
-            self._emit(IRInstr(
-                op=IROp.CALL,
-                label=onfree_label,
-                arg_count=1,
-            ))
-
-        if onfree_label != "Storeable_OnFree":
-            self._emit(IRInstr(op=IROp.PARAM, src1=ptr))
-            self._emit(IRInstr(op=IROp.CALL, label="__free", arg_count=1))
+            self._emit(IRInstr(op=IROp.VCALL, dest=self._tmp(), src1=ptr, label="OnFree",
+                               imm=ONFREE_SLOT, arg_count=1, receiver_class=ty.inner.name))
+        self._emit(IRInstr(op=IROp.PARAM, src1=ptr))
+        self._emit(IRInstr(op=IROp.CALL, label="__free", arg_count=1))
         self._emit(IRInstr(op=IROp.LABEL, label=end_label))
-
-    def _free_class_name(self, expr: Expr) -> str | None:
-        ty = getattr(expr, "inferred_type", None)
-        if isinstance(ty, PtrType_) and isinstance(ty.inner, ClassType):
-            return ty.inner.name
-        return None
-
-    def _resolve_onfree_label(self, cls_name: str) -> str:
-        cls = self._tc.class_decls.get(cls_name)
-        if cls is None:
-            return f"{cls_name}_OnFree"
-        if cls.on_free and cls.on_free.body:
-            return f"{cls_name}_OnFree"
-        if cls.parent and cls.parent in self._tc.class_decls:
-            return self._resolve_onfree_label(cls.parent)
-        return f"{cls_name}_OnFree"
 
     def _build_print(self, stmt: PrintStmt) -> None:
         val = self._build_expr(stmt.value)
@@ -660,30 +731,33 @@ class IRBuilder:
     def _build_asm(self, stmt: AsmBlock) -> None:
         # load inputs
         for binding in stmt.inputs:
-            src = self._load_asm_binding(binding.variable)
+            src = self._load_asm_binding(binding)
             self._emit(IRInstr(op=IROp.MOV, dest=binding.register, src1=src))
         # emit inline assembly
-        self._emit(IRInstr(op=IROp.ASM_INLINE, asm_lines=stmt.body))
+        self._emit(IRInstr(op=IROp.ASM_INLINE, asm_lines=stmt.body, asm_names=stmt.names))
         # store outputs
         for binding in stmt.outputs:
-            self._store_asm_binding(binding.variable, binding.register)
+            self._store_asm_binding(binding, binding.register)
 
-    def _load_asm_binding(self, name: str) -> str:
+    def _load_asm_binding(self, binding: AsmBinding) -> str:
+        name = binding.variable
         local = self._locals.get(name)
         if local is not None:
             return local
         if self._is_field_of_current_class(name):
             return self._emit_field_load(name)
-        ty = self._global_type(name)
+        key = binding.key
+        ty = self._global_type(key) if key is not None else None
         if ty is not None:
             addr = self._tmp()
-            self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=addr, label=name))
-            if name in self._tc.static_objects:
+            self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=addr, label=key))
+            if key in self._tc.static_objects:
                 return addr
             return self._emit_load_from_addr(addr, ty)
         return name
 
-    def _store_asm_binding(self, name: str, src_reg: str) -> None:
+    def _store_asm_binding(self, binding: AsmBinding, src_reg: str) -> None:
+        name = binding.variable
         local = self._locals.get(name)
         if local is not None:
             value = self._coerce_value_to_type(src_reg, self._local_types.get(name))
@@ -692,10 +766,11 @@ class IRBuilder:
         if self._is_field_of_current_class(name):
             self._emit_field_store(name, src_reg)
             return
-        ty = self._global_type(name)
+        key = binding.key
+        ty = self._global_type(key) if key is not None else None
         if ty is not None:
             addr = self._tmp()
-            self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=addr, label=name))
+            self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=addr, label=key))
             self._emit_store_to_addr(src_reg, addr, ty)
 
     def _build_expr(self, expr: Expr) -> str:
@@ -731,9 +806,9 @@ class IRBuilder:
             if self._is_field_of_current_class(expr.name):
                 return self._emit_field_load(expr.name)
             # global variable - load from memory
-            ty = self._require_global_type(expr.name)
+            ty = self._require_global_type(self._global_key(expr))
             addr = self._tmp()
-            self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=addr, label=expr.name))
+            self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=addr, label=self._global_key(expr)))
             if getattr(expr, "is_static_object", False):
                 return addr
             return self._emit_load_from_addr(addr, ty)
@@ -904,7 +979,7 @@ class IRBuilder:
         declaration = self._tc.boolean_declarations.get(name)
         if declaration is None:
             raise CodeGenError("boolean value requires canonical stdlib static object declarations")
-        self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=dest, label=declaration.name))
+        self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=dest, label=declaration.key))
 
     def _build_unary(self, expr: UnaryExpr) -> str:
         if expr.op in ("post++", "post--"):
@@ -959,7 +1034,7 @@ class IRBuilder:
                 self._emit(IRInstr(op=IROp.ADD, dest=addr, src1=self_reg, src2=off_r))
                 return addr
             r = self._tmp()
-            self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=r, label=operand.name))
+            self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=r, label=self._global_key(operand)))
             return r
         if isinstance(operand, DerefExpr):
             return self._build_expr(operand.operand)
@@ -983,8 +1058,8 @@ class IRBuilder:
                 self._emit_field_store(target.name, value_reg)
                 return
             addr = self._tmp()
-            self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=addr, label=target.name))
-            self._emit_store_to_addr(value_reg, addr, self._require_global_type(target.name))
+            self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=addr, label=self._global_key(target)))
+            self._emit_store_to_addr(value_reg, addr, self._require_global_type(self._global_key(target)))
             return
         if isinstance(target, DerefExpr):
             addr = self._build_expr(target.operand)
@@ -1008,9 +1083,8 @@ class IRBuilder:
             self._emit(IRInstr(op=IROp.PARAM, src1=a, imm=i))
         if not isinstance(expr.callee, IdentifierExpr):
             raise CodeGenError(f"unsupported call target {type(expr.callee).__name__}")
-        func_name = expr.callee.name
         r = self._tmp()
-        self._emit(IRInstr(op=IROp.CALL, dest=r, label=func_name, arg_count=len(args)))
+        self._emit(IRInstr(op=IROp.CALL, dest=r, label=expr.callee.key, arg_count=len(args)))
         return r
 
     def _build_class_receiver(self, expr: Expr) -> str:
@@ -1051,47 +1125,30 @@ class IRBuilder:
             cls_name = obj_type.name
 
         # virtual dispatch if vtable has a slot for this method
-        if cls_name and cls_name in self._tc.vtables:
-            vt = self._tc.vtables[cls_name]
+        # A `type` reference uses the slots its layout shares with every implementing class.
+        vt = self._tc.vtables.get(cls_name) or self._tc.inheritance.type_layouts.get(cls_name)
+        if vt is not None:
             slot = vt.slot_for(expr.method)
             if slot is not None:
                 self._emit(IRInstr(op=IROp.VCALL, dest=r, src1=obj_reg,
                                    label=expr.method, imm=slot,
-                                   arg_count=len(args) + 1))
+                                   arg_count=len(args) + 1, receiver_class=cls_name))
                 return r
 
         # static call fallback
-        mangled = f"{cls_name}_{expr.method}" if cls_name else expr.method
-        self._emit(IRInstr(op=IROp.CALL, dest=r, label=mangled, arg_count=len(args) + 1))
+        self._emit(IRInstr(op=IROp.CALL, dest=r, label=self._method_key(cls_name, expr.method),
+                           arg_count=len(args) + 1))
         return r
 
+    def _method_key(self, cls_name: str | None, method: str) -> str:
+        declaration = self._tc._find_method_decl(cls_name, method) if cls_name else None
+        if declaration is None or declaration.key is None:
+            raise CodeGenError(f"method '{method}' has no implementation for a direct call")
+        return declaration.key
+
     def _autobox(self, val_reg: str, wrapper_cls: str) -> str:
-        """Box a primitive value into a wrapper class instance.
-
-        Emits: ``tmp = Init<wrapper_cls>(val: val_reg)``
-        """
-        vt = self._tc.vtables[wrapper_cls]
-        size = vt.class_size
-
-        size_r = self._tmp()
-        self._emit(IRInstr(op=IROp.CONST, dest=size_r, imm=size))
-        self._emit(IRInstr(op=IROp.PARAM, src1=size_r, imm=0))
-
-        obj = self._tmp()
-        self._emit(IRInstr(op=IROp.CALL, dest=obj, label="__malloc", arg_count=1))
-
-        # set vtable pointer
-        vt_addr = self._tmp()
-        self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=vt_addr,
-                           label=f"__vtable_{wrapper_cls}"))
-        self._emit(IRInstr(op=IROp.STORE_16, src1=vt_addr, src2=obj))
-
-        # call OnAlloc(val)
-        self._emit(IRInstr(op=IROp.PARAM, src1=obj, imm=0))
-        self._emit(IRInstr(op=IROp.PARAM, src1=val_reg, imm=1))
-        self._emit(IRInstr(op=IROp.CALL,
-                           label=f"{wrapper_cls}_OnAlloc", arg_count=2))
-        return obj
+        """Box a primitive value: the object built by ``Init<wrapper_cls>(...: val_reg)``."""
+        return self._construct(wrapper_cls, [], arg_regs=[val_reg])
 
     def _autofree(self, obj_reg: str) -> None:
         """Free an auto-boxed temporary wrapper object."""
@@ -1156,32 +1213,7 @@ class IRBuilder:
         return addr
 
     def _build_init(self, expr: InitExpr) -> str:
-        vt = self._tc.vtables.get(expr.class_name)
-        size = vt.class_size if vt else 4
-        # malloc
-        size_r = self._tmp()
-        self._emit(IRInstr(op=IROp.CONST, dest=size_r, imm=size))
-        self._emit(IRInstr(op=IROp.PARAM, src1=size_r, imm=0))
-        obj = self._tmp()
-        self._emit(IRInstr(op=IROp.CALL, dest=obj, label="__malloc", arg_count=1))
-        # set vtable pointer
-        vt_addr = self._tmp()
-        self._emit(IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest=vt_addr,
-                           label=f"__vtable_{expr.class_name}"))
-        self._emit(IRInstr(op=IROp.STORE_16, src1=vt_addr, src2=obj))
-        cls = self._tc.class_decls.get(expr.class_name)
-        if cls is not None and cls.on_alloc is not None:
-            # Argument expressions can allocate or call methods themselves.
-            # Finish those calls before setting up the constructor's receiver
-            # and parameters; a nested call consumes its own PARAM window.
-            args = [self._build_expr(value) for _, value in expr.kwargs]
-            self._emit(IRInstr(op=IROp.PARAM, src1=obj, imm=0))
-            for i, v in enumerate(args):
-                self._emit(IRInstr(op=IROp.PARAM, src1=v, imm=i + 1))
-            self._emit(IRInstr(op=IROp.CALL,
-                               label=f"{expr.class_name}_OnAlloc",
-                               arg_count=len(expr.kwargs) + 1))
-        return obj
+        return self._construct(expr.class_key, [value for _, value in expr.kwargs])
 
     def _build_malloc(self, expr: MallocExpr) -> str:
         size = self._build_expr(expr.size)
@@ -1198,35 +1230,25 @@ class IRBuilder:
             for i, arg in enumerate(arg_regs):
                 self._emit(IRInstr(op=IROp.PARAM, src1=arg, imm=i + 1))
 
-            obj_type = getattr(target, "inferred_type", None)
-            cls_name = None
-            if isinstance(obj_type, PtrType_):
-                inner = obj_type.inner
-                if hasattr(inner, "name"):
-                    cls_name = inner.name
-            elif isinstance(obj_type, ClassType):
-                cls_name = obj_type.name
-
-            call_dest = self._tmp()
-            if cls_name and cls_name in self._tc.vtables:
-                vt = self._tc.vtables[cls_name]
-                slot = vt.slot_for(expr.method)
-                if slot is not None:
-                    self._emit(IRInstr(
-                        op=IROp.VCALL,
-                        dest=call_dest,
-                        src1=obj,
-                        label=expr.method,
-                        imm=slot,
-                        arg_count=len(arg_regs) + 1,
-                    ))
-                    continue
-
-            mangled = f"{cls_name}_{expr.method}" if cls_name else expr.method
+            # Every target uses the slot of the common ancestor the checker chose.
+            owner = expr.owner_key
+            vt = self._tc.vtables.get(owner) or self._tc.inheritance.type_layouts.get(owner)
+            slot = vt.slot_for(expr.method) if vt is not None else None
+            if slot is not None:
+                self._emit(IRInstr(
+                    op=IROp.VCALL,
+                    dest=self._tmp(),
+                    src1=obj,
+                    label=expr.method,
+                    imm=slot,
+                    arg_count=len(arg_regs) + 1,
+                    receiver_class=owner,
+                ))
+                continue
             self._emit(IRInstr(
                 op=IROp.CALL,
-                dest=call_dest,
-                label=mangled,
+                dest=self._tmp(),
+                label=self._method_key(owner, expr.method),
                 arg_count=len(arg_regs) + 1,
             ))
         r = self._tmp()

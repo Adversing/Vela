@@ -64,7 +64,7 @@ class TestModuleParsing:
 
     def test_stdlib_null_is_valid_in_import_name_context(self):
         prog = parse("module test { import stdlib::types::{null}; }")
-        assert prog.modules[0].imports[0].modules == ["null"]
+        assert [item.path for item in prog.modules[0].imports[0].items] == [["stdlib", "types", "null"]]
 
     @pytest.mark.parametrize("reserved", ["true", "false"])
     def test_boolean_names_are_ordinary_identifiers(self, reserved):
@@ -122,26 +122,42 @@ class TestImportParsing:
         prog = parse("module test { import pkg::{mod1}; }")
         mod = prog.modules[0]
         assert len(mod.imports) == 1
-        assert mod.imports[0].package == ["pkg"]
-        assert mod.imports[0].modules == ["mod1"]
+        assert [(item.path, item.glob) for item in mod.imports[0].items] == [(["pkg", "mod1"], False)]
 
     def test_multi_import(self):
         prog = parse("module test { import std::{io, math}; }")
         imp = prog.modules[0].imports[0]
-        assert imp.package == ["std"]
-        assert imp.modules == ["io", "math"]
+        assert [item.path for item in imp.items] == [["std", "io"], ["std", "math"]]
 
     def test_nested_import(self):
         prog = parse("module test { import stdlib::types::{int, bool}; }")
         imp = prog.modules[0].imports[0]
-        assert imp.package == ["stdlib", "types"]
-        assert imp.modules == ["int", "bool"]
+        assert [item.path for item in imp.items] == [["stdlib", "types", "int"], ["stdlib", "types", "bool"]]
 
     def test_wildcard_import(self):
         prog = parse("module test { import stdlib::types::{*}; }")
         imp = prog.modules[0].imports[0]
-        assert imp.package == ["stdlib", "types"]
-        assert imp.modules == ["*"]
+        assert [(item.path, item.glob) for item in imp.items] == [(["stdlib", "types"], True)]
+
+    def test_import_tree(self):
+        prog = parse("""module test { import pkg::{
+            geo::{Area, Point},
+            other,
+            shapes::round::*,
+        }; }""")
+        imp = prog.modules[0].imports[0]
+        assert [(item.path, item.glob) for item in imp.items] == [
+            (["pkg", "geo", "Area"], False),
+            (["pkg", "geo", "Point"], False),
+            (["pkg", "other"], False),
+            (["pkg", "shapes", "round"], True),
+        ]
+
+    def test_nested_module_and_qualified_names(self):
+        prog = parse("module a { module b { I16 F() { ret geo::Area(); } } }")
+        inner = prog.modules[0].body[0]
+        assert inner.name == "b"
+        assert inner.body[0].body[0].value.callee.name == "geo::Area"
 
 
 class TestVarDecl:

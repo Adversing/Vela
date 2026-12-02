@@ -18,13 +18,13 @@ def test_compile_source_resolves_configured_stdlib_root(tmp_path):
     stdlib_root = tmp_path / "custom-sdk"
     _write_module(
         stdlib_root / "stdlib" / "custom" / "answer.vl",
-        "module answer { I16 CustomAnswer() { ret 42; } }",
+        "module answer { [[visible]] I16 CustomAnswer() { ret 42; } }",
     )
 
     asm = compile_source(
         """
         module app {
-            import stdlib::custom::{answer};
+            import stdlib::custom::answer::{CustomAnswer};
             I16 main() { ret CustomAnswer(); }
         }
         """,
@@ -43,7 +43,7 @@ def test_compile_source_still_uses_bundled_stdlib_by_default(tmp_path):
     asm = compile_with_symbols(
         """
         module app {
-            import stdlib::{math};
+            import stdlib::math::*;
             I16 main() { ret Abs(5); }
         }
         """,
@@ -52,7 +52,7 @@ def test_compile_source_still_uses_bundled_stdlib_by_default(tmp_path):
     )
 
     assert "main:" in asm
-    assert f"{asm.symbols.function('Abs')}:" in asm
+    assert f"{asm.symbols.function('stdlib::math::Abs')}:" in asm
 
 
 def test_cli_forwards_project_and_stdlib_roots(tmp_path, capsys):
@@ -62,17 +62,17 @@ def test_cli_forwards_project_and_stdlib_roots(tmp_path, capsys):
     output_file = tmp_path / "entry.de1"
     _write_module(
         project_root / "pkg" / "local.vl",
-        "module local { I16 LocalValue() { ret 1; } }",
+        "module local { [[visible]] I16 LocalValue() { ret 1; } }",
     )
     _write_module(
         stdlib_root / "stdlib" / "custom" / "extra.vl",
-        "module extra { I16 ExtraValue() { ret 2; } }",
+        "module extra { [[visible]] I16 ExtraValue() { ret 2; } }",
     )
     input_file.write_text(
         """
         module app {
-            import pkg::{local};
-            import stdlib::custom::{extra};
+            import pkg::local::{LocalValue};
+            import stdlib::custom::extra::{ExtraValue};
             I16 main() { ret LocalValue() + ExtraValue(); }
         }
         """,
@@ -139,9 +139,9 @@ def test_compilation_metadata_preserves_plain_output_and_pruning():
     assert isinstance(asm, Compilation)
     assert type(plain) is str
     assert str(asm) == plain
-    assert f"{asm.symbols.function('keep')}:" in asm
-    assert f"{asm.symbols.function('unused')}:" not in asm
-    assert f"{asm.symbols.data('counter')} = 0000011100000000" in asm
+    assert f"{asm.symbols.function('test::keep')}:" in asm
+    assert f"{asm.symbols.function('test::unused')}:" not in asm
+    assert f"{asm.symbols.data('test::counter')} = 0000011100000000" in asm
     assert "keep:" not in asm
     assert "counter =" not in asm
 
@@ -154,10 +154,10 @@ def test_compilation_symbol_metadata_is_isolated_between_calls():
         "module test { I16 right = 9; I16 main() { ret right; } }",
     )
     assert first.symbols is not second.symbols
-    assert first.symbols.resolve("left") is not None
-    assert second.symbols.resolve("left") is None
-    assert first.symbols.resolve("right") is None
-    assert second.symbols.resolve("right") is not None
+    assert first.symbols.resolve("test::left") is not None
+    assert second.symbols.resolve("test::left") is None
+    assert first.symbols.resolve("test::right") is None
+    assert second.symbols.resolve("test::right") is not None
     assert first.symbols.runtime("__syscall") in first
     assert second.symbols.runtime("__syscall") not in second
 

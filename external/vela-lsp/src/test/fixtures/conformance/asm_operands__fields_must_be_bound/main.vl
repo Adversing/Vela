@@ -1,0 +1,14 @@
+
+    module app {
+        class Box {
+            I16 width;
+            I16 Read() {
+                ASM() {
+                    MOV R1, =width
+                }
+                ret width;
+            }
+        }
+        I16 main() { Box b = Init<Box>(); ret b.Read(); }
+    }
+    

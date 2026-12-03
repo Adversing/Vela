@@ -1,0 +1,7 @@
+
+    module app {
+        class A { I16 x; OnAlloc() { x = 6; } }
+        class B { I16 Read(A a) { ret a.x; } }
+        I16 main() { ret Init<B>().Read(Init<A>()); }
+    }
+    

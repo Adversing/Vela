@@ -1,0 +1,11 @@
+
+    module app {
+        alias P <- I16;
+        I16 main() {
+            ASM() {
+                MOV R1, =P
+            }
+            ret 0;
+        }
+    }
+    

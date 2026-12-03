@@ -1,0 +1,8 @@
+module app {
+
+    I16 log = 0;
+    type Shape { skeleton I16 Area(); }
+    class Sq : Shape { I16 Area() { ret 1; } OnFree { log = 7; } }
+    I16 main() { Shape s = Init<Sq>(); Free(s); ret log; }
+    
+}

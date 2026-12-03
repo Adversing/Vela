@@ -53,15 +53,17 @@ describe("inline ASM rules of the code generator", () => {
 
 describe("conditions on a dereferenced Bool", () => {
   const bool = "    import stdlib::types::{bool};\n";
+  // PROMPT 3.6: `*false` is the Bool object itself, which is never a value, whatever the condition.
+  const objectValue = "a Bool object cannot be used as a value; objects are used by reference";
   it.each([
-    ["        if (*false) { ret 1; }", "if condition must be Bool, got Bool; use a comparison (e.g. x != 0)"],
-    ["        while (*false) { ret 1; }", "while condition must be Bool, got Bool; use a comparison (e.g. x != 0)"],
-    ["        for (I16 i = 0; *false; i++) { ret 1; }", "for condition must be Bool, got Bool; use a comparison (e.g. i < n)"],
-    ["        if (true && *false) { ret 1; }", "right operand of '&&' must be Bool, got Bool"],
-    ["        if (*false || true) { ret 1; }", "left operand of '||' must be Bool, got Bool"],
-    ["        if (!*false) { ret 1; }", "operand of '!' must be Bool, got Bool"],
-  ])("rejects %s", (body, message) => {
-    expect(errors(body, bool)).toEqual([{ message, text: "*false", line: 4 }]);
+    "        if (*false) { ret 1; }",
+    "        while (*false) { ret 1; }",
+    "        for (I16 i = 0; *false; i++) { ret 1; }",
+    "        if (true && *false) { ret 1; }",
+    "        if (*false || true) { ret 1; }",
+    "        if (!*false) { ret 1; }",
+  ])("rejects %s", (body) => {
+    expect(errors(body, bool)).toEqual([{ message: objectValue, text: "*false", line: 4 }]);
   });
 
   it("keeps accepting Bool references", () => {

@@ -1,0 +1,15 @@
+module app {
+I16 log = 0;
+
+    I16 calls = 0;
+    I16 Next() { calls++; ret calls * 7; }
+    class Base { U0 Add(I16 v) { log = log + v; } }
+    class Derived : Base { U0 Add(I16 v) { log = log + v * 100; } }
+    I16 main() {
+        Base b = Init<Base>();
+        Derived d = Init<Derived>();
+        {b, d}.Add(Next());
+        ret log * 10 + calls;
+    }
+    
+}

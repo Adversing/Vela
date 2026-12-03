@@ -1,0 +1,14 @@
+module app {
+I16 log = 0;
+
+    class Base { U0 Hit() { log = log * 10 + 1; } }
+    class Derived : Base { U0 Hit() { log = log * 10 + 2; } }
+    I16 main() {
+        Base b = Init<Base>();
+        Derived d = Init<Derived>();
+        {b, d}.Hit();
+        {d, b}.Hit();
+        ret log;
+    }
+    
+}

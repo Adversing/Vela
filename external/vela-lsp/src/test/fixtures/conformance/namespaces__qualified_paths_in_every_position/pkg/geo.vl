@@ -1,0 +1,14 @@
+
+module geo {
+    [[visible]] I16 count = 5;
+    [[visible]] I16 Area() { ret 3; }
+    [[visible]] class Point {
+        [[visible]] I16 x;
+        OnAlloc(I16 x0) { x = x0; }
+        [[visible]] I16 Scale() { ret x * 2; }
+    }
+    [[visible]] class Base {
+        [[visible]] I16 b;
+        OnAlloc() { b = 4; }
+    }
+}

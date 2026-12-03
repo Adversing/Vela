@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
-import { LSPErrorCodes } from "vscode-languageserver/node";
+import { ErrorCodes, LSPErrorCodes } from "vscode-languageserver/node";
 import { expectCurrentCpuAssembly } from "./cpuAssemblyAssertions.js";
 
 type JsonRpcId = number | string;
@@ -62,6 +62,29 @@ describe("language server process", () => {
       expect(unknown.result?.error).toContain("unknown Vela command");
     } finally {
       await server.shutdown();
+    }
+  });
+
+  it("refuses renaming a file's top module with the reason as the response error (PROMPT 3.7)", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-module-rename-"));
+    const sourcePath = join(tempRoot, "main.vl");
+    const sourceUri = pathToFileURL(sourcePath).toString();
+    const source = "module app {\n    I16 main() { ret 0; }\n}\n";
+    const server = new ServerProcess(root);
+    try {
+      writeFileSync(sourcePath, source);
+      await server.initialize(tempRoot);
+      server.notify("initialized", {});
+      await server.waitForConfigurationRequest();
+      server.notify("textDocument/didOpen", { textDocument: { uri: sourceUri, languageId: "vela", version: 1, text: source } });
+      const refusal = { code: ErrorCodes.InvalidRequest, message: "The module of a file has the name of the file: rename the file instead." };
+      const prepared = await server.request("textDocument/prepareRename", { textDocument: { uri: sourceUri }, position: positionIn(source, "app") });
+      expect(prepared.error).toMatchObject(refusal);
+      const renamed = await server.request("textDocument/rename", { textDocument: { uri: sourceUri }, position: positionIn(source, "app"), newName: "other" });
+      expect(renamed.error).toMatchObject(refusal);
+    } finally {
+      await server.shutdown();
+      rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 
@@ -241,13 +264,13 @@ describe("language server process", () => {
     const stdlibTypes = join(sdkRoot, "stdlib", "types");
     const sourcePath = join(projectRoot, "main.vl");
     const sourceUri = pathToFileURL(sourcePath).toString();
-    const source = "module app { import stdlib::types::{custom}; I16 main() { ret CustomValue(); } }";
+    const source = "module app { import stdlib::types::custom::{CustomValue}; I16 main() { ret CustomValue(); } }";
     const server = new ServerProcess(root);
     try {
       mkdirSync(projectRoot, { recursive: true });
       mkdirSync(stdlibTypes, { recursive: true });
       writeFileSync(sourcePath, source);
-      writeFileSync(join(stdlibTypes, "custom.vl"), "module custom { I16 CustomValue() { ret 7; } }");
+      writeFileSync(join(stdlibTypes, "custom.vl"), "module custom { [[visible]] I16 CustomValue() { ret 7; } }");
       await server.initialize(projectRoot);
       server.notify("initialized", {});
       await server.waitForConfigurationRequest();
@@ -881,7 +904,7 @@ describe("language server process", () => {
     const libraryUri = pathToFileURL(libraryPath).toString();
     const appUri = pathToFileURL(appPath).toString();
     const appSource = `module app {
-    import lib::{math};
+    import lib::math::{SharedProbe};
 
     I16 main() {
         ret SharedProbe();
@@ -892,7 +915,7 @@ describe("language server process", () => {
     try {
       mkdirSync(libDir, { recursive: true });
       writeFileSync(libraryPath, `module math {
-    I16 SharedProbe() {
+    [[visible]] I16 SharedProbe() {
         ret 1;
     }
 }`);
@@ -1364,11 +1387,12 @@ describe("language server process", () => {
     const actionUri = pathToFileURL(actionPath).toString();
     const unformatted = "module app{I16 main(){ret 0;}}";
     const missingReturn = `module app {
+    import stdlib::math::{Abs};
     import stdlib::types::{string};
 
     I16 main() {
         Bool flag;
-        I16 x = 1;
+        I16 x = Clamp(Abs(1), 0, 2);
     }
 }`;
     const server = new ServerProcess(root);
@@ -1400,8 +1424,14 @@ describe("language server process", () => {
         textDocument: { uri: actionUri },
         position: positionIn(missingReturn, "Bool flag", "Bo".length),
       });
+      // Bool is a prelude name: completed without an import (§3.5).
       expect(completionLabels(autoImportCompletion.result)).toContain("Bool");
-      expect(completionAdditionalEditTexts(autoImportCompletion.result, "Bool")).toContain(", bool");
+      expect(completionAdditionalEditTexts(autoImportCompletion.result, "Bool")).toEqual([]);
+      const elementCompletion = await server.request("textDocument/completion", {
+        textDocument: { uri: actionUri },
+        position: positionIn(missingReturn, "Clamp(", "Cl".length),
+      });
+      expect(completionAdditionalEditTexts(elementCompletion.result, "Clamp")).toContain("import stdlib::math::{Abs, Clamp};");
 
       const formatting = await server.request("textDocument/formatting", {
         textDocument: { uri: formatUri },
@@ -1429,9 +1459,10 @@ describe("language server process", () => {
       const diagnostics = await server.request("textDocument/diagnostic", { textDocument: { uri: actionUri } });
       const missingReturnDiagnostic = diagnosticItems(diagnostics.result).find((diagnostic) => diagnostic.code === "vela.sem.missingReturn");
       expect(missingReturnDiagnostic).toBeDefined();
-      const missingBoolDiagnostic = diagnosticItems(diagnostics.result).find((diagnostic) =>
-        diagnostic.code === "vela.sem.unknownType" && diagnosticMessage(diagnostic).includes("'Bool'"));
-      expect(missingBoolDiagnostic).toBeDefined();
+      expect(diagnosticItems(diagnostics.result).some((diagnostic) => diagnosticMessage(diagnostic).includes("'Bool'"))).toBe(false);
+      const missingClampDiagnostic = diagnosticItems(diagnostics.result).find((diagnostic) =>
+        diagnostic.code === "vela.sem.unknownIdentifier" && diagnosticMessage(diagnostic).includes("'Clamp'"));
+      expect(missingClampDiagnostic).toBeDefined();
 
       const actions = await server.request("textDocument/codeAction", {
         textDocument: { uri: actionUri },
@@ -1443,11 +1474,11 @@ describe("language server process", () => {
 
       const importActions = await server.request("textDocument/codeAction", {
         textDocument: { uri: actionUri },
-        range: missingBoolDiagnostic!.range,
-        context: { diagnostics: [missingBoolDiagnostic], only: ["quickfix"] },
+        range: missingClampDiagnostic!.range,
+        context: { diagnostics: [missingClampDiagnostic], only: ["quickfix"] },
       });
-      expect(codeActionTitles(importActions.result)).toContain("Import 'Bool' from stdlib::types::{bool}");
-      expect(codeActionEditTexts(importActions.result, "Import 'Bool' from stdlib::types::{bool}", actionUri)).toContain(", bool");
+      expect(codeActionTitles(importActions.result)).toContain("Import 'Clamp' from stdlib::math");
+      expect(codeActionEditTexts(importActions.result, "Import 'Clamp' from stdlib::math", actionUri)).toContain("import stdlib::math::{Abs, Clamp};");
 
       const sourceActions = await server.request("textDocument/codeAction", {
         textDocument: { uri: actionUri },
@@ -1841,7 +1872,7 @@ describe("language server process", () => {
     const appUri = pathToFileURL(appPath).toString();
     const helperUri = pathToFileURL(helperPath).toString();
     const source = `module app {
-    import lib::{helpers};
+    import lib::helpers::{CreatedProbe};
 
     I16 main() {
         ret CreatedProbe();
@@ -1866,11 +1897,12 @@ describe("language server process", () => {
       });
 
       const invalidPull = await server.request("textDocument/diagnostic", { textDocument: { uri: appUri } });
-      expect(diagnosticCodes(invalidPull.result)).toContain("vela.import.unresolved");
+      // The compiler: "folder 'lib' has no module or folder 'helpers'".
+      expect(diagnosticCodes(invalidPull.result)).toContain("vela.sem.unknownPathElement");
       expect(diagnosticCodes(invalidPull.result)).toContain("vela.sem.unknownIdentifier");
 
       writeFileSync(helperPath, `module helpers {
-    I16 CreatedProbe() {
+    [[visible]] I16 CreatedProbe() {
         ret 7;
     }
 }`);

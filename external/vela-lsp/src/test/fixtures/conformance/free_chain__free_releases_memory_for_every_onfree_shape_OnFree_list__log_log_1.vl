@@ -1,0 +1,15 @@
+module app {
+
+    I16 log = 0;
+    class Cell { I16 v; OnFree { log = log + 1; } }
+    I16 main() {
+        Cell first = Init<Cell>();
+        I16 before = first.Pointer();
+        Free(first);
+        Cell second = Init<Cell>();
+        I16 after = second.Pointer();
+        Free(second);
+        ret before - after;
+    }
+    
+}

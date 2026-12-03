@@ -1,0 +1,9 @@
+module app {
+
+    type A { skeleton I16 F(); }
+    type B : A { skeleton I16 G(); }
+    class C : B { I16 F() { ret 3; } I16 G() { ret 4; } }
+    I16 UseA(A a) { ret a.F(); }
+    I16 main() { B b = Init<C>(); I16 r = UseA(b) * 10 + b.G() + b.F() * 100 + b.GetSize(); Free(b); ret r; }
+    
+}

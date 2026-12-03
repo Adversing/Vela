@@ -6,11 +6,11 @@ import { describe, expect, it } from "vitest";
 import { DiagnosticSeverity } from "vscode-languageserver/node";
 import { codeActions, completions, hover, signatureHelp } from "../lsp/features.js";
 import { Lexer } from "../vela/lexer.js";
-import { typeToString, type ModuleDeclNode } from "../vela/model.js";
+import { typeToString, type VelaType } from "../vela/model.js";
 import { parseVela } from "../vela/parser.js";
 import { analyzeVela } from "../vela/semantic.js";
 import { WorkspaceIndex } from "../workspace/workspaceIndex.js";
-import { withBundledBooleanSource } from "./bundledBooleanSource.js";
+import { sourceEnvironment } from "./sourceEnvironment.js";
 
 function parse(source: string, uri = "file:///class-parameters.vl") {
   const lexed = new Lexer(source, uri).tokenize();
@@ -18,16 +18,7 @@ function parse(source: string, uri = "file:///class-parameters.vl") {
 }
 
 function analyze(source: string, dependencies: Record<string, string> = {}) {
-  const modules = new Map<string, ModuleDeclNode[]>();
-  for (const [name, dependency] of Object.entries(dependencies)) {
-    modules.set(name, parse(dependency, `file:///${name}.vl`).program.modules);
-  }
-  return analyzeVela(parse(source), withBundledBooleanSource({
-    resolveImport: (imp) => imp.modules.flatMap((name) => modules.get(name) ?? []),
-    moduleUri: (module) => module.range.uri,
-    isDefaultLibraryUri: () => false,
-    requireMainDiagnostic: "off",
-  }));
+  return analyzeVela(parse(source), sourceEnvironment(dependencies));
 }
 
 function positionAt(source: string, needle: string, offset = 0) {
@@ -43,6 +34,11 @@ function fixture(source: string) {
   const uri = pathToFileURL(resolve("class-parameters-editor.vl")).toString();
   const state = index.updateOpenDocument(uri, source);
   return { index, uri, state };
+}
+
+/** The effective pointer depth of a type, whatever its source spelling (`Box` and `Ptr<C>` are `Ptr<Box>`). */
+function effectiveType(type: VelaType | undefined): string {
+  return type?.kind === "ptr" ? `Ptr<${effectiveType(type.inner)}>` : typeToString(type);
 }
 
 function markdown(value: unknown): string {
@@ -74,7 +70,9 @@ describe("class-reference declarations", () => {
     }`);
     expect(result.diagnostics.filter((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error)).toEqual([]);
     const echo = result.symbols.find((symbol) => symbol.kind === "function" && symbol.name === "Echo")!;
-    expect(typeToString(echo.type)).toBe("Ptr<Box>");
+    // Class types print by name, like the compiler; the effective type stays a reference.
+    expect(typeToString(echo.type)).toBe("Box");
+    expect(effectiveType(echo.type)).toBe("Ptr<Box>");
     expect(echo.declaredType).toMatchObject({ kind: "NamedType", name: "Box" });
     expect(echo.params?.[0]?.declaredType).toMatchObject({ kind: "NamedType", name: "Box" });
   });
@@ -97,7 +95,7 @@ describe("class-reference declarations", () => {
       }
     }`);
     expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(Array(4).fill("vela.sem.argumentType"));
-    const parameterType = (name: string) => typeToString(result.symbols.find((symbol) => symbol.kind === "function" && symbol.name === name)?.params?.[0]?.type);
+    const parameterType = (name: string) => effectiveType(result.symbols.find((symbol) => symbol.kind === "function" && symbol.name === name)?.params?.[0]?.type);
     expect(parameterType("one")).toBe("Ptr<Box>");
     expect(parameterType("two")).toBe("Ptr<Ptr<Box>>");
     expect(parameterType("aliasTwo")).toBe("Ptr<Ptr<Box>>");
@@ -129,17 +127,21 @@ describe("class-reference declarations", () => {
       class Child : Box {}
       class Other {}
       U0 take(Box p) {}
+      U0 takeChild(Child p) {}
       U0 takeRaw(Ptr<Box> p) {}
       U0 main() {
         Box b = Init<Box>(); Child child = Init<Child>(); Other other = Init<Other>();
-        take(other); take(child); take(1); take(true); take(*b);
+        take(other); takeChild(b); take(1); take(true); take(*b);
         takeRaw(other); takeRaw(1);
       }
     }`);
-    expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(Array(7).fill("vela.sem.argumentType"));
+    // `*b` is an object, never a value (compiler: "a Box object cannot be used as a value").
+    expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual([
+      ...Array(4).fill("vela.sem.argumentType"), "vela.sem.objectValue", ...Array(2).fill("vela.sem.argumentType"),
+    ]);
     expect(result.diagnostics.map((diagnostic) => diagnostic.message)).toContain("argument 1 of takeRaw expects Ptr<Box>, got I16");
-    expect(result.diagnostics[4]?.message).toBe("argument 1 of take expects Box, got Box class value");
-    expect(result.diagnostics[4]?.hint).toBe("pass an object reference, not a dereferenced class layout");
+    expect(result.diagnostics[4]?.message).toBe("a Box object cannot be used as a value; objects are used by reference");
+    expect(result.diagnostics[4]?.hint).toBe("use the reference itself, or copy fields with `*y = *x;`");
     expect(result.diagnostics[4]?.hint).not.toContain("Cast");
   });
 
@@ -148,6 +150,7 @@ describe("class-reference declarations", () => {
       class Box {
         I16 value;
         I16 Value() { ret value; }
+        U0 Touch() {}
       }
       Box global = null;
       U0 main() {
@@ -157,7 +160,7 @@ describe("class-reference declarations", () => {
         value += box[0].Value();
         value += (*refs).Value();
         value += refs[0].Value();
-        {*box, box[0], *refs, refs[0]}.Value();
+        {*box, box[0], *refs, refs[0]}.Touch();
       }
     }`);
     expect(result.diagnostics).toEqual([]);
@@ -186,20 +189,21 @@ describe("class-reference declarations", () => {
 
   it("resolves imported method and constructor private types without exporting their names", () => {
     const dependencies = {
-      helper: `module helper { class Hidden { I16 value; } }`,
-      api: `module api {
-        import pkg::{helper};
+      "pkg::helper": `module helper { [[visible]] class Hidden { I16 value; } }`,
+      "pkg::api": `module api {
+        import pkg::helper::{Hidden};
         alias Ref <- Hidden;
-        class Service {
-          Ref item;
+        [[visible]] class Service {
+          [[visible]] Ref item;
           OnAlloc(Ref p) { item = p; }
-          Ref Echo(Ref p) { ret p; }
+          [[visible]] Ref Echo(Ref p) { ret p; }
         }
-        Hidden Make() { ret Init<Hidden>(); }
+        [[visible]] Hidden Make() { ret Init<Hidden>(); }
       }`,
     };
+    // A public signature uses Hidden; the app reaches it without naming or importing it.
     const source = `module app {
-      import pkg::{api};
+      import pkg::api::{Service, Make};
       U0 main() { Service s = Init<Service>(p: Make()); s.Echo(Make()); s.item = Make(); }
     }`;
     expect(analyze(source, dependencies).diagnostics.filter((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error)).toEqual([]);
@@ -218,11 +222,12 @@ describe("class-reference declarations", () => {
 
   it("keeps same-named classes in separate imported modules nominally distinct", () => {
     const result = analyze(`module app {
-      import pkg::{left, right};
+      import pkg::left::{Make};
+      import pkg::right::{Take};
       U0 main() { Take(Make()); }
     }`, {
-      left: "module left { class Box {} Box Make() { ret Init<Box>(); } }",
-      right: "module right { class Box {} U0 Take(Box p) {} }",
+      "pkg::left": "module left { class Box {} [[visible]] Box Make() { ret Init<Box>(); } }",
+      "pkg::right": "module right { class Box {} [[visible]] U0 Take(Box p) {} }",
     });
     expect(result.diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.argumentType")).toHaveLength(1);
     expect(result.diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.unknownType")).toEqual([]);
@@ -244,7 +249,7 @@ describe("class-reference declarations", () => {
       U0 main() { take(global, &global); take(global, global); }
     }`);
     expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(["vela.sem.argumentType"]);
-    expect(result.symbols.find((symbol) => symbol.kind === "function" && symbol.name === "take")?.params?.map((param) => typeToString(param.type))).toEqual(["Ptr<Box>", "Ptr<Ptr<Box>>"]);
+    expect(result.symbols.find((symbol) => symbol.kind === "function" && symbol.name === "take")?.params?.map((param) => effectiveType(param.type))).toEqual(["Ptr<Box>", "Ptr<Ptr<Box>>"]);
   });
 
   it("compares override and skeleton signatures semantically while reporting source spelling", () => {
@@ -298,10 +303,11 @@ describe("class-reference declarations", () => {
         b = false;
       }
     }`);
+    // The compiler's wording: the Bool storage message names the Bool class, and `Box b = true` initialises.
     expect(result.diagnostics.map((diagnostic) => diagnostic.message)).toEqual([
-      "cannot initialise Ptr<Bool> from I16; use true, false, or a comparison",
-      "cannot assign I16 to Flag; use true, false, or a comparison",
-      "cannot assign Bool to Box",
+      "cannot initialise Bool from I16; use true, false, or a comparison",
+      "cannot assign I16 to Bool; use true, false, or a comparison",
+      "cannot initialise Box from Bool",
       "cannot assign Bool to Box",
     ]);
   });
@@ -356,7 +362,8 @@ describe("source-facing class-reference editor types", () => {
       expect(markdown(hover(index, uri, positionAt(source, needle, offset))?.contents)).toContain(expected);
     }
     const b = state.analysis.symbols.find((symbol) => symbol.kind === "local" && symbol.name === "b")!;
-    expect(typeToString(b.type)).toBe("Ptr<Box>");
+    expect(typeToString(b.type)).toBe("Box");
+    expect(effectiveType(b.type)).toBe("Ptr<Box>");
     expect(markdown(hover(index, uri, positionAt(source, "Holder h", 0))?.contents)).toContain("field Box item");
   });
 
@@ -367,22 +374,22 @@ describe("source-facing class-reference editor types", () => {
     const appUri = pathToFileURL(join(taskRoot, "app.vl")).toString();
     const apiUri = pathToFileURL(apiPath).toString();
     const api = `module api {
-      import lib::{helper};
-      class Service {
+      import lib::helper::{Hidden};
+      [[visible]] class Service {
         OnAlloc(Hidden p) {}
-        Hidden Echo(Hidden p) { ret null; }
+        [[visible]] Hidden Echo(Hidden p) { ret null; }
       }
-      Hidden Make() { ret Init<Hidden>(); }
+      [[visible]] Hidden Make() { ret Init<Hidden>(); }
     }`;
     const app = `module app {
-      import lib::{api};
+      import lib::api::{Service, Make};
       U0 main() { Service s = Init<Service>(p: Make()); s.Echo(Make()); }
     }`;
     const index = new WorkspaceIndex(resolve("."));
     index.configure([taskRoot], { projectRoot: taskRoot, requireMainDiagnostic: "off" });
     try {
       mkdirSync(lib);
-      writeFileSync(join(lib, "helper.vl"), "module helper { class Hidden {} }");
+      writeFileSync(join(lib, "helper.vl"), "module helper { [[visible]] class Hidden {} }");
       writeFileSync(apiPath, api);
       index.indexWorkspace();
       index.updateOpenDocument(appUri, app);
@@ -441,15 +448,17 @@ describe("source-facing class-reference editor types", () => {
   });
 
   it("does not offer casts as a substitute for Bool allocation or class references", () => {
+    // Bool is the prelude's class (a module's own `class Bool` is another class), so the
+    // mismatches come from Bool values and a dereferenced object, as before.
     const unsafe = `module app {
-      class Bool { OnAlloc(I8 value) {} }
-      alias B <- Bool;
-      Ptr<Bool> wrong() { ret true; }
+      class Box {}
+      alias B <- Box;
+      Ptr<Box> wrong() { ret true; }
       U0 take(B p) {}
       U0 main() { Bool b = true; take(false); take(*b); }
     }`;
     const { index, uri, state } = fixture(unsafe);
-    const diagnostics = index.lspDiagnostics(uri).filter((diagnostic) => ["vela.sem.argumentType", "vela.sem.incompatibleReturn"].includes(String(diagnostic.code)));
+    const diagnostics = index.lspDiagnostics(uri).filter((diagnostic) => ["vela.sem.argumentType", "vela.sem.incompatibleReturn", "vela.sem.objectValue"].includes(String(diagnostic.code)));
     expect(diagnostics).toHaveLength(3);
     expect(codeActions(index, state, diagnostics).filter((action) => action.title.startsWith("Cast expression"))).toEqual([]);
   });
@@ -462,15 +471,15 @@ describe("source-facing class-reference editor types", () => {
       class Hidden { I16 Wrong(I16 p) { ret p; } I16 Echo(I16 p) { ret p; } }
     }
     module app {
-      import lib::{api};
+      import lib::api::{Make};
       U0 main() { Make().Echo(Make()); }
     }`;
     const index = new WorkspaceIndex(resolve("."));
     index.configure([taskRoot], { projectRoot: taskRoot, requireMainDiagnostic: "off" });
     try {
       mkdirSync(lib);
-      writeFileSync(join(lib, "helper.vl"), "module helper { class Hidden { Hidden Echo(Hidden p) { ret p; } } }");
-      writeFileSync(join(lib, "api.vl"), "module api { import lib::{helper}; Hidden Make() { ret Init<Hidden>(); } }");
+      writeFileSync(join(lib, "helper.vl"), "module helper { [[visible]] class Hidden { [[visible]] Hidden Echo(Hidden p) { ret p; } } }");
+      writeFileSync(join(lib, "api.vl"), "module api { import lib::helper::{Hidden}; [[visible]] Hidden Make() { ret Init<Hidden>(); } }");
       index.indexWorkspace();
       const state = index.updateOpenDocument(appUri, app);
       expect(state.analysis.diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.argumentType" || diagnostic.code === "vela.sem.unknownType")).toEqual([]);

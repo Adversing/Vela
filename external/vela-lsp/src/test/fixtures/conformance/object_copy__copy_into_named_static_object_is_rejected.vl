@@ -1,0 +1,9 @@
+module app {
+
+    I16 main() {
+        Bool h = Init<Bool>(val: 3);
+        *true = *h;
+        ret 0;
+    }
+    
+}

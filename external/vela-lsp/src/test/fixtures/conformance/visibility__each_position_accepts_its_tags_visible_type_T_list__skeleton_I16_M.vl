@@ -1,0 +1,4 @@
+module app {
+[[visible]] type T { skeleton I16 M(); }
+I16 main() { ret 0; }
+}

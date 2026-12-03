@@ -1,0 +1,17 @@
+module app {
+
+    I16 log = 0;
+    class Base { OnFree { log = log + 1; } }
+    class Derived : Base { OnFree { log = log + 10; } }
+
+    I16 main() {
+        Derived none = null;
+        Free(none);
+        Free(true);
+        Bool other = false;
+        Free(other);
+        if (true == other) { ret 99; }
+        ret log;
+    }
+    
+}

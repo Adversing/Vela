@@ -1,0 +1,13 @@
+
+    module app {
+        import pkg::{
+            geo::{Area, Point},
+            other,
+            shapes::round::{Circle, Ellipse},
+        };
+        I16 main() {
+            Point p = Init<Point>(x0: 1);
+            ret Area() + other::Area() + Circle() + Ellipse() + p.x;
+        }
+    }
+    

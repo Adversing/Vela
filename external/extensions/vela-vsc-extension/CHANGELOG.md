@@ -17,3 +17,17 @@
   effect.
 - Functions and methods complete as call snippets with one placeholder per
   parameter; only the name is inserted when the parentheses already follow.
+- Modules are namespaces: nested modules, `a::b::C` paths in types and
+  expressions, and import trees (`import pkg::{geo::{Point}, shapes::*};`).
+  Hover, navigation, references and rename work on every path segment and
+  import element; renaming a file renames its module, and renaming a file's
+  top module asks to rename the file instead.
+- Visibility like the compiler: elements are private to their module unless
+  tagged `[[visible]]`; prelude names need no import; circular imports are
+  accepted.
+- Code actions: "Mark 'X' [[visible]] in module M", `geo.Area()` to
+  `geo::Area()`, automatic imports merged into existing trees, and sorting or
+  removing unused imports element by element.
+- Grammar scopes for path segments, import trees, tags, nested modules and the
+  `OnAlloc(...) : Parent(...)` initializer; snippets for element imports,
+  visible nested modules and parent initializers.

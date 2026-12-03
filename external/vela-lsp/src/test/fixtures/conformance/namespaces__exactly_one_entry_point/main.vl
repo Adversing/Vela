@@ -1,0 +1,4 @@
+
+    module a { I16 main() { ret 1; } }
+    module b { I16 main() { ret 2; } }
+    

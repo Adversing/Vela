@@ -1,0 +1,11 @@
+
+    module app {
+        class P { I16 x; }
+        I16 main() {
+            ASM() {
+                MOV R1, =P
+            }
+            ret 0;
+        }
+    }
+    

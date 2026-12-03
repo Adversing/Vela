@@ -1,5 +1,4 @@
 module app {
-    import stdlib::types::{bool};
     I16 value = 1;
     I16 Read(I16 value) {
         ret value;

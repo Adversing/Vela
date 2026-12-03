@@ -1,0 +1,10 @@
+module app {
+
+    class Base { I16 v; OnAlloc(I16 x) { v = x; } }
+    class Wrapper : Base { I16 extra; }
+    I16 main() {
+        Wrapper w = 5;
+        ret w.v * 10 + w.extra;
+    }
+    
+}

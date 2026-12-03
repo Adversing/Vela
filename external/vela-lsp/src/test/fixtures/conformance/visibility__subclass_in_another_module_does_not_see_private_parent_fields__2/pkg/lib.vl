@@ -1,0 +1,10 @@
+
+module lib {
+    [[visible]] class Base {
+        I16 secret;
+        [[visible]] I16 shared;
+        OnAlloc() { secret = 1; shared = 2; }
+        I16 Internal() { ret 3; }
+        [[visible]] I16 Public() { ret self.Internal() + secret; }
+    }
+}

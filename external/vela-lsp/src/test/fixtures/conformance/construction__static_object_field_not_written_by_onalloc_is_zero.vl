@@ -1,0 +1,9 @@
+module app {
+
+    class Point { I16 x; I16 y; OnAlloc(I16 a) { x = a; } }
+    [[static]] Point origin = Init<Point>(a: 3);
+    I16 main() {
+        ret origin.x * 10 + origin.y;
+    }
+    
+}

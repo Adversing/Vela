@@ -12,7 +12,6 @@ const cpuRoot = resolve(root, "..", "..", "..", "..", "CPU");
 type Position = { line: number; character: number };
 type Diagnostic = { severity?: number; message: string };
 type CompileResult = { ok: boolean; stdout?: string; stderr?: string; output?: string };
-const boolDeclaration = "import stdlib::types::{bool};";
 
 describe("packaged class-reference semantics", () => {
   it("serves source signatures and executes recursive fields, forward aliases and reference calls", async () => {
@@ -77,7 +76,7 @@ describe("packaged class-reference semantics", () => {
 
   it("resolves private imported constructor, field and method types without exposing the private alias", async () => {
     const source = `module app {
-      import lib::{api};
+      import lib::api::{Api, Make};
       I16 main() {
         Api api = Make();
         Api other = Init<Api>(value: api.Get());
@@ -89,19 +88,20 @@ describe("packaged class-reference semantics", () => {
     }`;
     await withProject(source, {
       "lib/hidden.vl": `module hidden {
-        class Item { I16 value; OnAlloc(I16 v) { value = v; } }
-        alias Private <- Item;
+        [[visible]] class Item { [[visible]] I16 value; OnAlloc(I16 v) { value = v; } }
       }`,
+      // Private is private to module api; it may appear in the public signatures of Api.
       "lib/api.vl": `module api {
-        import lib::{hidden};
-        class Api {
-          Private item;
+        import lib::hidden::{Item};
+        alias Private <- Item;
+        [[visible]] class Api {
+          [[visible]] Private item;
           OnAlloc(Private value) { item = value; }
-          Private Echo(Private value) { ret value; }
-          Private Get() { ret item; }
-          I16 Read() { ret item.value; }
+          [[visible]] Private Echo(Private value) { ret value; }
+          [[visible]] Private Get() { ret item; }
+          [[visible]] I16 Read() { ret item.value; }
         }
-        Api Make() { ret Init<Api>(value: Init<Item>(v: 41)); }
+        [[visible]] Api Make() { ret Init<Api>(value: Init<Item>(v: 41)); }
       }`,
     }, async (project) => {
       expect(await project.errors()).toEqual([]);
@@ -110,7 +110,7 @@ describe("packaged class-reference semantics", () => {
       });
       expect(help?.signatures[0]?.label).toBe("Private Api.Echo(Private value)");
       await project.expectRtlResult(42);
-      await project.replace("module app { import lib::{api}; Private leaked = null; I16 main() { ret 0; } }");
+      await project.replace("module app { import lib::api::{Api}; Private leaked = null; I16 main() { ret 0; } }");
       expect((await project.errors()).map((item) => item.message).join("\n")).toContain("unknown type 'Private'");
       const compile = await project.compile();
       expect(compile.ok).toBe(false);
@@ -120,7 +120,6 @@ describe("packaged class-reference semantics", () => {
 
   it("executes canonical Bool objects through bare class parameters", async () => {
     const source = `module app {
-      ${boolDeclaration}
       class Holder { Bool flag; OnAlloc(Bool p) { flag = p; } }
       Bool Echo(Bool p) { ret p; }
       I16 main() {
@@ -175,10 +174,10 @@ describe("packaged class-reference semantics", () => {
     ["nested pointer", "class Box {} U0 Take(Ptr<Ptr<Box>> p) {} I16 main() { Box value = null; Take(value); ret 0; }", "expects Ptr<Ptr<Box>>, got Box"],
     ["pointer alias provenance", "class Box {} alias P <- Ptr<Box>; U0 Take(Ptr<P> p) {} I16 main() { P value = null; Take(value); ret 0; }", "expects Ptr<P>, got P"],
     ["nominal identity", "class Box {} class Other {} U0 Take(Box p) {} I16 main() { Other value = null; Take(value); ret 0; }", "expects Box, got Other"],
-    ["Bool argument", `${boolDeclaration} U0 Take(Bool p) {} I16 main() { Take(1); ret 0; }`, "expects Bool, got I16"],
-    ["Bool return", `${boolDeclaration} Bool Bad() { ret 1; } I16 main() { ret 0; }`, "returns Bool, got I16"],
-    ["Bool assignment", `${boolDeclaration} I16 main() { Bool flag = true; flag = 1; ret 0; }`, "cannot assign I16 to Bool"],
-    ["Bool constructor", `${boolDeclaration} class Holder { OnAlloc(Bool p) {} } I16 main() { Holder h = Init<Holder>(p: 1); ret 0; }`, "expects Bool, got I16"],
+    ["Bool argument", `U0 Take(Bool p) {} I16 main() { Take(1); ret 0; }`, "expects Bool, got I16"],
+    ["Bool return", `Bool Bad() { ret 1; } I16 main() { ret 0; }`, "returns Bool, got I16"],
+    ["Bool assignment", `I16 main() { Bool flag = true; flag = 1; ret 0; }`, "cannot assign I16 to Bool"],
+    ["Bool constructor", `class Holder { OnAlloc(Bool p) {} } I16 main() { Holder h = Init<Holder>(p: 1); ret 0; }`, "expects Bool, got I16"],
   ])("rejects %s in both the packaged server and compiler", async (_name, body, expected) => {
     await withProject(`module app { ${body} }`, {}, async (project) => {
       const diagnostics = (await project.errors()).map((item) => item.message).join("\n");
@@ -193,7 +192,6 @@ describe("packaged class-reference semantics", () => {
 describe("packaged canonical static Bool objects", () => {
   it("resolves source-backed constants and executes object calls, returns, fields, short circuiting and Free", async () => {
     const source = `module app {
-      import stdlib::types::{bool};
       Bool Echo(Bool p) { ret p; }
       Bool Small(I16 n) { ret n < 2; }
       class Holder {
@@ -237,10 +235,10 @@ describe("packaged canonical static Bool objects", () => {
 
   it("keeps explicit heap Bool objects mutable while predicate results are shared static objects", async () => {
     const source = `module app {
-      import stdlib::types::{bool, int};
       I16 main() {
         Bool owned = Init<Bool>(val: 2);
-        owned.value = 3;
+        Ptr<I8> payload = Cast<Ptr<I8>>(owned);
+        payload[2] = 3;
         Int number = 0;
         Bool predicate = number.IsZero();
         Free(predicate);
@@ -259,8 +257,7 @@ describe("packaged canonical static Bool objects", () => {
 
   it("traps an indirect attempt to overwrite a shared static Bool", async () => {
     const source = `module app {
-      import stdlib::types::{bool};
-      U0 Overwrite(Bool p) { p.value = 0; }
+      U0 Overwrite(Bool p) { Ptr<I8> payload = Cast<Ptr<I8>>(p); payload[2] = 0; }
       I16 main() {
         Bool shared = true;
         Overwrite(shared);
@@ -275,11 +272,12 @@ describe("packaged canonical static Bool objects", () => {
 
   it.each([
     ["static binding", "true = false;"],
-    ["static payload", "true.value = 0;"],
+    ["static payload", "pinned.flag = false;"],
     ["static binding address", "Ptr<Ptr<Bool>> pointer = &true;"],
   ])("rejects writes to %s in both server and compiler", async (_name, statement) => {
     await withProject(`module app {
-      import stdlib::types::{bool};
+      class Holder { [[visible]] Bool flag; OnAlloc(Bool p) { flag = p; } }
+      [[static]] Holder pinned = Init<Holder>(p: true);
       I16 main() { ${statement} ret 0; }
     }`, {}, async (project) => {
       expect((await project.errors()).map((diagnostic) => diagnostic.message).join("\n")).toMatch(/static/i);

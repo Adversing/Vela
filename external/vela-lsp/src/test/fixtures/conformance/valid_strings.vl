@@ -1,5 +1,4 @@
 module app {
-    import stdlib::types::{string, bool};
     I16 main() {
         Ptr<U8> text = "hello";
         String s = Init<String>(p: text, length: 5);

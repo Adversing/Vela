@@ -18,8 +18,8 @@ describe("parser progress guards", () => {
     expect(parsed.diagnostics.some((diagnostic) => String(diagnostic.code).startsWith("vela.parse."))).toBe(true);
     expect(parsed.program.modules[0]?.imports[0]).toMatchObject({
       kind: "ImportDecl",
-      package: ["foo"],
-      modules: [],
+      tree: { segments: ["foo"] },
+      items: [],
     });
     expect(parsed.program.modules[0]?.body).toContainEqual(expect.objectContaining({ kind: "VarDecl", name: "recovered" }));
   }, REPRO_TIMEOUT_MS);
@@ -63,7 +63,7 @@ describe("parser progress guards", () => {
       "module app { import foo::{item} class Next {} I16 tail; }",
       "import-missing-semicolon.vl",
     );
-    expect(importWithoutSemicolon.program.modules[0]?.imports[0]?.modules).toEqual(["item"]);
+    expect(importWithoutSemicolon.program.modules[0]?.imports[0]?.items.map((item) => item.path)).toEqual([["foo", "item"]]);
     expect(importWithoutSemicolon.program.modules[0]?.body).toEqual([
       expect.objectContaining({ kind: "ClassDecl", name: "Next" }),
       expect.objectContaining({ kind: "VarDecl", name: "tail" }),

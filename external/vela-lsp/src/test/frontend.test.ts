@@ -372,7 +372,7 @@ describe("Vela parser", () => {
       }
     `);
     const module = parsed.program.modules[0]!;
-    expect(module.imports[0]?.package).toEqual(["stdlib", "types"]);
+    expect(module.imports[0]?.items[0]?.path).toEqual(["stdlib", "types", "int"]);
     expect(module.body.some((node) => node.kind === "ClassDecl")).toBe(true);
     expect(parsed.diagnostics).toEqual([]);
   });
@@ -454,7 +454,7 @@ describe("Vela parser", () => {
     expect(parsed.diagnostics).toEqual([]);
     const [module] = parsed.program.modules;
     expect(module?.imports).toHaveLength(2);
-    expect(module?.imports[1]?.wildcard).toBe(true);
+    expect(module?.imports[1]?.items[0]?.glob).toBe(true);
 
     const alias = module?.body.find((node) => node.kind === "AliasDecl") as any;
     expect(alias?.targetType.kind).toBe("PtrType");
@@ -639,7 +639,7 @@ describe("Vela parser", () => {
   it("accepts reserved literal spelling in module and import module positions", () => {
     const parsed = parseText("module null { alias NULL <- Ptr<U0>; } module app { import stdlib::types::{null}; }");
     expect(parsed.program.modules.map((module) => module.name)).toEqual(["null", "app"]);
-    expect(parsed.program.modules[1]?.imports[0]?.modules).toEqual(["null"]);
+    expect(parsed.program.modules[1]?.imports[0]?.items.map((item) => item.path.at(-1))).toEqual(["null"]);
     expect(parsed.diagnostics).toEqual([]);
   });
 
@@ -764,50 +764,60 @@ describe("Workspace index and LSP features", () => {
   });
 
   it("adds stdlib auto-import completion edits only when the import is missing", () => {
-    const missingImport = `module app {
+    // Int is a prelude name and needs no import (§3.5); a stdlib element such as Clamp does.
+    const prelude = workspaceFixtureIndex(`module app {
     I16 main() {
         In
+    }
+}`);
+    const preludeInt = completions(prelude.index, prelude.uri, positionAt(prelude.state.text, "In", "In".length)).find((item) => item.label === "Int");
+    expect(preludeInt).toBeDefined();
+    expect(preludeInt?.additionalTextEdits).toBeUndefined();
+
+    const missingImport = `module app {
+    I16 main() {
+        Cl
     }
 }`;
     const missing = workspaceFixtureIndex(missingImport);
-    const missingInt = completions(missing.index, missing.uri, positionAt(missingImport, "In", "In".length)).find((item) => item.label === "Int");
-    expect(missingInt?.additionalTextEdits?.[0]?.newText).toBe("    import stdlib::types::{int};\n");
+    const missingClamp = completions(missing.index, missing.uri, positionAt(missingImport, "Cl", "Cl".length)).find((item) => item.label === "Clamp");
+    expect(missingClamp?.additionalTextEdits?.[0]?.newText).toBe("    import stdlib::math::{Clamp};\n");
 
     const samePackageImport = `module app {
-    import stdlib::types::{int};
+    import stdlib::math::{Abs};
 
     I16 main() {
-        Bo
+        Cl
     }
 }`;
     const samePackage = workspaceFixtureIndex(samePackageImport);
-    const samePackageBool = completions(samePackage.index, samePackage.uri, positionAt(samePackageImport, "Bo", "Bo".length)).find((item) => item.label === "Bool");
-    expect(samePackageBool?.additionalTextEdits?.[0]?.newText).toBe(", bool");
-    expect(applyEdit(samePackage.state.text, samePackageBool?.additionalTextEdits?.[0]!)).toContain("    import stdlib::types::{int, bool};");
+    const samePackageClamp = completions(samePackage.index, samePackage.uri, positionAt(samePackageImport, "Cl", "Cl".length)).find((item) => item.label === "Clamp");
+    expect(samePackageClamp?.additionalTextEdits).toHaveLength(1);
+    expect(applyEdit(samePackage.state.text, samePackageClamp?.additionalTextEdits?.[0]!)).toContain("    import stdlib::math::{Abs, Clamp};");
 
     const wildcardImport = `module app {
-    import stdlib::types::{*};
+    import stdlib::math::{*};
 
     I16 main() {
-        In
+        Cl
     }
 }`;
     const wildcard = workspaceFixtureIndex(wildcardImport);
-    const wildcardInt = completions(wildcard.index, wildcard.uri, positionAt(wildcardImport, "In", "In".length)).find((item) => item.label === "Int");
-    expect(wildcardInt).toBeDefined();
-    expect(wildcardInt?.additionalTextEdits).toBeUndefined();
+    const wildcardClamp = completions(wildcard.index, wildcard.uri, positionAt(wildcardImport, "Cl", "Cl".length)).find((item) => item.label === "Clamp");
+    expect(wildcardClamp).toBeDefined();
+    expect(wildcardClamp?.additionalTextEdits).toBeUndefined();
 
     const explicitImport = `module app {
-    import stdlib::types::{ int };
+    import stdlib::math::{ Clamp };
 
     I16 main() {
-        In
+        Cl
     }
 }`;
     const explicit = workspaceFixtureIndex(explicitImport);
-    const explicitInt = completions(explicit.index, explicit.uri, positionAt(explicitImport, "In", "In".length)).find((item) => item.label === "Int");
-    expect(explicitInt).toBeDefined();
-    expect(explicitInt?.additionalTextEdits).toBeUndefined();
+    const explicitClamp = completions(explicit.index, explicit.uri, positionAt(explicitImport, "Cl", "Cl".length)).find((item) => item.label === "Clamp");
+    expect(explicitClamp).toBeDefined();
+    expect(explicitClamp?.additionalTextEdits).toBeUndefined();
   });
 
   it("scopes local and field completion candidates to the current function and class", () => {
@@ -1049,14 +1059,14 @@ module second {
 
     try {
       mkdirSync(libRoot, { recursive: true });
-      writeFileSync(helperPath, "module helpers { I16 Helper() { ret 1; } }");
-      writeFileSync(appPath, "module app { import lib::{helpers}; I16 main() { ret Helper(); } }");
+      writeFileSync(helperPath, "module helpers { [[visible]] I16 Helper() { ret 1; } }");
+      writeFileSync(appPath, "module app { import lib::helpers::{Helper}; I16 main() { ret Helper(); } }");
       index.indexWorkspace();
       const appUri = pathToFileURL(appPath).toString();
       const helperUri = pathToFileURL(helperPath).toString();
       expect(index.lspDiagnostics(appUri).filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
 
-      index.updateOpenDocument(helperUri, "module helpers { I16 Renamed() { ret 1; } }");
+      index.updateOpenDocument(helperUri, "module helpers { [[visible]] I16 Renamed() { ret 1; } }");
       expect(index.lspDiagnostics(appUri).some((diagnostic) =>
         diagnostic.code === "vela.sem.unknownIdentifier"
         && typeof diagnostic.message === "string"
@@ -1076,15 +1086,15 @@ module second {
 
     try {
       mkdirSync(libRoot, { recursive: true });
-      writeFileSync(helperPath, "module helpers { I16 Prelude() { ret 1; } I16 Helper() { ret 2; } }");
-      writeFileSync(appPath, "module app { import lib::{helpers}; I16 main() { ret Helper(); } }");
+      writeFileSync(helperPath, "module helpers { I16 Prelude() { ret 1; } [[visible]] I16 Helper() { ret 2; } }");
+      writeFileSync(appPath, "module app { import lib::helpers::{Helper}; I16 main() { ret Helper(); } }");
       index.indexWorkspace();
       const appUri = pathToFileURL(appPath).toString();
       const helperUri = pathToFileURL(helperPath).toString();
       const previousAppAnalysis = index.get(appUri)?.analysis;
       const previousHelperAnalysis = index.get(helperUri)?.analysis;
 
-      index.updateOpenDocument(helperUri, "module helpers { I16 Prelude() { I16 expanded = 1 + 2; ret expanded; } I16 Helper() { ret 2; } }");
+      index.updateOpenDocument(helperUri, "module helpers { I16 Prelude() { I16 expanded = 1 + 2; ret expanded; } [[visible]] I16 Helper() { ret 2; } }");
 
       expect(index.get(helperUri)?.analysis).not.toBe(previousHelperAnalysis);
       expect(index.get(appUri)?.analysis).toBe(previousAppAnalysis);
@@ -1108,9 +1118,9 @@ module second {
 
     try {
       mkdirSync(libRoot, { recursive: true });
-      writeFileSync(basePath, "module base { I16 Base(I16 value) { ret value; } }");
-      writeFileSync(middlePath, "module middle { import lib::{base}; I16 Middle() { ret Base(1); } }");
-      writeFileSync(appPath, "module app { import lib::{middle}; I16 main() { ret Middle(); } }");
+      writeFileSync(basePath, "module base { [[visible]] I16 Base(I16 value) { ret value; } }");
+      writeFileSync(middlePath, "module middle { import lib::base::{Base}; [[visible]] I16 Middle() { ret Base(1); } }");
+      writeFileSync(appPath, "module app { import lib::middle::{Middle}; I16 main() { ret Middle(); } }");
       index.indexWorkspace();
       const baseUri = pathToFileURL(basePath).toString();
       const middleUri = pathToFileURL(middlePath).toString();
@@ -1118,7 +1128,7 @@ module second {
       const previousMiddleAnalysis = index.get(middleUri)?.analysis;
       const previousAppAnalysis = index.get(appUri)?.analysis;
 
-      index.updateOpenDocument(baseUri, "module base { I16 Base(Ptr<U0> value) { ret 0; } }");
+      index.updateOpenDocument(baseUri, "module base { [[visible]] I16 Base(Ptr<U0> value) { ret 0; } }");
 
       expect(index.get(middleUri)?.analysis).not.toBe(previousMiddleAnalysis);
       expect(index.get(appUri)?.analysis).toBe(previousAppAnalysis);
@@ -1139,9 +1149,9 @@ module second {
 
     try {
       mkdirSync(libRoot, { recursive: true });
-      writeFileSync(helperPath, "module helpers { I16 Helper() { ret 1; } }");
-      writeFileSync(otherPath, "module other { I16 Other() { ret 2; } }");
-      writeFileSync(appPath, "module app { import lib::{helpers}; I16 main() { ret Helper(); } }");
+      writeFileSync(helperPath, "module helpers { [[visible]] I16 Helper() { ret 1; } }");
+      writeFileSync(otherPath, "module other { [[visible]] I16 Other() { ret 2; } }");
+      writeFileSync(appPath, "module app { import lib::helpers::{Helper}; I16 main() { ret Helper(); } }");
       index.indexWorkspace();
 
       const appUri = pathToFileURL(appPath).toString();
@@ -1151,14 +1161,15 @@ module second {
       expect(internals.importedPathToUris.get(dependencyKey(helperPath))?.has(appUri)).toBe(true);
       expect(internals.importedPathToUris.get(dependencyKey(otherPath))?.has(appUri)).not.toBe(true);
 
-      index.updateOpenDocument(appUri, "module app { import lib::{other}; I16 main() { ret Other(); } }");
+      index.updateOpenDocument(appUri, "module app { import lib::other::{Other}; I16 main() { ret Other(); } }");
       expect(index.lspDiagnostics(appUri).filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
       expect(internals.importedPathToUris.get(dependencyKey(helperPath))?.has(appUri)).not.toBe(true);
       expect(internals.importedPathToUris.get(dependencyKey(otherPath))?.has(appUri)).toBe(true);
 
       rmSync(otherPath, { force: true });
       index.removeFile(otherUri);
-      expect(index.lspDiagnostics(appUri).some((diagnostic) => diagnostic.code === "vela.import.unresolved")).toBe(true);
+      // The compiler: "folder 'lib' has no module or folder 'helpers'" on the import, then the unbound name.
+      expect(index.lspDiagnostics(appUri).some((diagnostic) => diagnostic.code === "vela.sem.unknownPathElement")).toBe(true);
       expect(index.lspDiagnostics(appUri).some((diagnostic) =>
         diagnostic.code === "vela.sem.unknownIdentifier"
         && typeof diagnostic.message === "string"
@@ -1218,8 +1229,8 @@ module second {
 
     try {
       mkdirSync(libRoot, { recursive: true });
-      writeFileSync(helperPath, "module helpers { I16 Helper() { ret 1; } }");
-      writeFileSync(appPath, "module app { import lib::{helpers}; I16 main() { ret Helper(); } }");
+      writeFileSync(helperPath, "module helpers { [[visible]] I16 Helper() { ret 1; } }");
+      writeFileSync(appPath, "module app { import lib::helpers::{Helper}; I16 main() { ret Helper(); } }");
       index.indexWorkspace();
       const appUri = pathToFileURL(appPath).toString();
       const helperUri = pathToFileURL(helperPath).toString();
@@ -1227,7 +1238,8 @@ module second {
 
       rmSync(helperPath, { force: true });
       index.removeFile(helperUri);
-      expect(index.lspDiagnostics(appUri).some((diagnostic) => diagnostic.code === "vela.import.unresolved")).toBe(true);
+      // The compiler: "folder 'lib' has no module or folder 'helpers'" on the import, then the unbound name.
+      expect(index.lspDiagnostics(appUri).some((diagnostic) => diagnostic.code === "vela.sem.unknownPathElement")).toBe(true);
       expect(index.lspDiagnostics(appUri).some((diagnostic) =>
         diagnostic.code === "vela.sem.unknownIdentifier"
         && typeof diagnostic.message === "string"
@@ -1247,8 +1259,8 @@ module second {
 
     try {
       mkdirSync(libRoot, { recursive: true });
-      writeFileSync(helperPath, "module helpers { I16 Helper() { ret 1; } }");
-      writeFileSync(appPath, "module app { import lib::{*}; I16 main() { ret Helper(); } }");
+      writeFileSync(helperPath, "module helpers { [[visible]] I16 Helper() { ret 1; } }");
+      writeFileSync(appPath, "module app { import lib::{*}; I16 main() { ret helpers::Helper(); } }");
       index.indexWorkspace();
       const appUri = pathToFileURL(appPath).toString();
       const helperUri = pathToFileURL(helperPath).toString();
@@ -1256,11 +1268,12 @@ module second {
 
       rmSync(helperPath, { force: true });
       index.removeFile(helperUri);
-      expect(index.lspDiagnostics(appUri).some((diagnostic) => diagnostic.code === "vela.import.unresolved")).toBe(true);
+      // `lib::{*}` bound the module name; the compiler: "undefined module or folder 'helpers'".
+      expect(index.lspDiagnostics(appUri).some((diagnostic) => diagnostic.code === "vela.sem.undefinedPath")).toBe(true);
       expect(index.lspDiagnostics(appUri).some((diagnostic) =>
-        diagnostic.code === "vela.sem.unknownIdentifier"
+        diagnostic.code === "vela.sem.undefinedPath"
         && typeof diagnostic.message === "string"
-        && diagnostic.message.includes("'Helper'"))).toBe(true);
+        && diagnostic.message.includes("'helpers'"))).toBe(true);
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -1309,7 +1322,9 @@ module second {
     }
   });
 
-  it("prefers the configured stdlib over a workspace stdlib folder for stdlib imports", () => {
+  // The compiler's `ModuleResolver` searches the project roots before the stdlib root, so a
+  // project's own `stdlib/types/int.vl` answers `stdlib::types::int` (§3.2).
+  it("resolves stdlib imports through the project roots before the configured stdlib, like the compiler", () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-stdlib-shadow-"));
     const workspaceStdlibModule = join(tempRoot, "stdlib", "types", "int.vl");
     const sourcePath = join(tempRoot, "app.vl");
@@ -1325,11 +1340,11 @@ module second {
 
       const imp = index.get(sourceUri)?.parse.program.modules[0]?.imports[0];
       expect(imp).toBeDefined();
-      const [resolved] = index.filesForImport(imp!);
+      const resolved = index.moduleFile(imp!.items[0]!.path, sourceUri);
 
-      expect(resolved?.path).toBe(resolve("..", "..", "stdlib", "types", "int.vl"));
-      expect(resolved?.path).not.toBe(workspaceStdlibModule);
-      expect(resolved?.defaultLibrary).toBe(true);
+      expect(resolved?.path).toBe(workspaceStdlibModule);
+      expect(resolved?.path).not.toBe(resolve("..", "..", "stdlib", "types", "int.vl"));
+      expect(resolved?.defaultLibrary).toBe(false);
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -1398,16 +1413,13 @@ module second {
     const appPath = join(tempRoot, "app.vl");
     try {
       mkdirSync(stdlibDir, { recursive: true });
-      writeFileSync(join(stdlibDir, "custom.vl"), "module custom { class CustomType {} }");
+      writeFileSync(join(stdlibDir, "custom.vl"), "module custom { [[visible]] class CustomType {} }");
       writeFileSync(appPath, "module app { I16 main() { ret 0; } }");
       const index = new WorkspaceIndex(resolve("."));
       index.configure([tempRoot], { stdlibPath: join(tempRoot, "sdk"), requireMainDiagnostic: "off" });
       index.indexWorkspace();
 
-      expect(index.stdlibImportForSymbol("CustomType")).toMatchObject({
-        package: ["stdlib", "types"],
-        modules: ["custom"],
-      });
+      expect(index.importableElements("CustomType", pathToFileURL(appPath).toString())).toEqual([["stdlib", "types", "custom"]]);
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -1442,7 +1454,8 @@ module second {
     expect(valueItems.some((item) => item.label === "initial" && item.insertText === "initial: $0")).toBe(false);
   });
 
-  it("uses only a directly declared OnAlloc and hides lifecycle hooks from ordinary members", () => {
+  // A class inherits its parent's effective OnAlloc (§3.6; compiler: "Init<Child> expects 1 argument, got 0").
+  it("inherits the parent's effective OnAlloc and hides lifecycle hooks from ordinary members", () => {
     const source = `module app {
     class Parent {
         OnAlloc(I16 inherited) {
@@ -1460,7 +1473,7 @@ module second {
     }
 
     I16 main() {
-        Child child = Init<Child>();
+        Child child = Init<Child>(inherited: 1);
         Free(child);
         ret child.Ping();
     }
@@ -1469,8 +1482,8 @@ module second {
     expect(state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
 
     const initItems = completions(index, uri, positionAt(source, "Init<Child>(", "Init<Child>(".length));
-    expect(initItems.map((item) => item.label)).not.toContain("inherited");
-    expect(signatureHelp(index, uri, positionAt(source, "Init<Child>(", "Init<Child>(".length))?.signatures[0]?.label).toBe("Ptr<Child> Init<Child>()");
+    expect(initItems.map((item) => item.label)).toContain("inherited");
+    expect(signatureHelp(index, uri, positionAt(source, "Init<Child>(", "Init<Child>(".length))?.signatures[0]?.label).toBe("Ptr<Child> Init<Child>(inherited: I16)");
 
     const memberLabels = completions(index, uri, positionAt(source, "child.Ping", "child.".length)).map((item) => item.label);
     expect(memberLabels).toContain("Ping");
@@ -1482,10 +1495,10 @@ module second {
     expect(onFree).toHaveLength(1);
     expect(onFree[0]?.to.name).toBe("OnFree");
 
-    const invalidSource = source.replace("Init<Child>()", "Init<Child>(inherited: 1)");
+    const invalidSource = source.replace("Init<Child>(inherited: 1)", "Init<Child>()");
     const invalid = fixtureIndex(invalidSource).state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1);
     expect(invalid.filter((diagnostic) => diagnostic.code === "vela.sem.arity")).toHaveLength(1);
-    expect(invalid.find((diagnostic) => diagnostic.code === "vela.sem.arity")?.message).toContain("expects 0 arguments, got 1");
+    expect(invalid.find((diagnostic) => diagnostic.code === "vela.sem.arity")?.message).toContain("expects 1 argument, got 0");
   });
 
   it("returns signature help for Init<T> and builtins", () => {
@@ -1860,14 +1873,20 @@ module second {
   });
 
   it("resolves all target methods for multi-dispatch navigation", () => {
+    // Multi-dispatch targets share an ancestor declaring the method (compiler: "multi-dispatch
+    // targets A and B have no common ancestor other than Storeable with a method 'Ping'").
     const source = `module app {
-    class A {
+    type Pinger {
+        skeleton U0 Ping();
+    }
+
+    class A : Pinger {
         U0 Ping() {
             ret;
         }
     }
 
-    class B {
+    class B : Pinger {
         U0 Ping() {
             ret;
         }
@@ -1885,8 +1904,8 @@ module second {
     const callPosition = positionAt(source, "{a, b}.Ping", "{a, b}.".length);
     const targetLines = definition(index, uri, callPosition).map((location) => location.range.start.line).sort((a, b) => a - b);
     const expectedLines = [
-      positionAt(source, "class A {\n        U0 Ping", "class A {\n        U0 ".length).line,
-      positionAt(source, "class B {\n        U0 Ping", "class B {\n        U0 ".length).line,
+      positionAt(source, "class A : Pinger {\n        U0 Ping", "class A : Pinger {\n        U0 ".length).line,
+      positionAt(source, "class B : Pinger {\n        U0 Ping", "class B : Pinger {\n        U0 ".length).line,
     ];
     expect(targetLines).toEqual(expectedLines);
 
@@ -1903,17 +1922,20 @@ module second {
     const referenceLines = references(index, uri, callPosition, true)
       .map((location) => location.range.start.line)
       .sort((a, b) => a - b);
-    expect(referenceLines).toEqual([...expectedLines, callPosition.line]);
+    // The skeleton both methods implement is the same method family.
+    const skeletonLine = positionAt(source, "skeleton U0 Ping").line;
+    expect(referenceLines).toEqual([skeletonLine, ...expectedLines, callPosition.line]);
     const highlightLines = highlights(index, uri, callPosition)
       .map((highlight) => highlight.range.start.line)
       .sort((a, b) => a - b);
-    expect(highlightLines).toEqual([...expectedLines, callPosition.line]);
+    expect(highlightLines).toEqual([skeletonLine, ...expectedLines, callPosition.line]);
     expect(highlights(index, uri, callPosition).filter((highlight) => highlight.range.start.line === callPosition.line)).toHaveLength(1);
     expect(prepareRename(index, uri, callPosition)).toBeNull();
     expect(rename(index, { textDocument: { uri }, position: callPosition, newName: "Pong" })).toEqual({});
     const pingMonikers = moniker(index, uri, callPosition).map((item) => item.identifier).sort();
     expect(pingMonikers).toHaveLength(2);
-    expect(pingMonikers).toEqual([expect.stringContaining("#A.method.Ping"), expect.stringContaining("#B.method.Ping")]);
+    // Symbol ids carry the full path of the method (`app::A.Ping`).
+    expect(pingMonikers).toEqual([expect.stringContaining("#app::A.Ping:method"), expect.stringContaining("#app::B.Ping:method")]);
     const pingHover = hover(index, uri, callPosition);
     expect((pingHover?.contents as { value?: string } | undefined)?.value).toContain("A.Ping");
     expect((pingHover?.contents as { value?: string } | undefined)?.value).toContain("B.Ping");
@@ -1951,7 +1973,8 @@ module second {
     }
 }`;
     const { index, uri, state } = fixtureIndex(source);
-    expect(state.analysis.diagnostics.some((diagnostic) => diagnostic.code === "vela.sem.flatAssemblyCollision")).toBe(true);
+    // Modules are namespaces (§3.5): two classes Box in two modules do not collide (compiler OK).
+    expect(state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
 
     const firstRead = positionAt(source, "I16 Read() {\n            ret 1", "I16 ".length);
     const secondRead = positionAt(source, "I16 Read() {\n            ret 2", "I16 ".length);
@@ -1969,13 +1992,13 @@ module second {
       const libDir = join(tempRoot, "lib");
       mkdirSync(libDir, { recursive: true });
       const boxSource = `module box {
-    class Box {
-        I16 value;
+    [[visible]] class Box {
+        [[visible]] I16 value;
 
         OnFree() {
         }
 
-        I16 Read() {
+        [[visible]] I16 Read() {
             ret value;
         }
     }
@@ -1997,7 +2020,7 @@ module second {
 }
 
 module app {
-    import lib::{box};
+    import lib::box::{Box};
 
     I16 main() {
         Box box;
@@ -2116,15 +2139,16 @@ module app {
     const { index, uri, state } = fixtureIndex(source);
     const [target] = definition(index, uri, positionAt(source, "int,"));
     expect(target?.uri).toBe("vela-stdlib:/types/int.vl");
-    const diagnostic = index.lspDiagnostics(state.uri).find((item) => item.code === "vela.import.unresolved");
-    expect(diagnostic?.message).toContain("missing");
+    // The compiler: "folder 'stdlib::types' has no module or folder 'missing'", on the segment.
+    const diagnostic = index.lspDiagnostics(state.uri).find((item) => item.code === "vela.sem.unknownPathElement");
+    expect(diagnostic?.message).toContain("folder 'stdlib::types' has no module or folder 'missing'");
     expect(source.slice(lspPositionToOffset(source, diagnostic!.range.start), lspPositionToOffset(source, diagnostic!.range.end))).toBe("missing");
     expect(diagnostic?.relatedInformation?.[0]?.message).toBe("import package path");
   });
 
   it("uses source docblocks for stdlib functions, generated accessors, and implicit Storeable methods", () => {
     const mathSource = `module app {
-    import stdlib::{math};
+    import stdlib::math::{Abs};
 
     I16 main() {
         ret Abs(-2);
@@ -2168,7 +2192,15 @@ module app {
     expect(getterDocs).toBeDefined();
     const intCompletions = completions(intIndex, intUri, positionAt(intSource, "i.GetValue", "i.".length));
     expect(documentationText(intCompletions.find((item) => item.label === "GetValue")?.documentation)).toContain(getterDocs!.split("\n")[0]);
-    const valueCompletion = intCompletions.find((item) => item.label === "value");
+    // `[[get, visible]]` publishes the getter only: the field stays private to stdlib::types::int.
+    expect(intCompletions.map((item) => item.label)).not.toContain("value");
+    // Inside its module, the field completes with the docblock it shares with its getter.
+    const intModulePath = resolve("..", "..", "stdlib", "types", "int.vl");
+    const intModuleSource = readFileSync(intModulePath, "utf8").replace("        OnAlloc(I16 val) {", "        I16 Probe(Int other) { ret other.value; }\n        OnAlloc(I16 val) {");
+    const intModuleUri = pathToFileURL(intModulePath).toString();
+    intIndex.updateOpenDocument(intModuleUri, intModuleSource);
+    const fieldCompletions = completions(intIndex, intModuleUri, positionAt(intModuleSource, "other.value", "other.".length));
+    const valueCompletion = fieldCompletions.find((item) => item.label === "value");
     expect(valueCompletion?.detail).toBe("field value: I16");
     expect(documentationText(valueCompletion?.documentation)).toContain(getterDocs!.split("\n")[0]);
   });
@@ -2202,24 +2234,27 @@ module app {
       const normalized = (symbol.documentation ?? "").replace(/\s+/gu, " ");
       expect(normalized.length, `${symbol.id} (${expectedName}) should have substantive stdlib docs`).toBeGreaterThan(20);
     };
-    const semanticType = (sourceType: string) => sourceType === "Bool" ? "Ptr<Bool>" : sourceType;
+    // Symbols carry their module's full path; class types print by name, like the compiler.
+    const modulePath = (module: string) => module === "math" ? "stdlib::math" : module === "storeable" ? "stdlib::core::storeable" : `stdlib::types::${module}`;
     const expectCallable = (moduleName: string, expected: ExpectedCallable, className?: string) => {
-      const symbol = findStdlibSymbol(moduleName, className ? "method" : "function", expected.name, className);
+      const symbol = findStdlibSymbol(modulePath(moduleName), className ? "method" : "function", expected.name, className);
       expect(symbol, `${className ? `${className}.` : ""}${expected.name}`).toBeDefined();
-      expect(typeToString(symbol!.returnType ?? symbol!.type)).toBe(semanticType(expected.returns));
-      expect(symbol!.params?.map((param) => `${typeToString(param.type)} ${param.name}`) ?? []).toEqual(
-        expected.params.map((param) => param.replace(/^Bool /u, "Ptr<Bool> ")),
-      );
+      expect(typeToString(symbol!.returnType ?? symbol!.type)).toBe(expected.returns);
+      expect(symbol!.params?.map((param) => `${typeToString(param.type)} ${param.name}`) ?? []).toEqual(expected.params);
       expectDocFor(symbol!, expected.name);
     };
     const expectImport = (name: string, packageSegments: string[], moduleName: string) => {
-      const imp = index.stdlibImportForSymbol(name);
-      expect(imp?.package, `${name} import package`).toEqual(packageSegments);
-      expect(imp?.modules, `${name} import modules`).toEqual([moduleName]);
+      expect(index.importableElements(name, uri), `${name} import module`).toContainEqual([...packageSegments, moduleName]);
       const completion = completions(index, uri, positionAt(source, "ret 0", "ret ".length)).find((item) => item.label === name);
       expect(completion, `${name} completion`).toBeDefined();
-      expect(completion?.additionalTextEdits, `${name} completion should add a missing import`).toBeDefined();
+      // Prelude names (the stdlib classes, `true`, `false`, `NULL`) resolve without an import (§3.5).
+      if (PRELUDE_NAMES.includes(name)) {
+        expect(completion?.additionalTextEdits, `${name} is a prelude name`).toBeUndefined();
+      } else {
+        expect(completion?.additionalTextEdits, `${name} completion should add a missing import`).toBeDefined();
+      }
     };
+    const PRELUDE_NAMES = ["Bool", "Int", "Char", "Float", "String", "Array", "Matrix", "NULL", "Storeable"];
     const mathFunctions: ExpectedCallable[] = [
       { name: "Abs", returns: "I16", params: ["I16 x"] },
       { name: "Min", returns: "I16", params: ["I16 a", "I16 b"] },
@@ -2431,7 +2466,7 @@ module app {
       expectImport(expected.name, ["stdlib"], "math");
     }
     for (const expected of classes) {
-      const classSymbol = findStdlibSymbol(expected.module, "class", expected.className);
+      const classSymbol = findStdlibSymbol(modulePath(expected.module), "class", expected.className);
       expect(classSymbol, expected.className).toBeDefined();
       expectDocFor(classSymbol!, expected.className);
       expectImport(expected.className, expected.module === "storeable" ? ["stdlib", "core"] : ["stdlib", "types"], expected.module);
@@ -2439,7 +2474,7 @@ module app {
         expectCallable(expected.module, method, expected.className);
       }
     }
-    const nullAlias = findStdlibSymbol("null", "alias", "NULL");
+    const nullAlias = findStdlibSymbol(modulePath("null"), "alias", "NULL");
     expect(nullAlias).toBeDefined();
     expect(typeToString(nullAlias!.type)).toBe("Ptr<U0>");
     expectDocFor(nullAlias!, "NULL");
@@ -2728,14 +2763,16 @@ module app {
       expect(workspaceModules.find((item) => item.label === "arith")?.commitCharacters).toEqual([",", "}"]);
 
       const stdlibPackages = completions(index, uri, positionAt(source, "types::{"));
-      expect(stdlibPackages.map((item) => item.label)).toEqual(expect.arrayContaining(["core", "types"]));
-      expect(stdlibPackages.map((item) => item.label)).not.toContain("math");
+      // A path continues through folders and modules alike (`stdlib::math::{Abs}`, §3.5).
+      expect(stdlibPackages.map((item) => item.label)).toEqual(expect.arrayContaining(["core", "types", "math"]));
+      expect(stdlibPackages.find((item) => item.label === "math")?.detail).toBe("Vela import module");
       expect(stdlibPackages.find((item) => item.label === "types")?.detail).toBe("Vela import package segment");
       expect(stdlibPackages.find((item) => item.label === "types")?.commitCharacters).toEqual([":"]);
 
       const stdlibModules = completions(index, uri, positionAt(source, "{math", 1));
-      expect(stdlibModules.map((item) => item.label)).toEqual(expect.arrayContaining(["*", "math"]));
-      expect(stdlibModules.map((item) => item.label)).not.toContain("types");
+      // An import tree item is a module or a folder that continues the tree (`stdlib::{types::{int}, math}`).
+      expect(stdlibModules.map((item) => item.label)).toEqual(expect.arrayContaining(["*", "math", "types"]));
+      expect(stdlibModules.find((item) => item.label === "types")?.detail).toBe("Vela import package segment");
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -2905,16 +2942,16 @@ module app {
       const libDir = join(tempRoot, "lib");
       mkdirSync(libDir, { recursive: true });
       writeFileSync(join(libDir, "helpers.vl"), `module helpers {
-    type Drawable {
+    [[visible]] type Drawable {
         skeleton U0 Draw();
     }
 
-    class Widget {
+    [[visible]] class Widget {
     }
 
-    I16 Seed = 3;
+    [[visible]] I16 Seed = 3;
 
-    I16 Double(I16 value) {
+    [[visible]] I16 Double(I16 value) {
         ret value + value;
     }
 }
@@ -2939,41 +2976,40 @@ module app {
 
       const doubleDiagnostic = diagnostics.find((diagnostic) => diagnostic.code === "vela.sem.unknownIdentifier" && typeof diagnostic.message === "string" && diagnostic.message.includes("'Double'"));
       expect(doubleDiagnostic).toBeDefined();
-      const doubleAction = codeActions(index, state, [doubleDiagnostic!]).find((item) => item.title === "Import 'Double' from lib::{helpers}");
+      const doubleAction = codeActions(index, state, [doubleDiagnostic!]).find((item) => item.title === "Import 'Double' from lib::helpers");
       expect(doubleAction?.diagnostics).toEqual([doubleDiagnostic]);
-      expect(applyEdit(state.text, doubleAction?.edit?.changes?.[state.uri]?.[0]!)).toContain("    import lib::{helpers};\n");
+      // An element is imported by name from its module (§3.5).
+      expect(applyEdit(state.text, doubleAction?.edit?.changes?.[state.uri]?.[0]!)).toContain("    import lib::helpers::{Double};\n");
 
       const widgetDiagnostic = diagnostics.find((diagnostic) => diagnostic.code === "vela.sem.unknownType" && typeof diagnostic.message === "string" && diagnostic.message.includes("'Widget'"));
       expect(widgetDiagnostic).toBeDefined();
-      const widgetAction = codeActions(index, state, [widgetDiagnostic!]).find((item) => item.title === "Import 'Widget' from lib::{helpers}");
-      expect(widgetAction?.edit?.changes?.[state.uri]?.[0]?.newText).toBe("    import lib::{helpers};\n");
+      const widgetAction = codeActions(index, state, [widgetDiagnostic!]).find((item) => item.title === "Import 'Widget' from lib::helpers");
+      expect(widgetAction?.edit?.changes?.[state.uri]?.[0]?.newText).toBe("    import lib::helpers::{Widget};\n");
 
       const seedDiagnostic = diagnostics.find((diagnostic) => diagnostic.code === "vela.sem.unknownIdentifier" && typeof diagnostic.message === "string" && diagnostic.message.includes("'Seed'"));
       expect(seedDiagnostic).toBeDefined();
-      const seedAction = codeActions(index, state, [seedDiagnostic!]).find((item) => item.title === "Import 'Seed' from lib::{helpers}");
-      expect(seedAction?.edit?.changes?.[state.uri]?.[0]?.newText).toBe("    import lib::{helpers};\n");
+      const seedAction = codeActions(index, state, [seedDiagnostic!]).find((item) => item.title === "Import 'Seed' from lib::helpers");
+      expect(seedAction?.edit?.changes?.[state.uri]?.[0]?.newText).toBe("    import lib::helpers::{Seed};\n");
 
       const parentDiagnostic = diagnostics.find((diagnostic) => diagnostic.code === "vela.sem.unknownParent" && typeof diagnostic.message === "string" && diagnostic.message.includes("'Drawable'"));
       expect(parentDiagnostic).toBeDefined();
-      const parentAction = codeActions(index, state, [parentDiagnostic!]).find((item) => item.title === "Import 'Drawable' from lib::{helpers}");
-      expect(parentAction?.edit?.changes?.[state.uri]?.[0]?.newText).toBe("    import lib::{helpers};\n");
+      const parentAction = codeActions(index, state, [parentDiagnostic!]).find((item) => item.title === "Import 'Drawable' from lib::helpers");
+      expect(parentAction?.edit?.changes?.[state.uri]?.[0]?.newText).toBe("    import lib::helpers::{Drawable};\n");
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 
-  it("suggests workspace imports only for symbols exported by the importable first module", () => {
+  it("suggests workspace imports only for [[visible]] elements of the file's module", () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-multi-import-"));
     try {
       const libDir = join(tempRoot, "lib");
       mkdirSync(libDir, { recursive: true });
-      writeFileSync(join(libDir, "multi.vl"), `module public {
-    I16 Visible() {
+      writeFileSync(join(libDir, "multi.vl"), `module multi {
+    [[visible]] I16 Visible() {
         ret 1;
     }
-}
 
-module private {
     I16 Hidden() {
         ret 2;
     }
@@ -2994,32 +3030,33 @@ module private {
       const diagnostic = index.lspDiagnostics(state.uri).find((item) => item.code === "vela.sem.unknownIdentifier" && typeof item.message === "string" && item.message.includes("'Hidden'"));
       expect(diagnostic).toBeDefined();
       const actions = codeActions(index, state, [diagnostic!]);
-      expect(actions.some((item) => item.title === "Import 'Hidden' from lib::{multi}")).toBe(false);
-      expect(index.workspaceImportsForSymbol("Visible", state.uri).map((imp) => imp.modules[0])).toContain("multi");
-      expect(index.workspaceImportsForSymbol("Hidden", state.uri)).toEqual([]);
+      expect(actions.some((item) => item.title === "Import 'Hidden' from lib::multi")).toBe(false);
+      expect(index.importableElements("Visible", state.uri)).toEqual([["lib", "multi"]]);
+      expect(index.importableElements("Hidden", state.uri)).toEqual([]);
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 
   it("merges missing imports into existing same-package import lists", () => {
+    // Bool is a prelude name (§3.5); an element of an already imported module is merged instead.
     const source = `module app {
-    import stdlib::types::{int};
+    import stdlib::math::{Abs};
 
     I16 main() {
-        Bool flag = null;
-        ret 0;
+        ret Clamp(Abs(1), 0, 2);
     }
 }`;
     const { index, state } = workspaceFixtureIndex(source);
-    const diagnostic = index.lspDiagnostics(state.uri).find((item) => item.code === "vela.sem.unknownType" && typeof item.message === "string" && item.message.includes("'Bool'"));
+    const diagnostic = index.lspDiagnostics(state.uri).find((item) => item.code === "vela.sem.unknownIdentifier" && typeof item.message === "string" && item.message.includes("'Clamp'"));
     expect(diagnostic).toBeDefined();
-    const action = codeActions(index, state, [diagnostic!]).find((item) => item.title === "Import 'Bool' from stdlib::types::{bool}");
+    const action = codeActions(index, state, [diagnostic!]).find((item) => item.title === "Import 'Clamp' from stdlib::math");
     const edit = action?.edit?.changes?.[state.uri]?.[0];
-    expect(edit?.newText).toBe(", bool");
+    // The import tree is rewritten with the element added (`import a::{x}` becomes `import a::{x, Y}`).
+    expect(edit?.newText).toBe("import stdlib::math::{Abs, Clamp};");
     const updated = applyEdit(state.text, edit!);
-    expect(updated).toContain("    import stdlib::types::{int, bool};");
-    expect(updated).not.toContain("import stdlib::types::{bool};");
+    expect(updated).toContain("    import stdlib::math::{Abs, Clamp};");
+    expect(updated).not.toContain("import stdlib::math::{Clamp};");
   });
 
   it("sorts imports without changing line indentation", () => {
@@ -3052,11 +3089,12 @@ module private {
   });
 
   it("removes unused explicit import modules", () => {
+    // An import binds the module name: `int` is used through `int::Int`, not by the prelude's `Int`.
     const source = `module app {
     import stdlib::types::{int, string};
 
     I16 main() {
-        Int value = null;
+        int::Int value = null;
         ret 0;
     }
 }`;
@@ -3067,7 +3105,7 @@ module private {
     const removeStringEdit = removeString?.edit?.changes?.[state.uri]?.[0];
     const withoutString = applyEdit(state.text, removeStringEdit!);
     expect(withoutString).toContain("    import stdlib::types::{int};");
-    expect(withoutString).toContain("Int value");
+    expect(withoutString).toContain("int::Int value");
     expect(codeActions(index, state, []).some((item) => item.title === "Remove unused import 'int'")).toBe(false);
 
     const onlyUnused = `module app {
@@ -3105,7 +3143,7 @@ module private {
     import stdlib::types::{*};
 
     I16 main() {
-        Int value = null;
+        int::Int value = null;
         ret value.GetValue();
     }
 }`;
@@ -3253,7 +3291,8 @@ module second {
     expect(diagnostics.some((diagnostic) => diagnostic.code === "vela.sem.unknownIdentifier" && typeof diagnostic.message === "string" && diagnostic.message.includes("method 'Leak'"))).toBe(true);
     expect(definition(index, uri, positionAt(source, "Leak();"))).toEqual([]);
     const [other] = prepareTypeHierarchy(index, uri, positionAt(source, "Other :"));
-    expect(supertypes(index, other!)).toEqual([]);
+    // Only the implicit root remains (§3.6: Storeable is the root of every class).
+    expect(supertypes(index, other!).map((item) => item.name)).toEqual(["Storeable"]);
     const [hiddenBase] = prepareTypeHierarchy(index, uri, positionAt(source, "HiddenBase {"));
     expect(subtypes(index, hiddenBase!).map((item) => item.name)).not.toContain("Other");
   });
@@ -3278,10 +3317,10 @@ module second {
       const libDir = join(tempRoot, "lib");
       mkdirSync(libDir, { recursive: true });
       const baseSource = `module base {
-    class Base {
+    [[visible]] class Base {
         I16 value;
 
-        I16 VisibleOnly() {
+        [[visible]] I16 VisibleOnly() {
             ret 2;
         }
     }
@@ -3290,7 +3329,7 @@ module second {
       const basePath = join(libDir, "base.vl");
       writeFileSync(basePath, baseSource);
       const source = `module app {
-    import lib::{base};
+    import lib::base::{Base};
 
     class Child : Base {
     }
@@ -3355,7 +3394,7 @@ module second {
       const libDir = join(tempRoot, "lib");
       mkdirSync(libDir, { recursive: true });
       const shapeSource = `module shape {
-    type Shape {
+    [[visible]] type Shape {
         skeleton U0 Draw();
     }
 }
@@ -3363,7 +3402,7 @@ module second {
       const shapePath = join(libDir, "shape.vl");
       writeFileSync(shapePath, shapeSource);
       const source = `module app {
-    import lib::{shape};
+    import lib::shape::{Shape};
 
     class Sprite : Shape {
         U0 Draw() {
@@ -3792,7 +3831,7 @@ module second {
     const appPath = join(tempRoot, "app.vl");
     const appUri = pathToFileURL(appPath).toString();
     const appSource = `module app {
-    import lib::{box};
+    import lib::box::{Box};
 
     I16 main() {
         Box box = Init<Box>();
@@ -3804,7 +3843,7 @@ module second {
     try {
       mkdirSync(libraryDir, { recursive: true });
       writeFileSync(boxPath, `module box {
-    class Box {
+    [[visible]] class Box {
         OnAlloc() {}
     }
 }`);
@@ -3831,14 +3870,14 @@ module second {
     const appUri = pathToFileURL(appPath).toString();
     const baseUri = pathToFileURL(basePath).toString();
     const baseSource = `module base {
-    class Base {
-        I16 Inherited() {
+    [[visible]] class Base {
+        [[visible]] I16 Inherited() {
             ret 7;
         }
     }
 }`;
     const appSource = `module app {
-    import lib::{child};
+    import lib::child::{Child, MakeBase};
 
     I16 main() {
         Child child = Init<Child>();
@@ -3850,13 +3889,13 @@ module second {
       mkdirSync(libraryDir, { recursive: true });
       writeFileSync(basePath, baseSource);
       writeFileSync(childPath, `module child {
-    import lib::{base};
+    import lib::base::{Base};
 
-    class Child : Base {
+    [[visible]] class Child : Base {
         OnAlloc() {}
     }
 
-    Base MakeBase() {
+    [[visible]] Base MakeBase() {
         Base base;
         ret base;
     }
@@ -3893,23 +3932,24 @@ module second {
     }
   });
 
-  it("detects flat namespace collisions across an a-to-b-to-c import closure", () => {
+  it("keeps same-named functions apart across an a-to-b-to-c import closure", () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-transitive-collision-"));
     const libraryDir = join(tempRoot, "lib");
     const bPath = join(libraryDir, "b.vl");
     const cPath = join(libraryDir, "c.vl");
     const appPath = join(tempRoot, "a.vl");
     const appUri = pathToFileURL(appPath).toString();
+    // Modules are namespaces (§3.5): b::collide and c::collide are different functions.
     const appSource = `module a {
-    import lib::{b};
+    import lib::{b::{collide}, c};
 
     I16 main() {
-        ret collide();
+        ret collide() + c::collide();
     }
 }
 
 module mirror {
-    import lib::{b};
+    import lib::b::{collide};
 
     I16 useCollision() {
         ret collide();
@@ -3917,8 +3957,8 @@ module mirror {
 }`;
     try {
       mkdirSync(libraryDir, { recursive: true });
-      writeFileSync(cPath, "module c { I16 collide() { ret 1; } }");
-      writeFileSync(bPath, "module b { import lib::{c}; I16 collide() { ret 2; } }");
+      writeFileSync(cPath, "module c { [[visible]] I16 collide() { ret 1; } }");
+      writeFileSync(bPath, "module b { import lib::{c}; [[visible]] I16 collide() { ret 2; } }");
       writeFileSync(appPath, appSource);
 
       const index = new WorkspaceIndex(resolve("."));
@@ -3926,9 +3966,12 @@ module mirror {
       const state = index.updateOpenDocument(appUri, appSource, 1);
       const codes = state.analysis.diagnostics.map((diagnostic) => diagnostic.code);
 
-      expect(codes.filter((code) => code === "vela.sem.includedTopLevelCollision")).toHaveLength(1);
-      expect(codes.filter((code) => code === "vela.sem.flatAssemblyCollision")).toHaveLength(1);
-      expect(codes).not.toContain("vela.sem.unknownIdentifier");
+      expect(state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
+      expect(codes).not.toContain("vela.sem.includedTopLevelCollision");
+      expect(codes).not.toContain("vela.sem.flatAssemblyCollision");
+      expect(definition(index, appUri, positionAt(appSource, "collide() +"))[0]?.uri).toBe(pathToFileURL(bPath).toString());
+      expect(definition(index, appUri, positionAt(appSource, "c::collide", "c::".length))[0]?.uri).toBe(pathToFileURL(cPath).toString());
+      expect(definition(index, appUri, positionAt(appSource, "ret collide();", "ret ".length))[0]?.uri).toBe(pathToFileURL(bPath).toString());
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -3940,7 +3983,7 @@ module mirror {
     const appPath = join(tempRoot, "app.vl");
     const appUri = pathToFileURL(appPath).toString();
     const appSource = `module app {
-    import lib::{b, d};
+    import lib::{b::{MakeB}, d::{MakeD}};
 
     I16 main() {
         ret MakeB().GetSize() + MakeD().GetSize();
@@ -3948,9 +3991,9 @@ module mirror {
 }`;
     try {
       mkdirSync(libraryDir, { recursive: true });
-      writeFileSync(join(libraryDir, "c.vl"), "module c { class Common { OnAlloc() {} } }");
-      writeFileSync(join(libraryDir, "b.vl"), "module b { import lib::{c}; Common MakeB() { Common value; ret value; } }");
-      writeFileSync(join(libraryDir, "d.vl"), "module d { import lib::{c}; Common MakeD() { Common value; ret value; } }");
+      writeFileSync(join(libraryDir, "c.vl"), "module c { [[visible]] class Common { OnAlloc() {} } }");
+      writeFileSync(join(libraryDir, "b.vl"), "module b { import lib::c::{Common}; [[visible]] Common MakeB() { Common value; ret value; } }");
+      writeFileSync(join(libraryDir, "d.vl"), "module d { import lib::c::{Common}; [[visible]] Common MakeD() { Common value; ret value; } }");
       writeFileSync(appPath, appSource);
 
       const index = new WorkspaceIndex(resolve("."));
@@ -3967,24 +4010,53 @@ module mirror {
     }
   });
 
-  it("reports circular imports explicitly", () => {
+  it("analyzes a module in an import cycle as the module its importers load", () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-cycle-self-"));
+    const pkgDir = join(tempRoot, "pkg");
+    const appPath = join(tempRoot, "main.vl");
+    const bPath = join(pkgDir, "b.vl");
+    const appSource = "module app { import pkg::{a, b}; I16 main() { a::A x = Init<a::A>(); ret b::Read(x); } }";
+    const bSource = "module b { import pkg::{a}; [[visible]] class B { [[visible]] I16 Value() { ret 1; } } [[visible]] I16 Read(a::A x) { B up = x; ret up.Value(); } }";
+    try {
+      mkdirSync(pkgDir, { recursive: true });
+      writeFileSync(join(pkgDir, "a.vl"), "module a { import pkg::{b}; [[visible]] class A : b::B { [[visible]] I16 Value() { ret 7; } } }");
+      writeFileSync(bPath, bSource);
+      writeFileSync(appPath, appSource);
+
+      const index = new WorkspaceIndex(resolve("."));
+      index.configure([tempRoot], { projectRoot: tempRoot, requireMainDiagnostic: "off" });
+      const appUri = pathToFileURL(appPath).toString();
+      const bUri = pathToFileURL(bPath).toString();
+      index.updateOpenDocument(appUri, appSource, 1);
+      index.updateOpenDocument(bUri, bSource, 1);
+      // a::A extends this very b::B, so the upcast in b is valid; the importer sees no error from b.
+      expect(index.diagnostics(bUri).filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
+      expect(index.diagnostics(appUri).filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts circular imports between modules", () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-import-cycle-"));
     const libraryDir = join(tempRoot, "lib");
     const appPath = join(libraryDir, "a.vl");
     const appUri = pathToFileURL(appPath).toString();
-    const appSource = "module a { import lib::{b}; I16 main() { ret FromB(); } }";
+    const bPath = join(libraryDir, "b.vl");
+    // Imports may form any cycle (§3.3); only cycles between declarations are errors.
+    const appSource = "module a { import lib::b::{FromB}; [[visible]] I16 One() { ret 1; } I16 main() { ret FromB(); } }";
     try {
       mkdirSync(libraryDir, { recursive: true });
       writeFileSync(appPath, appSource);
-      writeFileSync(join(libraryDir, "b.vl"), "module b { import lib::{a}; I16 FromB() { ret 1; } }");
+      writeFileSync(bPath, "module b { import lib::a::{One}; [[visible]] I16 FromB() { ret One(); } }");
 
       const index = new WorkspaceIndex(resolve("."));
       index.configure([tempRoot], { projectRoot: tempRoot, requireMainDiagnostic: "off" });
       const state = index.updateOpenDocument(appUri, appSource, 1);
-      const cycles = state.analysis.diagnostics.filter((diagnostic) => diagnostic.code === "vela.import.circular");
 
-      expect(cycles).toHaveLength(1);
-      expect(cycles[0]?.message).toContain("a -> b -> a");
+      expect(state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
+      expect(state.analysis.diagnostics.map((diagnostic) => diagnostic.code)).not.toContain("vela.import.circular");
+      expect(definition(index, appUri, positionAt(appSource, "FromB();"))[0]?.uri).toBe(pathToFileURL(bPath).toString());
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -3995,25 +4067,35 @@ module mirror {
     const libraryDir = join(tempRoot, "lib");
     const appPath = join(tempRoot, "app.vl");
     const appUri = pathToFileURL(appPath).toString();
-    const appSource = "module app { import lib::{duplicate}; I16 main() { ret same(); } }";
+    const duplicatePath = join(libraryDir, "duplicate.vl");
+    const duplicateUri = pathToFileURL(duplicatePath).toString();
+    const appSource = "module app { import lib::duplicate::{same}; I16 main() { ret same(); } }";
+    const duplicateSource = "module duplicate { [[visible]] I16 same() { ret 1; } [[visible]] I16 same() { ret 2; } }";
     try {
       mkdirSync(libraryDir, { recursive: true });
-      writeFileSync(join(libraryDir, "duplicate.vl"), "module duplicate { I16 same() { ret 1; } I16 same() { ret 2; } }");
+      writeFileSync(duplicatePath, duplicateSource);
       writeFileSync(appPath, appSource);
 
       const index = new WorkspaceIndex(resolve("."));
       index.configure([tempRoot], { projectRoot: tempRoot, requireMainDiagnostic: "off" });
       const state = index.updateOpenDocument(appUri, appSource, 1);
       const codes = state.analysis.diagnostics.map((diagnostic) => diagnostic.code);
+      // The compiler reports the collision in the declaring module, at the second declaration.
+      const duplicate = index.updateOpenDocument(duplicateUri, duplicateSource, 1);
+      const collisions = duplicate.analysis.diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.duplicateTopLevel");
 
-      expect(codes.filter((code) => code === "vela.sem.includedTopLevelCollision")).toHaveLength(1);
-      expect(codes.filter((code) => code === "vela.sem.flatAssemblyCollision")).toHaveLength(1);
+      expect(collisions).toHaveLength(1);
+      expect(collisions[0]?.message).toBe("duplicate top-level declaration 'same'");
+      expect(collisions[0]?.range.start.offset).toBe(duplicateSource.lastIndexOf("same"));
+      expect(codes).not.toContain("vela.sem.includedTopLevelCollision");
+      expect(codes).not.toContain("vela.sem.flatAssemblyCollision");
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 
-  it("diagnoses collisions with implicitly included Storeable declarations", () => {
+  it("accepts declarations that share a name with Storeable, its assembly labels or another module's declarations", () => {
+    // Modules are namespaces and labels carry the module path (§3.5), so the compiler accepts all four programs.
     const topLevelCollision = `module app {
     I16 Storeable() {
         ret 1;
@@ -4028,7 +4110,7 @@ module mirror {
     }
 }`;
     const topLevel = fixtureIndex(topLevelCollision);
-    expect(topLevel.state.analysis.diagnostics.map((diagnostic) => diagnostic.code)).toContain("vela.sem.includedTopLevelCollision");
+    expect(topLevel.state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
 
     const assemblyCollision = `module app {
     I16 Storeable_OnFree() {
@@ -4044,7 +4126,7 @@ module mirror {
     }
 }`;
     const assembly = fixtureIndex(assemblyCollision);
-    expect(assembly.state.analysis.diagnostics.map((diagnostic) => diagnostic.code)).toContain("vela.sem.flatAssemblyCollision");
+    expect(assembly.state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
 
     const crossModuleTopLevel = `module first {
     I16 helper() {
@@ -4062,7 +4144,7 @@ module second {
     }
 }`;
     const crossModule = fixtureIndex(crossModuleTopLevel);
-    expect(crossModule.state.analysis.diagnostics.map((diagnostic) => diagnostic.code)).toContain("vela.sem.includedTopLevelCollision");
+    expect(crossModule.state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
 
     const crossModuleAssembly = `module first {
     class Box {
@@ -4080,7 +4162,7 @@ module second {
     }
 }`;
     const crossModuleAsm = fixtureIndex(crossModuleAssembly);
-    expect(crossModuleAsm.state.analysis.diagnostics.map((diagnostic) => diagnostic.code)).toContain("vela.sem.flatAssemblyCollision");
+    expect(crossModuleAsm.state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
   });
 
   it("rejects rename edits that would collide in the target scope", () => {
@@ -4120,8 +4202,10 @@ module second {
     expect(state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
 
     const modulePosition = positionAt(source, "module app", "module ".length);
-    expect(prepareRename(index, uri, modulePosition)).toBeNull();
-    expect(rename(index, { textDocument: { uri }, position: modulePosition, newName: "renamed" })).toEqual({});
+    // PROMPT 3.7: a file's top module is refused with the reason (its name is the file's).
+    const refusal = "The module of a file has the name of the file: rename the file instead.";
+    expect(() => prepareRename(index, uri, modulePosition)).toThrow(refusal);
+    expect(() => rename(index, { textDocument: { uri }, position: modulePosition, newName: "renamed" })).toThrow(refusal);
     expect(rename(index, { textDocument: { uri }, position: positionAt(source, "helper() {"), newName: "main" })).toEqual({});
     expect(rename(index, { textDocument: { uri }, position: positionAt(source, "helper() {"), newName: "Box_Read" })).toEqual({});
     expect(rename(index, { textDocument: { uri }, position: positionAt(source, "helper() {"), newName: "Box_OnFree" })).toEqual({});
@@ -5208,22 +5292,22 @@ module second {
   });
 
   it("scopes missing-import quick fixes to the module containing the diagnostic", () => {
+    // Bool is a prelude name (§3.5), so the missing element is a stdlib::math function.
     const source = `module first {
-    import stdlib::types::{bool};
+    import stdlib::math::{Abs};
 }
 
 module second {
     I16 main() {
-        Bool flag = null;
-        ret 0;
+        ret Abs(-1);
     }
 }`;
     const { index, state } = workspaceFixtureIndex(source);
-    const diagnostic = index.lspDiagnostics(state.uri).find((item) => item.code === "vela.sem.unknownType" && typeof item.message === "string" && item.message.includes("'Bool'"));
+    const diagnostic = index.lspDiagnostics(state.uri).find((item) => item.code === "vela.sem.unknownIdentifier" && typeof item.message === "string" && item.message.includes("'Abs'"));
     expect(diagnostic).toBeDefined();
-    const action = codeActions(index, state, [diagnostic!]).find((item) => item.title === "Import 'Bool' from stdlib::types::{bool}");
+    const action = codeActions(index, state, [diagnostic!]).find((item) => item.title === "Import 'Abs' from stdlib::math");
     const updated = applyEdit(state.text, action?.edit?.changes?.[state.uri]?.[0]!);
-    expect(updated).toContain("module second {\n    import stdlib::types::{bool};\n    I16 main()");
+    expect(updated).toContain("module second {\n    import stdlib::math::{Abs};\n    I16 main()");
   });
 
   it("offers precise quick fixes for unsupported Print format arguments and Init argument names", () => {
@@ -5387,7 +5471,8 @@ module second {
       const action = codeActions(index, state, [primitiveMethod!]).find((item) => item.title === "Box primitive receiver as Int");
       expect(action?.diagnostics).toEqual([primitiveMethod]);
       const updated = applyEdits(state.text, action?.edit?.changes?.[state.uri] ?? []);
-      expect(updated).toContain("    import stdlib::types::{int};");
+      // Int is a prelude name (§3.5): boxing needs no import.
+      expect(updated).not.toContain("import ");
       expect(updated).toContain("ret Init<Int>(val: value).Abs();");
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
@@ -5697,7 +5782,24 @@ module second {
       },
       {
         name: "test_multi_dispatch_checks_method_arguments_allowed",
-        source: "module app { class A { OnAlloc() {} U0 M(I16 x) { ret; } } class B { OnAlloc() {} U0 M(I16 x) { ret; } } I16 main() { A a = Init<A>(); B b = Init<B>(); {a, b}.M(1); Free(a); Free(b); ret 0; } }",
+        source: "module app { type HasM { skeleton U0 M(I16 x); } class A : HasM { OnAlloc() {} U0 M(I16 x) { ret; } } class B : HasM { OnAlloc() {} U0 M(I16 x) { ret; } } I16 main() { A a = Init<A>(); B b = Init<B>(); {a, b}.M(1); Free(a); Free(b); ret 0; } }",
+      },
+      {
+        name: "test_user_class_named_storeable_shadows_the_prelude_name",
+        source: "module app { class Storeable { OnAlloc() {} } I16 main() { ret 0; } }",
+      },
+      {
+        // A whole program needs an entry function, so the global `main` lives in a nested module.
+        name: "test_global_named_main_is_not_the_entry_function",
+        source: "module app { module data { [[visible]] I16 main = 0; } I16 main() { ret data::main; } }",
+      },
+      {
+        name: "test_function_named_space_is_accepted",
+        source: "module app { I16 space() { ret 0; } I16 main() { ret 0; } }",
+      },
+      {
+        name: "test_function_like_a_mangled_method_is_a_distinct_entity",
+        source: "module app { I16 Box_Get() { ret 1; } class Box { OnAlloc() {} I16 Get() { ret 2; } } I16 main() { ret 0; } }",
       },
       {
         name: "test_asm_binding_global_allowed",
@@ -5772,26 +5874,6 @@ module second {
         name: "test_reserved_internal_top_level_prefix_rejected",
         code: "vela.sem.reservedName",
         source: "module app { I16 __malloc = 0; I16 main() { ret 0; } }",
-      },
-      {
-        name: "test_storeable_class_name_is_reserved_for_implicit_base",
-        code: "vela.sem.reservedStoreable",
-        source: "module app { class Storeable { OnAlloc() {} } I16 main() { ret 0; } }",
-      },
-      {
-        name: "test_global_main_label_conflicts_with_program_entry",
-        code: "vela.sem.flatAssemblyCollision",
-        source: "module app { I16 main = 0; }",
-      },
-      {
-        name: "test_space_label_conflicts_with_data_section",
-        code: "vela.sem.flatAssemblyCollision",
-        source: "module app { I16 space() { ret 0; } I16 main() { ret 0; } }",
-      },
-      {
-        name: "test_class_method_mangle_conflicting_with_function_label_rejected",
-        code: "vela.sem.flatAssemblyCollision",
-        source: "module app { I16 Box_Get() { ret 1; } class Box { OnAlloc() {} I16 Get() { ret 2; } } I16 main() { ret 0; } }",
       },
       {
         name: "test_duplicate_local_name_rejected",

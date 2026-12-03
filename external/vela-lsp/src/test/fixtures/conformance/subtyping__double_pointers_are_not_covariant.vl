@@ -1,0 +1,15 @@
+module app {
+
+    class Base {
+        I16 tag;
+        I16 Who() { ret 1; }
+    }
+    class Derived : Base {
+        I16 extra;
+        I16 Who() { ret 2; }
+    }
+
+    Derived global = null;
+    I16 main() { Ptr<Ptr<Derived>> dd = &global; Ptr<Ptr<Base>> bb = dd; ret 0; }
+    
+}

@@ -1,0 +1,19 @@
+module app {
+
+    class Mixed { U8 a; I16 b; U8 c; I16 d; }
+    I16 main() {
+        Mixed x = Init<Mixed>();
+        Mixed y = Init<Mixed>();
+        x.a = 200; x.b = -3; x.c = 7; x.d = 1234;
+        y.a = 1; y.b = 1; y.c = 1; y.d = 1;
+        *y = *x;
+        x.a = 0; x.b = 0; x.c = 0; x.d = 0;
+        I16 ok = 0;
+        if (y.a == 200) { ok = ok + 1; }
+        if (y.b == -3) { ok = ok + 10; }
+        if (y.c == 7) { ok = ok + 100; }
+        if (y.d == 1234) { ok = ok + 1000; }
+        ret ok;
+    }
+    
+}

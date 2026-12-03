@@ -1,0 +1,9 @@
+
+module other {
+    [[visible]] I16 Area() { ret 40; }
+    [[visible]] class Point {
+        [[visible]] I16 y;
+        OnAlloc(I16 y0) { y = y0; }
+        [[visible]] I16 Scale() { ret y * 3; }
+    }
+}

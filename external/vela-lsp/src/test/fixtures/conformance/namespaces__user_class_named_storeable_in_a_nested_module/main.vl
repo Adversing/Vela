@@ -1,0 +1,12 @@
+
+    module app {
+        module inner {
+            [[visible]] class Storeable { [[visible]] I16 x; OnAlloc() { x = 7; } }
+            [[visible]] class Leaf : Storeable { }
+        }
+        I16 main() {
+            inner::Leaf leaf = Init<inner::Leaf>();
+            ret leaf.x * 10 + leaf.GetSize();
+        }
+    }
+    

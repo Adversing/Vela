@@ -11,7 +11,7 @@ import { lspRoot, velaRoot } from "./conformance.js";
 // filtered on the range.
 const ALL_HINTS = { inlayHints: { parameterNames: true, inferredTypes: true, layout: true } };
 
-const header = "module app {\n    import stdlib::types::{int, bool, char, float, string, array, matrix};\n    import stdlib::{math};\n";
+const header = "module app {\n    import stdlib::types::{int, bool, char, float, string, array, matrix};\n    import stdlib::math::{Max};\n";
 const fn = (i: number) => `    I16 f${i}(I16 a) { Int boxed = a; I16 r = boxed.Abs() + Max(a, ${i}); Free(boxed); if (r > ${i} && a != 0) { ret r; } ret a; }\n`;
 const cls = (i: number) => `    class C${i} { I16 v; OnAlloc(I16 x) { v = x; } I16 Get(I16 a) { ret v + a; } }\n    class D${i} : C${i} { OnAlloc(I16 x) { v = x; } I16 Twice() { ret self.Get(1) + self.Get(2); } }\n    I16 use${i}() { D${i} d = Init<D${i}>(x: ${i}); I16 r = d.Twice() + d.Get(3); Free(d); ret r; }\n`;
 

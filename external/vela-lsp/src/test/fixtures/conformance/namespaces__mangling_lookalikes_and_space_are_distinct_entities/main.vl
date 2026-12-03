@@ -1,0 +1,16 @@
+
+    module app {
+        class P { I16 M() { ret 1; } }
+        I16 P_M() { ret 10; }
+        class A { I16 B_C() { ret 100; } }
+        class A_B { I16 C() { ret 1000; } }
+        I16 space = 3;
+        I16 space2() { ret space; }
+        I16 main() {
+            P p = Init<P>();
+            A a = Init<A>();
+            A_B ab = Init<A_B>();
+            ret p.M() + P_M() + a.B_C() + ab.C() + space2();
+        }
+    }
+    

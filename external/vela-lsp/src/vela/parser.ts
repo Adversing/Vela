@@ -4,6 +4,7 @@ import {
   AsmBindingNode,
   AsmBlockNode,
   AssignmentStmtNode,
+  BaseInitNode,
   BinaryExprNode,
   BlockStmtNode,
   CallExprNode,
@@ -21,6 +22,8 @@ import {
   IdentifierExprNode,
   IfStmtNode,
   ImportDeclNode,
+  ImportItemNode,
+  ImportTreeNode,
   IndexExprNode,
   InitExprNode,
   IntLiteralNode,
@@ -30,10 +33,12 @@ import {
   MissingTypeNode,
   ModuleDeclNode,
   MultiDispatchExprNode,
+  NamedArgumentNode,
   NamedTypeNode,
   NullLiteralNode,
   ParamDeclNode,
   ParseResult,
+  PathSegments,
   PrintStmtNode,
   ProgramNode,
   PtrTypeNode,
@@ -53,8 +58,16 @@ import {
   makeRange,
 } from "./model.js";
 
+interface ParsedTags {
+  tags: string[];
+  ranges: VelaRange[];
+}
+
+const NO_TAGS: ParsedTags = { tags: [], ranges: [] };
+
 const DECL_SYNC = new Set<TokenKind>([
   TokenKind.KwImport,
+  TokenKind.KwModule,
   TokenKind.KwAlias,
   TokenKind.KwClass,
   TokenKind.KwType,
@@ -110,25 +123,36 @@ export class Parser {
     const start = this.current().range.start;
     const modules: ModuleDeclNode[] = [];
     while (!this.at(TokenKind.Eof)) {
+      const documentation = this.documentationBefore(this.current().range.start.offset);
+      const moduleStart = this.pos;
+      const parsedTags = this.at(TokenKind.TagOpen) ? this.parseTags() : NO_TAGS;
       if (this.at(TokenKind.KwModule)) {
-        modules.push(this.parseModule());
+        modules.push(this.parseModule(parsedTags, documentation));
       } else {
+        this.pos = moduleStart;
         this.error(this.current(), "vela.parse.expectedModule", "expected 'module' declaration", "a Vela source file starts with module name { ... }");
+        const imports: ImportDeclNode[] = [];
         const body: DeclNode[] = [];
         while (!this.at(TokenKind.Eof)) {
-          const decl = this.parseTopLevelDecl();
-          if (decl) {
-            body.push(decl);
+          const before = this.pos;
+          if (this.at(TokenKind.KwImport)) {
+            imports.push(this.parseImport());
           } else {
-            this.advance();
+            const decl = this.parseTopLevelDecl();
+            if (decl) {
+              body.push(decl);
+            }
           }
+          this.ensureProgress(before);
         }
         modules.push({
           kind: "ModuleDecl",
           name: "<global>",
           nameRange: this.current().range,
-          imports: body.filter((node): node is ImportDeclNode => node.kind === "ImportDecl"),
-          body: body.filter((node) => node.kind !== "ImportDecl"),
+          imports,
+          body,
+          tags: [],
+          tagRanges: [],
           range: makeRange(this.uri, start, this.current().range.end),
         });
       }
@@ -207,6 +231,11 @@ export class Parser {
   }
 
   private error(token: Token, code: string, message: string, hint?: string): void {
+    // One error per token: what fails again at the token that just failed is a cascade of that error.
+    const previous = this.diagnostics.at(-1);
+    if (previous?.severity === DiagnosticSeverity.Error && previous.range.start.offset === token.range.start.offset && previous.range.uri === token.range.uri) {
+      return;
+    }
     this.diagnostics.push({
       code,
       message,
@@ -231,8 +260,17 @@ export class Parser {
     return labels[kind] ?? kind;
   }
 
+  /** Spelled like the compiler's `_token_label`: `KIND ('value')`, the value quoted as Python's repr quotes it. */
   private tokenLabel(token: Token): string {
-    return token.kind === TokenKind.Eof ? "end of file" : `${token.kind} ${JSON.stringify(token.lexeme)}`;
+    if (token.kind === TokenKind.Eof) {
+      return "end of file";
+    }
+    if (!token.value) {
+      return token.kind;
+    }
+    const quote = token.value.includes("'") && !token.value.includes('"') ? '"' : "'";
+    const escaped = token.value.replace(/\\/gu, "\\\\").replace(/\n/gu, "\\n").replace(/\r/gu, "\\r").replace(/\t/gu, "\\t").replaceAll(quote, `\\${quote}`);
+    return `${token.kind} (${quote}${escaped}${quote})`;
   }
 
   private expectedHint(kind: TokenKind, token: Token): string | undefined {
@@ -278,8 +316,7 @@ export class Parser {
     return node;
   }
 
-  private parseModule(): ModuleDeclNode {
-    const documentation = this.documentationBefore(this.current().range.start.offset);
+  private parseModule(parsedTags: ParsedTags = NO_TAGS, documentation?: string): ModuleDeclNode {
     const start = this.expect(TokenKind.KwModule);
     const nameToken = this.expectName("expected module name");
     this.expect(TokenKind.LBrace);
@@ -304,6 +341,8 @@ export class Parser {
       nameRange: nameToken.range,
       imports,
       body,
+      tags: parsedTags.tags,
+      tagRanges: parsedTags.ranges,
       range: combineRanges(start.range, end.range),
     }, documentation);
   }
@@ -311,63 +350,143 @@ export class Parser {
   private parseImport(): ImportDeclNode {
     const documentation = this.documentationBefore(this.current().range.start.offset);
     const start = this.expect(TokenKind.KwImport);
-    const packageSegments: string[] = [];
-    const packageRanges: VelaRange[] = [];
-    const first = this.expectName("expected import package segment");
-    packageSegments.push(first.value);
-    packageRanges.push(first.range);
-    this.expect(TokenKind.DoubleColon, "expected '::' in import path");
-    while (!this.at(TokenKind.LBrace, TokenKind.Semicolon, TokenKind.RBrace, TokenKind.Eof) && !this.isTopLevelDeclRecoveryStart()) {
-      const before = this.pos;
-      const segment = this.expectName("expected import package segment");
-      packageSegments.push(segment.value);
-      packageRanges.push(segment.range);
-      this.expect(TokenKind.DoubleColon, "expected '::' before import list");
-      this.ensureProgress(before);
-    }
-    const modules: string[] = [];
-    const moduleRanges: VelaRange[] = [];
-    let wildcard = false;
-    let end = this.peek(-1);
-    if (!this.consumeExpected(TokenKind.LBrace)) {
-      const semi = this.match(TokenKind.Semicolon);
-      end = semi ?? end;
-    } else {
-      if (this.match(TokenKind.Star)) {
-        wildcard = true;
-        modules.push("*");
-        end = this.peek(-1);
-        moduleRanges.push(end.range);
-      } else {
-        while (!this.at(TokenKind.RBrace, TokenKind.Eof) && !this.isTopLevelDeclRecoveryStart()) {
-          const moduleToken = this.expectName("expected imported module name");
-          modules.push(moduleToken.value);
-          moduleRanges.push(moduleToken.range);
-          end = moduleToken;
-          if (!this.match(TokenKind.Comma)) {
-            break;
-          }
-          end = this.peek(-1);
-        }
+    const items: ImportItemNode[] = [];
+    const errorsBefore = this.diagnostics.length;
+    const tree = this.parseImportTree([], [], items);
+    if (this.diagnostics.length > errorsBefore) {
+      // A malformed tree already has its error: skip only the rest of this import.
+      while (!this.at(TokenKind.Semicolon, TokenKind.RBrace, TokenKind.Eof) && !this.isTopLevelDeclRecoveryStart()) {
+        this.advance();
       }
-      const close = this.consumeExpected(TokenKind.RBrace);
-      end = close ?? end;
-      const semi = this.consumeExpected(TokenKind.Semicolon);
-      end = semi ?? end;
     }
+    let end = this.peek(-1);
+    const semi = this.diagnostics.length > errorsBefore ? this.match(TokenKind.Semicolon) : this.consumeExpected(TokenKind.Semicolon);
+    end = semi ?? end;
     return this.withDocumentation<ImportDeclNode>({
       kind: "ImportDecl",
-      package: packageSegments,
-      packageRanges,
-      modules,
-      moduleRanges,
-      wildcard,
+      tree,
+      items,
       range: combineRanges(start.range, end.range),
     }, documentation);
   }
 
+  /** import-tree: path | path::* | path::{ import-list }, under the path of the enclosing lists. */
+  private parseImportTree(prefix: string[], prefixRanges: VelaRange[], items: ImportItemNode[]): ImportTreeNode {
+    const tree: ImportTreeNode = { kind: "ImportTree", segments: [], segmentRanges: [], range: this.current().range };
+    const finish = (endRange: VelaRange): ImportTreeNode => {
+      tree.range = combineRanges(tree.segmentRanges[0] ?? endRange, endRange);
+      return tree;
+    };
+    while (true) {
+      // `import foo::` followed by `Widget value;`: the name starts the next declaration. An item on the
+      // line of its list's `{` or `,` is a segment, as the compiler reads it (`{geo Point;` misses a `}`).
+      const previous = this.peek(-1);
+      const listItem = (previous.kind === TokenKind.LBrace || previous.kind === TokenKind.Comma)
+        && previous.range.end.line === this.current().range.start.line;
+      const segment = !listItem && this.isTopLevelDeclRecoveryStart() ? undefined : this.matchPathSegment();
+      if (!segment) {
+        this.error(this.current(), "vela.parse.expectedImportSegment", "expected an import path segment", "write a folder, module or element name");
+        return finish(this.peek(-1).range);
+      }
+      tree.segments.push(segment.value);
+      tree.segmentRanges.push(segment.range);
+      const path = [...prefix, ...tree.segments];
+      const pathRanges = [...prefixRanges, ...tree.segmentRanges];
+      if (!this.match(TokenKind.DoubleColon)) {
+        items.push(importItem(path, pathRanges, false, segment.range, tree));
+        return finish(segment.range);
+      }
+      if (this.at(TokenKind.Star)) {
+        const star = this.advance();
+        tree.globRange = star.range;
+        items.push(importItem(path, pathRanges, true, star.range, tree));
+        return finish(star.range);
+      }
+      if (this.at(TokenKind.LBrace)) {
+        const close = this.parseImportList(tree, path, pathRanges, items);
+        return finish(close);
+      }
+    }
+  }
+
+  /** import-list: { import-item (, import-item)* ,? } with import-item: import-tree | *. Returns its end. */
+  private parseImportList(tree: ImportTreeNode, prefix: string[], prefixRanges: VelaRange[], items: ImportItemNode[]): VelaRange {
+    const open = this.expect(TokenKind.LBrace);
+    const list: ImportTreeNode[] = [];
+    tree.list = list;
+    do {
+      if (this.at(TokenKind.Star)) {
+        const star = this.advance();
+        const glob: ImportTreeNode = { kind: "ImportTree", segments: [], segmentRanges: [], globRange: star.range, range: star.range };
+        list.push(glob);
+        items.push(importItem(prefix, prefixRanges, true, star.range, glob));
+      } else if (this.atPathSegment()) {
+        list.push(this.parseImportTree(prefix, prefixRanges, items));
+      } else {
+        this.error(this.current(), "vela.parse.expectedImportSegment", "expected an import path segment", "write a folder, module or element name, or '*'");
+        break;
+      }
+    } while (this.match(TokenKind.Comma) && !this.at(TokenKind.RBrace));
+    let end = this.peek(-1).range;
+    if (this.at(TokenKind.RBrace)) {
+      end = this.advance().range;
+    } else {
+      this.error(this.current(), "vela.parse.expectedToken", `expected '}', got ${this.tokenLabel(this.current())}`, "close the import list with '}'");
+      // Keep the rest of the file: skip only what is left of this list.
+      while (!this.at(TokenKind.RBrace, TokenKind.Semicolon, TokenKind.Eof) && !this.isTopLevelDeclRecoveryStart()) {
+        this.advance();
+      }
+      if (this.at(TokenKind.RBrace)) {
+        end = this.advance().range;
+      }
+    }
+    tree.listRange = combineRanges(open.range, end);
+    return end;
+  }
+
+  private atPathSegment(): boolean {
+    return this.at(TokenKind.Identifier, TokenKind.NullLiteral);
+  }
+
+  /** At `::` followed by a path segment. */
+  private atPathSegmentAfterSeparator(): boolean {
+    return this.at(TokenKind.DoubleColon) && [TokenKind.Identifier, TokenKind.NullLiteral].includes(this.peek(1).kind);
+  }
+
+  /** A path segment: an identifier, or `null`, which is also the name of a stdlib module. */
+  private matchPathSegment(): Token | undefined {
+    return this.atPathSegment() ? this.advance() : undefined;
+  }
+
+  /** identifier (:: identifier)*, from `first` when the caller has consumed it. */
+  private parsePath(first?: Token): PathSegments & { name: string; range: VelaRange } {
+    const head = first ?? this.expect(TokenKind.Identifier, "expected a name");
+    const segments = [head.value];
+    const segmentRanges = [head.range];
+    while (this.at(TokenKind.DoubleColon)) {
+      const separator = this.current();
+      if (!this.atPathSegmentAfterSeparator()) {
+        // Like the compiler, the path ends before a `::` that no name follows: what comes next
+        // reports `::` as unexpected. The empty segment marks the path as incomplete for the checker.
+        segmentRanges.push(makeRange(this.uri, separator.range.start, separator.range.start));
+        segments.push("");
+        break;
+      }
+      this.advance();
+      const segment = this.advance();
+      segments.push(segment.value);
+      segmentRanges.push(segment.range);
+    }
+    return {
+      name: segments.join("::"),
+      segments,
+      segmentRanges,
+      range: combineRanges(head.range, segmentRanges[segmentRanges.length - 1]!),
+    };
+  }
+
   private isTopLevelDeclRecoveryStart(): boolean {
-    if (this.at(TokenKind.KwImport, TokenKind.KwAlias, TokenKind.KwClass, TokenKind.KwType, TokenKind.TagOpen)) {
+    if (this.at(TokenKind.KwImport, TokenKind.KwModule, TokenKind.KwAlias, TokenKind.KwClass, TokenKind.KwType, TokenKind.TagOpen)) {
       return true;
     }
     if (!this.isTypeStart()) {
@@ -379,32 +498,34 @@ export class Parser {
   private parseTopLevelDecl(): DeclNode | undefined {
     const documentation = this.documentationBefore(this.current().range.start.offset);
     try {
+      const parsedTags = this.at(TokenKind.TagOpen) ? this.parseTags() : NO_TAGS;
+      if (this.at(TokenKind.KwModule)) {
+        return this.parseModule(parsedTags, documentation);
+      }
+      let decl: DeclNode;
       if (this.at(TokenKind.KwAlias)) {
-        return this.withDocumentation(this.parseAlias(), documentation);
+        decl = this.parseAlias();
+      } else if (this.at(TokenKind.KwClass)) {
+        decl = this.parseClass();
+      } else if (this.at(TokenKind.KwType)) {
+        decl = this.parseTypeDecl();
+      } else if (this.isTypeStart()) {
+        decl = this.parseFuncOrVar();
+      } else {
+        this.error(this.current(), "vela.parse.unexpectedTopLevel", `unexpected token at module top level: ${this.tokenLabel(this.current())}`, "module bodies contain imports, nested modules, aliases, globals, functions, classes, and types");
+        this.synchronize(DECL_SYNC);
+        return undefined;
       }
-      if (this.at(TokenKind.KwClass)) {
-        return this.withDocumentation(this.parseClass(), documentation);
-      }
-      if (this.at(TokenKind.KwType)) {
-        return this.withDocumentation(this.parseTypeDecl(), documentation);
-      }
-      if (this.at(TokenKind.TagOpen)) {
-        const parsed = this.parseTags();
-        return this.withDocumentation(this.parseVarDeclWithTags(parsed.tags, parsed.ranges), documentation);
-      }
-      if (this.isTypeStart()) {
-        return this.withDocumentation(this.parseFuncOrVar(), documentation);
-      }
-      this.error(this.current(), "vela.parse.unexpectedTopLevel", `unexpected token at module top level: ${this.tokenLabel(this.current())}`, "module bodies contain imports, aliases, globals, functions, classes, and types");
-      this.synchronize(DECL_SYNC);
-      return undefined;
+      decl.tags = parsedTags.tags;
+      decl.tagRanges = parsedTags.ranges;
+      return this.withDocumentation(decl, documentation);
     } catch {
       this.synchronize(DECL_SYNC);
       return undefined;
     }
   }
 
-  private parseTags(): { tags: string[]; ranges: VelaRange[] } {
+  private parseTags(): ParsedTags {
     this.expect(TokenKind.TagOpen);
     const tags: string[] = [];
     const ranges: VelaRange[] = [];
@@ -431,28 +552,37 @@ export class Parser {
       name: name.value,
       nameRange: name.range,
       targetType,
+      tags: [],
+      tagRanges: [],
       range: combineRanges(start.range, end.range),
     };
+  }
+
+  /** `: Parent` of a class or `type`, as a path. */
+  private parseParent(message: string): { parent?: string; parentRange?: VelaRange; parentPath?: PathSegments } {
+    if (!this.match(TokenKind.Colon)) {
+      return {};
+    }
+    if (!this.at(TokenKind.Identifier)) {
+      this.expect(TokenKind.Identifier, message);
+      return {};
+    }
+    const path = this.parsePath();
+    return { parent: path.name, parentRange: path.range, parentPath: { segments: path.segments, segmentRanges: path.segmentRanges } };
   }
 
   private parseClass(): ClassDeclNode {
     const start = this.expect(TokenKind.KwClass);
     const name = this.expect(TokenKind.Identifier, "expected class name");
-    let parent: string | undefined;
-    let parentRange: VelaRange | undefined;
-    if (this.match(TokenKind.Colon)) {
-      const parentToken = this.expect(TokenKind.Identifier, "expected parent class or type name");
-      parent = parentToken.value;
-      parentRange = parentToken.range;
-    }
     const cls: ClassDeclNode = {
       kind: "ClassDecl",
       name: name.value,
       nameRange: name.range,
-      parent,
-      parentRange,
+      ...this.parseParent("expected parent class or type name"),
       fields: [],
       methods: [],
+      tags: [],
+      tagRanges: [],
       range: start.range,
     };
     if (!this.consumeExpected(TokenKind.LBrace)) {
@@ -471,26 +601,26 @@ export class Parser {
 
   private parseClassMember(cls: ClassDeclNode): void {
     const documentation = this.documentationBefore(this.current().range.start.offset);
-    const parsedTags = this.at(TokenKind.TagOpen) ? this.parseTags() : { tags: [], ranges: [] };
+    const parsedTags = this.at(TokenKind.TagOpen) ? this.parseTags() : NO_TAGS;
     if (this.at(TokenKind.KwOnAlloc)) {
       if (cls.onAlloc) {
         this.error(this.current(), "vela.parse.duplicateOnAlloc", `class '${cls.name}' has duplicate OnAlloc`, "a class can define OnAlloc only once");
       }
-      cls.onAlloc = this.withDocumentation(this.parseOnAlloc(), documentation);
+      cls.onAlloc = this.withDocumentation(withTags(this.parseOnAlloc(), parsedTags), documentation);
       return;
     }
     if (this.at(TokenKind.KwOnFree)) {
       if (cls.onFree) {
         this.error(this.current(), "vela.parse.duplicateOnFree", `class '${cls.name}' has duplicate OnFree`, "a class can define OnFree only once");
       }
-      cls.onFree = this.withDocumentation(this.parseOnFree(), documentation);
+      cls.onFree = this.withDocumentation(withTags(this.parseOnFree(), parsedTags), documentation);
       return;
     }
     if (this.isTypeStart()) {
       const ty = this.parseTypeExpr();
       const name = this.expect(TokenKind.Identifier, "expected field or method name");
       if (this.at(TokenKind.LParen)) {
-        cls.methods.push(this.withDocumentation(this.parseFunctionBody(ty, name), documentation));
+        cls.methods.push(this.withDocumentation(withTags(this.parseFunctionBody(ty, name), parsedTags), documentation));
       } else {
         let initializer: ExprNode | undefined;
         if (this.match(TokenKind.Assign)) {
@@ -510,7 +640,7 @@ export class Parser {
       }
       return;
     }
-    this.error(this.current(), "vela.parse.unexpectedClassMember", `unexpected token in class body: ${this.tokenLabel(this.current())}`, "class bodies contain fields, methods, OnAlloc, and OnFree");
+    this.error(this.current(), "vela.parse.unexpectedClassMember", `unexpected token in class body: ${pythonRepr(this.current().value)}`, "class bodies can contain fields, methods, OnAlloc, and OnFree");
     this.synchronize(STMT_SYNC);
   }
 
@@ -528,6 +658,7 @@ export class Parser {
         "OnAlloc declarations use OnAlloc(...) { ... }; write OnAlloc() for an empty initializer",
       );
     }
+    const baseInit = this.at(TokenKind.Colon) ? this.parseBaseInit() : undefined;
     const body = this.parseBlockBody();
     return {
       kind: "FunctionDecl",
@@ -538,7 +669,30 @@ export class Parser {
       body: body.body,
       bodyBlock: body,
       isSkeleton: false,
+      baseInit,
+      tags: [],
+      tagRanges: [],
       range: combineRanges(start.range, body.range),
+    };
+  }
+
+  /** `: Parent(name: value, ...)`, the arguments an OnAlloc passes to its parent's. */
+  private parseBaseInit(): BaseInitNode | undefined {
+    const colon = this.expect(TokenKind.Colon);
+    if (!this.at(TokenKind.Identifier)) {
+      this.expect(TokenKind.Identifier, "expected the parent class after ':'");
+      return undefined;
+    }
+    const path = this.parsePath();
+    const args = this.parseNamedArgs();
+    return {
+      kind: "BaseInit",
+      className: path.name,
+      classNameRange: path.range,
+      segments: path.segments,
+      segmentRanges: path.segmentRanges,
+      kwargs: args.kwargs,
+      range: combineRanges(colon.range, args.end.range),
     };
   }
 
@@ -570,6 +724,8 @@ export class Parser {
       body: body.body,
       bodyBlock: body,
       isSkeleton: false,
+      tags: [],
+      tagRanges: [],
       range: combineRanges(start.range, body.range),
     };
   }
@@ -577,44 +733,33 @@ export class Parser {
   private parseTypeDecl(): TypeDeclNode {
     const start = this.expect(TokenKind.KwType);
     const name = this.expect(TokenKind.Identifier, "expected type name");
-    let parent: string | undefined;
-    let parentRange: VelaRange | undefined;
-    if (this.match(TokenKind.Colon)) {
-      const parentToken = this.expect(TokenKind.Identifier, "expected parent type name");
-      parent = parentToken.value;
-      parentRange = parentToken.range;
-    }
-    const methods: FunctionDeclNode[] = [];
-    if (!this.consumeExpected(TokenKind.LBrace)) {
-      return {
-        kind: "TypeDecl",
-        name: name.value,
-        nameRange: name.range,
-        parent,
-        parentRange,
-        methods,
-        range: combineRanges(start.range, this.peek(-1).range),
-      };
-    }
-    while (!this.at(TokenKind.RBrace, TokenKind.Eof)) {
-      const before = this.pos;
-      methods.push(this.parseSkeletonMethod());
-      this.ensureProgress(before);
-    }
-    const end = this.expect(TokenKind.RBrace);
-    return {
+    const decl: TypeDeclNode = {
       kind: "TypeDecl",
       name: name.value,
       nameRange: name.range,
-      parent,
-      parentRange,
-      methods,
-      range: combineRanges(start.range, end.range),
+      ...this.parseParent("expected parent type name"),
+      methods: [],
+      tags: [],
+      tagRanges: [],
+      range: start.range,
     };
+    if (!this.consumeExpected(TokenKind.LBrace)) {
+      decl.range = combineRanges(start.range, this.peek(-1).range);
+      return decl;
+    }
+    while (!this.at(TokenKind.RBrace, TokenKind.Eof)) {
+      const before = this.pos;
+      decl.methods.push(this.parseSkeletonMethod());
+      this.ensureProgress(before);
+    }
+    const end = this.expect(TokenKind.RBrace);
+    decl.range = combineRanges(start.range, end.range);
+    return decl;
   }
 
   private parseSkeletonMethod(): FunctionDeclNode {
     const documentation = this.documentationBefore(this.current().range.start.offset);
+    const parsedTags = this.at(TokenKind.TagOpen) ? this.parseTags() : NO_TAGS;
     const skeletonToken = this.match(TokenKind.KwSkeleton);
     if (!skeletonToken) {
       this.error(
@@ -657,6 +802,8 @@ export class Parser {
       params,
       body: [],
       isSkeleton: true,
+      tags: parsedTags.tags,
+      tagRanges: parsedTags.ranges,
       range: combineRanges(startRange, end.range),
     }, documentation);
   }
@@ -697,26 +844,6 @@ export class Parser {
     };
   }
 
-  private parseVarDeclWithTags(tags: string[], tagRanges: VelaRange[]): VarDeclNode {
-    const ty = this.parseTypeExpr();
-    const name = this.expect(TokenKind.Identifier, "expected variable name");
-    let initializer: ExprNode | undefined;
-    if (this.match(TokenKind.Assign)) {
-      initializer = this.parseExpr();
-    }
-    const end = this.expect(TokenKind.Semicolon);
-    return {
-      kind: "VarDecl",
-      typeExpr: ty,
-      name: name.value,
-      nameRange: name.range,
-      initializer,
-      tags,
-      tagRanges,
-      range: combineRanges(ty.range, end.range),
-    };
-  }
-
   private parseFunctionBody(retType: TypeExprNode, nameToken: Token): FunctionDeclNode {
     this.expect(TokenKind.LParen);
     const params = this.parseParamList();
@@ -731,6 +858,8 @@ export class Parser {
         params,
         body: [],
         isSkeleton: true,
+        tags: [],
+        tagRanges: [],
         range: combineRanges(retType.range, end.range),
       };
     }
@@ -744,6 +873,8 @@ export class Parser {
       body: body.body,
       bodyBlock: body,
       isSkeleton: false,
+      tags: [],
+      tagRanges: [],
       range: combineRanges(retType.range, body.range),
     };
   }
@@ -801,9 +932,13 @@ export class Parser {
       [TokenKind.TyI16]: "I16",
       [TokenKind.TyF16]: "F16",
     };
-    if (this.at(TokenKind.Identifier) || primitiveNames[this.current().kind]) {
-      const token = this.advance();
-      return namedType(primitiveNames[token.kind] ?? token.value, token.range);
+    const primitive = primitiveNames[this.current().kind];
+    if (primitive) {
+      return namedType(primitive, this.advance().range);
+    }
+    if (this.at(TokenKind.Identifier) || (this.at(TokenKind.NullLiteral) && this.peek(1).kind === TokenKind.DoubleColon)) {
+      const path = this.parsePath(this.advance());
+      return { kind: "NamedType", name: path.name, nameRange: path.range, segments: path.segments, segmentRanges: path.segmentRanges, range: path.range };
     }
     this.error(this.current(), "vela.parse.expectedType", `expected type, got ${this.tokenLabel(this.current())}`, "use a primitive type, class name, alias, type declaration, or Ptr<T>");
     const token = this.advance();
@@ -848,7 +983,7 @@ export class Parser {
         this.error(
           culprit,
           "vela.parse.unexpectedBlockStatement",
-          "unexpected block statement",
+          `unexpected token in expression: ${this.tokenLabel(culprit)}`,
           "Vela uses braces for function, control-flow, ASM, and multi-dispatch bodies; standalone nested blocks are not supported by the compiler",
         );
         return {
@@ -1505,7 +1640,7 @@ export class Parser {
         range: token.range,
       } satisfies CharLiteralNode;
     }
-    if (this.at(TokenKind.NullLiteral)) {
+    if (this.at(TokenKind.NullLiteral) && this.peek(1).kind !== TokenKind.DoubleColon) {
       this.advance();
       return {
         kind: "NullLiteral",
@@ -1527,13 +1662,16 @@ export class Parser {
     if (this.at(TokenKind.BiCast)) {
       return this.parseCastExpr();
     }
-    if (this.at(TokenKind.Identifier)) {
-      const name = this.advance();
+    // An identifier or a path; `null` starts a path to the stdlib module of that name.
+    if (this.at(TokenKind.Identifier, TokenKind.NullLiteral)) {
+      const path = this.parsePath(this.advance());
       const id: IdentifierExprNode = {
         kind: "IdentifierExpr",
-        name: name.value,
-        nameRange: name.range,
-        range: name.range,
+        name: path.name,
+        nameRange: path.range,
+        segments: path.segments,
+        segmentRanges: path.segmentRanges,
+        range: path.range,
       };
       if (this.match(TokenKind.LParen)) {
         const args = this.parseArgList();
@@ -1560,12 +1698,31 @@ export class Parser {
   private parseInitExpr(): InitExprNode {
     const start = this.expect(TokenKind.BiInit);
     this.expect(TokenKind.Lt);
-    const className = this.expect(TokenKind.Identifier, "expected class name in Init<T>");
+    let className: PathSegments & { name: string; range: VelaRange };
+    if (this.at(TokenKind.Identifier)) {
+      className = this.parsePath();
+    } else {
+      const missing = this.expect(TokenKind.Identifier, "expected class name in Init<T>");
+      className = { name: missing.value, range: missing.range, segments: [missing.value], segmentRanges: [missing.range] };
+    }
     this.expect(TokenKind.Gt);
+    const args = this.parseNamedArgs();
+    return {
+      kind: "InitExpr",
+      className: className.name,
+      classNameRange: className.range,
+      classPath: { segments: className.segments, segmentRanges: className.segmentRanges },
+      kwargs: args.kwargs,
+      range: combineRanges(start.range, args.end.range),
+    };
+  }
+
+  /** `(name: value, ...)`: the arguments of Init<T> and of an OnAlloc parent initializer. */
+  private parseNamedArgs(): { kwargs: NamedArgumentNode[]; end: Token } {
     this.expect(TokenKind.LParen);
-    const kwargs: InitExprNode["kwargs"] = [];
+    const kwargs: NamedArgumentNode[] = [];
     while (!this.at(TokenKind.RParen, TokenKind.Eof)) {
-      const key = this.expect(TokenKind.Identifier, "expected Init<T> argument name");
+      const key = this.expect(TokenKind.Identifier, "expected argument name");
       this.expect(TokenKind.Colon);
       const value = this.parseExpr();
       kwargs.push({ name: key.value, nameRange: key.range, value });
@@ -1573,14 +1730,7 @@ export class Parser {
         break;
       }
     }
-    const end = this.expect(TokenKind.RParen);
-    return {
-      kind: "InitExpr",
-      className: className.value,
-      classNameRange: className.range,
-      kwargs,
-      range: combineRanges(start.range, end.range),
-    };
+    return { kwargs, end: this.expect(TokenKind.RParen) };
   }
 
   private parseMallocExpr(): MallocExprNode {
@@ -1712,8 +1862,34 @@ function namedType(name: string, range: VelaRange): NamedTypeNode {
     kind: "NamedType",
     name,
     nameRange: range,
+    segments: [name],
+    segmentRanges: [range],
     range,
   };
+}
+
+function importItem(path: string[], pathRanges: VelaRange[], glob: boolean, end: VelaRange, tree: ImportTreeNode): ImportItemNode {
+  return {
+    kind: "ImportItem",
+    path,
+    pathRanges,
+    glob,
+    tree,
+    range: combineRanges(tree.segmentRanges[0] ?? end, end),
+  };
+}
+
+function withTags(node: FunctionDeclNode, parsedTags: ParsedTags): FunctionDeclNode {
+  node.tags = parsedTags.tags;
+  node.tagRanges = parsedTags.ranges;
+  return node;
+}
+
+/** The spelling Python's `repr` gives a string: the compiler quotes source text this way in messages. */
+function pythonRepr(value: string): string {
+  const quote = value.includes("'") && !value.includes('"') ? '"' : "'";
+  const escaped = value.replaceAll("\\", "\\\\").replaceAll(quote, `\\${quote}`).replaceAll("\n", "\\n");
+  return `${quote}${escaped}${quote}`;
 }
 
 function missingExpr(range: VelaRange): MissingExprNode {

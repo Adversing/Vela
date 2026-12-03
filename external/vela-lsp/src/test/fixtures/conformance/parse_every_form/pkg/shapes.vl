@@ -1,0 +1,5 @@
+module shapes {
+    [[visible]] type Shape {
+        skeleton I16 Area();
+    }
+}

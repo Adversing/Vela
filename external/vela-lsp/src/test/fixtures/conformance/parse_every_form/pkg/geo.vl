@@ -1,0 +1,9 @@
+module geo {
+    [[visible]] I16 Origin = 0;
+    [[visible]] class Point {
+        [[visible]] I16 x;
+        [[visible]] I16 y;
+        OnAlloc(I16 x, I16 y) { self.x = x; self.y = y; }
+    }
+    [[visible]] Point MakePoint(I16 v) { ret Init<Point>(x: v, y: v); }
+}

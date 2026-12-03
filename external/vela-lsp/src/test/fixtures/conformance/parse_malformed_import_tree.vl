@@ -1,0 +1,4 @@
+module app {
+    import stdlib::math::{Abs Max};
+    I16 main() { ret 0; }
+}

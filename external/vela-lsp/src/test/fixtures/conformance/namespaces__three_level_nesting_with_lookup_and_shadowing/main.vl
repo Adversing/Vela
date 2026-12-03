@@ -1,0 +1,14 @@
+
+    module app {
+        import pkg::geo::{Area};
+        I16 depth = 1;
+        I16 Hidden() { ret 7; }
+        module middle {
+            I16 Hidden() { ret 20; }
+            [[visible]] module inner {
+                [[visible]] I16 Value() { ret Area() * 100 + depth * 10 + Hidden(); }
+            }
+        }
+        I16 main() { ret middle::inner::Value() + Hidden(); }
+    }
+    

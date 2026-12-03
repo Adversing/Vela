@@ -1,0 +1,4 @@
+module app {
+I16 F(I16 v) { I16 r = 0; ASM([[in]] R0 = v; [[out]] R0 = r;) { ADD R0, R0, V1 } ret r; }
+I16 main() { ret 0; }
+}

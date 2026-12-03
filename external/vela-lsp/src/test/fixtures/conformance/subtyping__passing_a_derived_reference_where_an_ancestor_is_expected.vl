@@ -1,0 +1,15 @@
+module app {
+
+    class Base {
+        I16 tag;
+        I16 Who() { ret 1; }
+    }
+    class Derived : Base {
+        I16 extra;
+        I16 Who() { ret 2; }
+    }
+
+    I16 F(Base p) { ret p.Who() * 10; }
+    I16 main() { Derived d = Init<Derived>(); I16 r = F(d) + F(Init<Base>()); Free(d); ret r; }
+    
+}

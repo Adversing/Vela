@@ -1,0 +1,26 @@
+module app {
+
+    class Base {
+        I16 tag;
+        I16 Who() { ret 1; }
+    }
+    class Derived : Base {
+        I16 extra;
+        I16 Who() { ret 2; }
+    }
+
+    Base Make() { ret Init<Derived>(); }
+    I16 main() {
+        Derived d = Init<Derived>();
+        Base b = Make();
+        Base same = null;
+        same = d;
+        I16 r = 0;
+        if (same == d) { r = r + 1; }
+        if (b != d) { r = r + 10; }
+        r = r + b.Who() * 100;
+        Free(b); Free(d);
+        ret r;
+    }
+    
+}

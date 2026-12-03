@@ -1,0 +1,12 @@
+
+    module app {
+        import pkg::{other};
+        I16 main() {
+            I16 result = 0;
+            ASM([[out]] R0 = result;) {
+                BL Area
+            }
+            ret result;
+        }
+    }
+    

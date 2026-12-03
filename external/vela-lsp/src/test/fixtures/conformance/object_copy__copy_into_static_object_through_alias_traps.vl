@@ -1,0 +1,10 @@
+module app {
+
+    I16 main() {
+        Bool h = Init<Bool>(val: 3);
+        Bool t = true;
+        *t = *h;
+        ret 1;
+    }
+    
+}

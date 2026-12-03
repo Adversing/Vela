@@ -1,0 +1,16 @@
+module app {
+
+    I16 log = 0;
+    class Base { OnFree { log = log + 1; } }
+    class Derived : Base { OnFree { log = log + 10; } }
+
+    I16 main() {
+        Derived x = Init<Derived>();
+        Ptr<U0> raw = Cast<Ptr<U0>>(x);
+        Free(raw);
+        Ptr<I16> words = Cast<Ptr<I16>>(Malloc(4));
+        Free(words);
+        ret log;
+    }
+    
+}

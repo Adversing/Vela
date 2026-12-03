@@ -4,18 +4,13 @@ import { Lexer } from "../vela/lexer.js";
 import type { AnalysisResult, VelaReference } from "../vela/model.js";
 import { parseVela } from "../vela/parser.js";
 import { analyzeVela } from "../vela/semantic.js";
-import { withBundledBooleanSource } from "./bundledBooleanSource.js";
+import { sourceEnvironment } from "./sourceEnvironment.js";
 
 function analyze(source: string): AnalysisResult {
   const uri = "file:///semantic-regression.vl";
   const lexed = new Lexer(source, uri).tokenize();
   const parsed = parseVela(source, uri, lexed.tokens, lexed.diagnostics);
-  return analyzeVela(parsed, withBundledBooleanSource({
-    resolveImport: () => [],
-    moduleUri: () => uri,
-    isDefaultLibraryUri: () => false,
-    requireMainDiagnostic: "off",
-  }));
+  return analyzeVela(parsed, sourceEnvironment());
 }
 
 function referenceKey(reference: VelaReference): string {
@@ -228,13 +223,13 @@ describe("semantic regressions", () => {
         && diagnostic.message === `undefined identifier '${name}'`), name).toHaveLength(1);
     }
     expect(arithmetic.map((diagnostic) => diagnostic.message)).toEqual([
-      "right operand of '+' must be numeric, got Ptr<Bool>",
-      "left operand of '+' must be numeric, got Ptr<Bool>",
+      "right operand of '+' must be numeric, got Bool",
+      "left operand of '+' must be numeric, got Bool",
     ]);
     expect(arithmetic.map((diagnostic) => source.slice(diagnostic.range.start.offset, diagnostic.range.end.offset))).toEqual(["true", "true"]);
     expect(comparisons.map((diagnostic) => diagnostic.message)).toEqual([
-      "right operand of '<' must be numeric, got Ptr<Bool>",
-      "left operand of '<' must be numeric, got Ptr<Bool>",
+      "right operand of '<' must be numeric, got Bool",
+      "left operand of '<' must be numeric, got Bool",
     ]);
     expect(comparisons.map((diagnostic) => source.slice(diagnostic.range.start.offset, diagnostic.range.end.offset))).toEqual(["true", "true"]);
     expect(modulo).toHaveLength(2);
@@ -283,9 +278,9 @@ describe("semantic regressions", () => {
     const tagDiagnostics = analysis.diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.unknownTag");
 
     expect(tagDiagnostics).toHaveLength(1);
-    // PROMPT 3.9: a Warning, not a Hint, so a mistyped tag is visible; still not an Error.
-    expect(tagDiagnostics[0]?.severity).toBe(DiagnosticSeverity.Warning);
-    expect(tagDiagnostics.some((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error)).toBe(false);
+    // language.md §14: the compiler rejects a tag outside the field tag table.
+    expect(tagDiagnostics[0]?.severity).toBe(DiagnosticSeverity.Error);
+    expect(tagDiagnostics[0]?.message).toBe("unknown tag 'mystery' on field 'value'");
   });
 
   it("S5 compiler edge alignment", () => {

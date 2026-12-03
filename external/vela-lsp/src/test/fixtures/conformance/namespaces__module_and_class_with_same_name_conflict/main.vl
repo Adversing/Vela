@@ -1,0 +1,7 @@
+
+    module app {
+        module thing { I16 F() { ret 1; } }
+        class thing { }
+        I16 main() { ret 0; }
+    }
+    

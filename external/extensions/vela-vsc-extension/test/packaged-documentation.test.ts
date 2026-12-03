@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -29,7 +29,9 @@ describe("packaged source-only documentation", () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "vela-package-docs-"));
     try {
       mkdirSync(join(tempRoot, "external", "vela-lsp"), { recursive: true });
-      mkdirSync(join(tempRoot, "stdlib"));
+      mkdirSync(join(tempRoot, "stdlib", "core"), { recursive: true });
+      // Every class implicitly extends Storeable, which the stdlib must provide.
+      copyFileSync(join(root, "stdlib", "core", "storeable.vl"), join(tempRoot, "stdlib", "core", "storeable.vl"));
       if (externalDocs === "contradictory") {
         mkdirSync(join(tempRoot, "docs"));
         writeFileSync(join(tempRoot, "docs", "stdlib.md"), [
@@ -43,12 +45,12 @@ describe("packaged source-only documentation", () => {
         "    /*@docs # Source heading",
         "        **Source only.** Formula $x^2$.",
         "    */",
-        "    I16 Documented() { ret 1; }",
-        "    I16 Undocumented() { ret 2; }",
-        "    class Box {",
+        "    [[visible]] I16 Documented() { ret 1; }",
+        "    [[visible]] I16 Undocumented() { ret 2; }",
+        "    [[visible]] class Box {",
         "        /*@docs Source getter documentation. */",
-        "        [[get]] I16 value;",
-        "        [[get]] I16 raw;",
+        "        [[get, visible]] I16 value;",
+        "        [[get, visible]] I16 raw;",
         "        OnAlloc() { value = 1; raw = 2; }",
         "    }",
         "}",
@@ -64,7 +66,7 @@ describe("packaged source-only documentation", () => {
 
       const source = [
         "module app {",
-        "    import stdlib::{math};",
+        "    import stdlib::math::{Box, Documented, Undocumented};",
         "    I16 main() {",
         "        Box box = Init<Box>();",
         "        Documented();",

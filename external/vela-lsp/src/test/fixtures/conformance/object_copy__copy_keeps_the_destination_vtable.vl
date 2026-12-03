@@ -1,0 +1,13 @@
+module app {
+
+    class Base { I16 v; I16 Who() { ret 1; } }
+    class Derived : Base { I16 Who() { ret 2; } }
+    I16 main() {
+        Base target = Cast<Base>(Init<Derived>());
+        Base source = Init<Base>();
+        source.v = 9;
+        *target = *source;
+        ret target.Who() * 10 + target.v;
+    }
+    
+}

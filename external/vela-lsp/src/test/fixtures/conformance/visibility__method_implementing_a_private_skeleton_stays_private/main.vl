@@ -1,0 +1,1 @@
+module app { import pkg::lib::{Locked}; I16 main() { Locked l = Init<Locked>(); ret l.Code(); } }

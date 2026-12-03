@@ -1,5 +1,4 @@
 module app {
-    import stdlib::types::{bool};
     I16 main() {
         if (true && *false) {
             ret 1;

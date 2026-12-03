@@ -1,0 +1,11 @@
+module app {
+
+    import stdlib::types::{int};
+    I16 main() {
+        Int n = 5;
+        I16 value = n.GetValue();
+        Free(n);
+        ret value;
+    }
+    
+}

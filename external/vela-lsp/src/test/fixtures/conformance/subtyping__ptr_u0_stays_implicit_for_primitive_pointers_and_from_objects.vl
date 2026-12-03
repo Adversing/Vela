@@ -1,0 +1,15 @@
+module app {
+
+    class A { I16 a; }
+    I16 main() {
+        Ptr<I16> words = Malloc(4);
+        words[0] = 5;
+        A x = Init<A>();
+        Ptr<U0> raw = x;
+        Ptr<U0> back = words;
+        I16 r = words[0];
+        Free(back); Free(x);
+        ret r;
+    }
+    
+}

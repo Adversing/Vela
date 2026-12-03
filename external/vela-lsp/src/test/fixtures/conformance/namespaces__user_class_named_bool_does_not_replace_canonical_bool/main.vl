@@ -1,0 +1,10 @@
+
+    module app {
+        class Bool { I16 v; OnAlloc() { v = 30; } }
+        I16 main() {
+            Bool mine = Init<Bool>();
+            if (2 > 1) { ret mine.v + 1; }
+            ret 0;
+        }
+    }
+    

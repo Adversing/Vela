@@ -1,0 +1,9 @@
+module app {
+
+    class Pair { I16 x; I16 y; OnAlloc(I16 a) { x = a; } }
+    I16 main() {
+        Pair p = Init<Pair>(a: 7);
+        ret p.x * 10 + p.y;
+    }
+    
+}

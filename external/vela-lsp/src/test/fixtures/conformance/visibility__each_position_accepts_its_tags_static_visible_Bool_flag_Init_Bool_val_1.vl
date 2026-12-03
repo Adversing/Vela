@@ -1,0 +1,4 @@
+module app {
+[[static, visible]] Bool flag = Init<Bool>(val: 1);
+I16 main() { ret 0; }
+}

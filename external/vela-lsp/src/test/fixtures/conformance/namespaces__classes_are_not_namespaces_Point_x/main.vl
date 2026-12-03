@@ -1,0 +1,6 @@
+
+    module app {
+        import pkg::geo::{Point};
+        I16 main() { ret Point::x; }
+    }
+    

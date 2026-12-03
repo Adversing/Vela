@@ -1,0 +1,13 @@
+module app {
+
+    class Box { I16 a; I16 b; }
+    I16 main() {
+        Ptr<U0> junk = Malloc(8);
+        Ptr<I16> words = Cast<Ptr<I16>>(junk);
+        words[0] = 77; words[1] = 88; words[2] = 99; words[3] = 11;
+        Free(junk);
+        Box x = Init<Box>();
+        ret x.a * 100 + x.b;
+    }
+    
+}

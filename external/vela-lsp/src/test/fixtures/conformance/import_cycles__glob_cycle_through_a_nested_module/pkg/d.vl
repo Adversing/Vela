@@ -1,0 +1,5 @@
+
+module d {
+    import pkg::c::inner::*;
+    [[visible]] I16 D(I16 n) { if (n == 0) { ret 100; } ret C(n - 1) + 10; }
+}

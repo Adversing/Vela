@@ -1,0 +1,11 @@
+
+module b {
+    import pkg::{a};
+    [[visible]] class B {
+        [[visible]] a::A other;
+        [[visible]] I16 w;
+        OnAlloc(I16 w0) { w = w0; }
+    }
+    [[visible]] B Make(I16 w0) { ret Init<B>(w0: w0); }
+    [[visible]] a::A Partner(B y) { ret y.other; }
+}

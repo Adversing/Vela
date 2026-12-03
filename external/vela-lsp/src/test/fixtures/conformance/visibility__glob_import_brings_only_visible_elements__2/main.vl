@@ -1,0 +1,1 @@
+module app { import pkg::lib::*; I16 main() { ret hidden; } }

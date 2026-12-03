@@ -1,0 +1,19 @@
+
+    module app {
+        I16 Seven() { ret 7; }
+        I16 main() {
+            I16 result = 0;
+            ASM([[out]] R0 = result;) {
+                MOV R3, V(Seven + 0)
+                MOV R0, V3
+                MOV R1, V2
+                ADD R0, R0, R1, LSL V2
+                ADD R0, R0, R1 LSL #1
+                ADD R0, R0, R1, ASR # VB1
+                MOV R4, V(5 + 2)
+                ADD R0, R0, R4
+            }
+            ret result;
+        }
+    }
+    

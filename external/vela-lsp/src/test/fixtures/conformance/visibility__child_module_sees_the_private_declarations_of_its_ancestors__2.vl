@@ -1,0 +1,12 @@
+
+    module app {
+        I16 secret = 5;
+        class Box { I16 value; }
+        module inner {
+            [[visible]] module deeper {
+                [[visible]] I16 Get() { Box b = Init<Box>(); b.value = 2; ret secret + app::secret + b.value; }
+            }
+        }
+        I16 main() { ret inner::deeper::Get(); }
+    }
+    

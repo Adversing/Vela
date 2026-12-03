@@ -1,0 +1,12 @@
+module app {
+
+    class A { I16 a; }
+    I16 main() {
+        A x = Init<A>();
+        A y = Init<A>();
+        x.a = 5;
+        *y = *x;
+        ret y.a;
+    }
+    
+}

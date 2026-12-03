@@ -1,0 +1,63 @@
+module polymorphism {
+    /*@docs
+    A type that represents a drawable object.
+    */
+    type Drawable {
+        skeleton U0 draw();
+        skeleton F16 GetArea();
+    }
+
+    class Circle : Drawable {
+        F16 radius;
+
+        OnAlloc(F16 r) {
+            radius = r;
+        }
+
+        U0 draw() {
+            Print(radius);
+            ret;
+        }
+
+        F16 GetArea() {
+            ret radius * radius * 3.14;
+        }
+    }
+
+    class Square : Drawable {
+        F16 side;
+
+        OnAlloc(F16 s) {
+            side = s;
+        }
+
+        U0 draw() {
+            Print(side);
+            ret;
+        }
+
+        /*@docs
+        Returns the area of the square, which is $s^2$.
+        */
+        F16 GetArea() {
+            ret side * side;
+        }
+    }
+
+    /*@docs
+    Adds the areas of two drawables. Each call runs the `GetArea` of the
+    object's own class, whichever class implements `Drawable`.
+    */
+    F16 TotalArea(Drawable a, Drawable b) {
+        ret a.GetArea() + b.GetArea();
+    }
+
+    I16 main() {
+        Drawable c = Init<Circle>(r: 5.0);
+        Drawable s = Init<Square>(s: 4.0);
+        Print(TotalArea(c, s));
+        Free(c);
+        Free(s);
+        ret 0;
+    }
+}

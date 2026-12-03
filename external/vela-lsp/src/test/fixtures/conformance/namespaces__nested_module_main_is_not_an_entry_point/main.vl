@@ -1,0 +1,3 @@
+
+    module app { module inner { I16 main() { ret 1; } } }
+    

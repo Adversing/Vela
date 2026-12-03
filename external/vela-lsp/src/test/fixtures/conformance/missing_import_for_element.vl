@@ -1,0 +1,5 @@
+module app {
+    I16 main() {
+        ret Clamp(7, 0, 5);
+    }
+}

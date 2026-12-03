@@ -1,0 +1,13 @@
+module app {
+    I16 total = 3;
+    Ptr<I16> slot = null;
+    I16 Add(I16 a, I16 b) { ret a + b; }
+    I16 main() {
+        Ptr<U0> raw = Malloc(4);
+        Ptr<I16> words = Cast<Ptr<I16>>(raw);
+        words[0] = Add(total, 4);
+        I16 result = words[0] * 2;
+        Free(raw);
+        ret result;
+    }
+}

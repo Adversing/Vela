@@ -1,0 +1,4 @@
+module app {
+[[static]] module inner {}
+I16 main() { ret 0; }
+}

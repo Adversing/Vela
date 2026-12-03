@@ -1,0 +1,17 @@
+
+    module app {
+        import pkg::{geo};
+        alias P <- geo::Point;
+        class Child : geo::Base { I16 c; }
+        I16 Read(Ptr<geo::Point> q) { ret q.x; }
+        I16 main() {
+            geo::Point p = Init<geo::Point>(x0: 6);
+            P same = p;
+            Ptr<U0> raw = Cast<Ptr<U0>>(p);
+            geo::Point back = Cast<geo::Point>(raw);
+            Child child = Init<Child>();
+            I16 size = Cast<I16>(SizeOf(geo::Point));
+            ret Read(back) * 1000 + same.Scale() * 10 + child.b + size + geo::count;
+        }
+    }
+    

@@ -23,10 +23,24 @@
     "body": "import ${1:pkg}::{${2:mod}};",
     "description": "Import a Vela module"
   },
+  "import elements": {
+    "prefix": "importel",
+    "body": "import ${1:pkg}::${2:mod}::{${3:Name}};",
+    "description": "Import elements of a Vela module"
+  },
   "import stdlib": {
     "prefix": "importstd",
-    "body": "import stdlib::types::{${1:int}};",
-    "description": "Import a standard library module"
+    "body": "import stdlib::${1:math}::{${2:Abs}};",
+    "description": "Import elements of a standard library module"
+  },
+  "nested module": {
+    "prefix": "modvisible",
+    "body": [
+      "[[visible]] module ${1:name} {",
+      "    $0",
+      "}"
+    ],
+    "description": "Create a nested module visible outside its parent"
   },
   "alias": {
     "prefix": "alias",
@@ -111,6 +125,15 @@
       "}"
     ],
     "description": "Create an OnAlloc lifecycle method"
+  },
+  "OnAlloc with parent initializer": {
+    "prefix": "onallocbase",
+    "body": [
+      "OnAlloc(${1:I16 value}) : ${2:Parent}(${3:value}: ${4:value}) {",
+      "    $0",
+      "}"
+    ],
+    "description": "Create an OnAlloc that initializes its parent class"
   },
   "OnFree": {
     "prefix": "onfree",

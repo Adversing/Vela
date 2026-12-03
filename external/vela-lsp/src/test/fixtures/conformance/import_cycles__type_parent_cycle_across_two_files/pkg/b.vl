@@ -1,0 +1,4 @@
+module b {
+    import pkg::{a};
+    [[visible]] type T : a::S { }
+}

@@ -1,0 +1,4 @@
+module app {
+[[get]] alias A <- I16;
+I16 main() { ret 0; }
+}

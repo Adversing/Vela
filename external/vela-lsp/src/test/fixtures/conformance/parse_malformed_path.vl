@@ -1,0 +1,5 @@
+module app {
+    I16 main() {
+        ret stdlib::math::;
+    }
+}

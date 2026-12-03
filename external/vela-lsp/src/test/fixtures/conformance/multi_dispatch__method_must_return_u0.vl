@@ -1,0 +1,7 @@
+module app {
+I16 log = 0;
+
+    class A { I16 Hit() { ret 1; } }
+    I16 main() { A x = Init<A>(); A y = Init<A>(); {x, y}.Hit(); ret 0; }
+    
+}

@@ -1,0 +1,1 @@
+module lib { [[visible]] module inner { [[visible]] I16 F() { ret 8; } } }

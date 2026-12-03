@@ -1,6 +1,6 @@
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { Buffer } from "node:buffer";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -9,7 +9,37 @@ import { resolvePythonRuntime } from "../src/runtime";
 
 const root = resolve(process.cwd());
 
+function velaFiles(directory: string): string[] {
+  return readdirSync(directory).sort().flatMap((name) => {
+    const path = join(directory, name);
+    if (statSync(path).isDirectory()) {
+      return velaFiles(path);
+    }
+    return name.endsWith(".vl") ? [path] : [];
+  });
+}
+
 describe("packaged Vela LSP server", () => {
+  it("analyzes the packaged stdlib and the repository examples without errors", async () => {
+    const moduleUrl = (path: string) => pathToFileURL(join(root, "ext", "vela-lsp", "dist", path)).href;
+    const { WorkspaceIndex } = await import(moduleUrl("workspace/workspaceIndex.js")) as {
+      WorkspaceIndex: new (serverRoot: string) => {
+        configure(roots: string[], settings: { stdlibPath: string; requireMainDiagnostic: string }): void;
+        updateOpenDocument(uri: string, source: string): { analysis: { diagnostics: Array<{ severity: number; message: string; range: { start: { line: number } } }> } };
+      };
+    };
+    const velaRoot = resolve(root, "..", "..", "..");
+    const stdlib = join(root, "stdlib");
+    const sources = [...velaFiles(stdlib), ...velaFiles(join(velaRoot, "examples"))];
+    expect(sources.length).toBeGreaterThan(10);
+    const index = new WorkspaceIndex(join(root, "ext", "vela-lsp"));
+    index.configure([velaRoot], { stdlibPath: stdlib, requireMainDiagnostic: "off" });
+    const errors = sources.flatMap((path) => index.updateOpenDocument(pathToFileURL(path).href, readFileSync(path, "utf8")).analysis.diagnostics
+      .filter((diagnostic) => diagnostic.severity === 1)
+      .map((diagnostic) => `${path}:${diagnostic.range.start.line}: ${diagnostic.message}`));
+    expect(errors).toEqual([]);
+  }, 60_000);
+
   it("starts over stdio and serves real virtual content", async () => {
     const server = join(root, "ext", "vela-lsp", "dist", "server.js");
     const rpc = new JsonRpcProcess(server, root);

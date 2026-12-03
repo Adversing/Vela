@@ -1,0 +1,1 @@
+module e { import pkg::*; [[visible]] I16 E() { ret f::F() + 1; } }

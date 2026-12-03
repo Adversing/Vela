@@ -1,0 +1,6 @@
+
+    module app {
+        module inner { I16 hidden = 1; }
+        I16 main() { ret inner::hidden; }
+    }
+    

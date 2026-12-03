@@ -1,0 +1,4 @@
+module app {
+class C { [[visible]] OnAlloc() {} }
+I16 main() { ret 0; }
+}

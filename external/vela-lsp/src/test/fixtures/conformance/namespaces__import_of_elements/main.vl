@@ -1,0 +1,6 @@
+
+    module app {
+        import pkg::geo::{Area, count, Point};
+        I16 main() { Point p = Init<Point>(x0: 2); ret Area() * 100 + count * 10 + p.x; }
+    }
+    

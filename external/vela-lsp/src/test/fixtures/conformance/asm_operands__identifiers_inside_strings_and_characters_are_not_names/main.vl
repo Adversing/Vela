@@ -1,0 +1,12 @@
+
+    module app {
+        I16 main() {
+            I16 result = 0;
+            ASM([[out]] R0 = result;) {
+                TEXT V0, V0, "coutn and undefined words", V255
+                MOV R0, 'q'
+            }
+            ret result;
+        }
+    }
+    

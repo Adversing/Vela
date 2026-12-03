@@ -1,0 +1,14 @@
+module app {
+I16 log = 0;
+
+    type Drawable { skeleton U0 Draw(I16 scale); }
+    class Circle : Drawable { U0 Draw(I16 scale) { log = log + 1 * scale; } }
+    class Square : Drawable { U0 Draw(I16 scale) { log = log + 10 * scale; } }
+    I16 main() {
+        Circle c = Init<Circle>();
+        Square s = Init<Square>();
+        {c, s}.Draw(3);
+        ret log;
+    }
+    
+}

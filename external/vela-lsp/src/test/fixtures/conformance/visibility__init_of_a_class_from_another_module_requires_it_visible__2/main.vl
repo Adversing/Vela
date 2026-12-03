@@ -1,0 +1,1 @@
+module app { import pkg::lib; I16 main() { Ptr<U0> h = Init<lib::Hidden>(); ret 0; } }

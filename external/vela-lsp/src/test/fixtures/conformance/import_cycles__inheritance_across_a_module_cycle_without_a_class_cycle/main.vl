@@ -1,0 +1,9 @@
+
+    module app {
+        import pkg::{a, b};
+        I16 main() {
+            a::A x = Init<a::A>();
+            ret b::Read(x) * 10 + b::Twice(x);
+        }
+    }
+    

@@ -195,9 +195,12 @@ export function asmNonlocalReferences(lines: AsmLine[], local: Map<string, VelaR
         const token = match[0];
         const after = operand.text.slice(match.index + token.length);
         const before = operand.text.slice(0, match.index);
-        if (token[0] === "\"" || token[0] === "'" || OPERAND_TOKEN.test(token) || local.has(token)
-          || (["V", "VB", "F"].includes(token.toUpperCase()) && /^\s*[+\-\d.(]/u.test(after))
-          || (["LSL", "LSR", "ASR", "ROR"].includes(token.toUpperCase()) && /(?:R\d+|LR|SP|PC|LE|HEX)\s*,?\s*$/iu.test(before))) {
+        // A barrel shift follows its register, in the same operand or as the next one
+        // (`R2, LSL #4`), where the amount follows the keyword.
+        const shift = ["LSL", "LSR", "ASR", "ROR"].includes(token.toUpperCase()) && (/(?:R\d+|LR|SP|PC|LE|HEX)\s*,?\s*$/iu.test(before)
+          || !before.trim() && /^\s*(?:#|VB?\b|VB?[+\-\d]|[+\-\d])/iu.test(after));
+        if (token[0] === "\"" || token[0] === "'" || OPERAND_TOKEN.test(token) || local.has(token) || shift
+          || (["V", "VB", "F"].includes(token.toUpperCase()) && /^\s*[+\-\d.(]/u.test(after))) {
           continue;
         }
         const start = operand.start + match.index;

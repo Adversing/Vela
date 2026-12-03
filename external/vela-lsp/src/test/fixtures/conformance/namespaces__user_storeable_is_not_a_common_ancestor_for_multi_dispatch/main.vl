@@ -1,0 +1,8 @@
+
+    module app {
+        class Storeable { U0 Hit() { } }
+        class A { U0 Hit() { } }
+        class B { U0 Hit() { } }
+        I16 main() { A x = Init<A>(); B y = Init<B>(); {x, y}.Hit(); ret 0; }
+    }
+    

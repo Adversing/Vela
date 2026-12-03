@@ -1,0 +1,1 @@
+module app { module Storeable { } I16 main() { ret 0; } }

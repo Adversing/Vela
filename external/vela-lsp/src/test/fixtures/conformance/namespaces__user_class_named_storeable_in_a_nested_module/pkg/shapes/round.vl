@@ -1,0 +1,5 @@
+
+module round {
+    [[visible]] I16 Circle() { ret 100; }
+    [[visible]] I16 Ellipse() { ret 200; }
+}

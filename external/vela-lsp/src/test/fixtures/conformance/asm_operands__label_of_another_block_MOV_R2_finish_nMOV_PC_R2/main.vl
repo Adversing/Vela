@@ -1,0 +1,17 @@
+
+    module app {
+        I16 main() {
+            I16 result = 0;
+            ASM() {
+                MOV R2, finish
+MOV PC, R2
+            }
+            ASM([[out]] R0 = result;) {
+                MOV R0, V99
+                finish:
+                MOV R0, V42
+            }
+            ret result;
+        }
+    }
+    

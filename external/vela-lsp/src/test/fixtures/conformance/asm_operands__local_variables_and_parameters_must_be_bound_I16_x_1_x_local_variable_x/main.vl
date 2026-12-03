@@ -1,0 +1,12 @@
+
+    module app {
+        I16 Read(I16 v) {
+            I16 x = 1;
+            ASM() {
+                MOV R1, =x
+            }
+            ret v;
+        }
+        I16 main() { ret Read(1); }
+    }
+    

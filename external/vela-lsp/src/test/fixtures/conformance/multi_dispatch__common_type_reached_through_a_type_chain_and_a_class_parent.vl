@@ -1,0 +1,17 @@
+module app {
+I16 log = 0;
+
+    type A { skeleton U0 F(); }
+    type B : A { skeleton U0 G(); }
+    class X : B { U0 F() { log = log * 10 + 1; } U0 G() {} }
+    class Mid : A { U0 F() { log = log * 10 + 2; } }
+    class Y : Mid { U0 F() { log = log * 10 + 3; } }
+    I16 main() {
+        X x = Init<X>();
+        Y y = Init<Y>();
+        Mid m = Init<Mid>();
+        {x, y, m}.F();
+        ret log;
+    }
+    
+}

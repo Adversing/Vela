@@ -1,0 +1,8 @@
+module app {
+I16 log = 0;
+
+    class Base { U0 Add(I16 v) {} }
+    class Derived : Base { U0 Add(I16 v) {} }
+    I16 main() { Base b = Init<Base>(); Derived d = Init<Derived>(); {d, b}.Add(); ret 0; }
+    
+}

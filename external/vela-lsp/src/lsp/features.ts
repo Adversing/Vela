@@ -1,5 +1,7 @@
 import {
   CallHierarchyIncomingCall,
+  ErrorCodes,
+  ResponseError,
   CallHierarchyItem,
   CallHierarchyOutgoingCall,
   CodeAction,
@@ -53,7 +55,10 @@ import {
   MODULE_TAG_NAMES,
   PRIMITIVE_NAMES,
   TAG_NAMES,
+  BaseInitNode,
   BaseNode,
+  DiagnosticData,
+  TaggedNode,
   BlockStmtNode,
   BinaryExprNode,
   CallExprNode,
@@ -69,11 +74,13 @@ import {
   FunctionDeclNode,
   IfStmtNode,
   ImportDeclNode,
+  ImportTreeNode,
   InitExprNode,
   IndexExprNode,
   MallocExprNode,
   MethodCallExprNode,
   ModuleDeclNode,
+  ModuleScope,
   MultiDispatchExprNode,
   ParamDeclNode,
   ParseResult,
@@ -89,6 +96,7 @@ import {
   UnaryExprNode,
   VarDeclNode,
   VelaRange,
+  VelaReference,
   VelaSymbol,
   VelaType,
   WhileStmtNode,
@@ -102,9 +110,22 @@ import {
   sourceTypeToString,
   typeToString,
 } from "../vela/model.js";
-import { classMemberKey, FileState, WorkspaceIndex } from "../workspace/workspaceIndex.js";
+import { elementId, PRELUDE } from "../vela/semantic.js";
+import { FileState, WorkspaceIndex } from "../workspace/workspaceIndex.js";
 import { documentationMarkdown } from "./documentation.js";
-import { moduleNeedsCanonicalBool } from "../vela/booleanSemantics.js";
+import {
+  addImportPath,
+  ImportLeaf,
+  importLeaves,
+  ImportShape,
+  importShape,
+  importShapeFor,
+  importStatementLines,
+  printImportTree,
+  removeImportLeaves,
+  renameImportPath,
+  sortImportTree,
+} from "./importTrees.js";
 
 export const semanticTokenTypes = [
   SemanticTokenTypes.namespace,
@@ -134,6 +155,10 @@ export const semanticTokenModifiers = [
 ];
 
 const RESERVED_LITERAL_NAMES = ["null"] as const;
+/** Declarations that carry `[[tags]]`. */
+const TAGGED_DECL_KINDS = new Set(["ModuleDecl", "AliasDecl", "VarDecl", "FunctionDecl", "ClassDecl", "TypeDecl"]);
+/** The indentation code actions write per nesting level. */
+const IMPORT_INDENT = "    ";
 export const BUILTIN_VIRTUAL_URI = "vela-builtin:/builtins.vl";
 
 function isLifecycleName(name: string): name is "OnAlloc" | "OnFree" {
@@ -164,9 +189,13 @@ export function completions(index: WorkspaceIndex, uri: string, position: { line
     return [];
   }
   const offset = lspPositionToOffset(state.text, position);
-  const importDecl = findImportAt(state.parse, offset);
-  if (importDecl) {
-    return finalizeCompletions(importCompletions(index, state.parse.allTokens, importDecl, offset));
+  const inImport = findImportAt(state.parse, offset) !== undefined;
+  const path = pathPrefixAt(state.parse.allTokens, offset, inImport);
+  if (path) {
+    return finalizeCompletions(pathCompletions(index, state, offset, path.prefix, inImport, path.listElement));
+  }
+  if (inImport) {
+    return [];
   }
   const initExpr = innermostNodeAt<InitExprNode>(state.parse.program, offset, "InitExpr");
   if (initExpr && offset > initExpr.classNameRange.end.offset) {
@@ -222,8 +251,11 @@ export function hover(index: WorkspaceIndex, uri: string, position: { line: numb
   if (state) {
     const importTarget = importTargetsAtOffset(index, state, offset!);
     if (importTarget && importTarget.targets.length > 0) {
+      // A segment naming a module shows the module, with its VelaDoc, above the file it opens.
+      const [module] = symbolsAtPosition(index, uri, position).filter((symbol) => symbol.kind === "module");
+      const moduleMarkdown = module ? `${symbolMarkdown(index, module, lookups)}\n\n---\n\n` : "";
       return {
-        contents: documentationMarkdown(importTargetMarkdown(importTarget.targets)),
+        contents: documentationMarkdown(`${moduleMarkdown}${importTargetMarkdown(importTarget.targets)}`),
         range: lspRange(importTarget.range),
       };
     }
@@ -267,7 +299,7 @@ export function signatureHelp(index: WorkspaceIndex, uri: string, position: { li
     const signature = signatureForCall(index, state, call.node, lookups);
     if (signature) {
       return {
-        signatures: [signature.info],
+        signatures: [signature.info()],
         activeSignature: 0,
         activeParameter: activeParameterForCall(call.node, signature.params, state.parse.allTokens, call.openParenOffset, offset),
       };
@@ -277,7 +309,7 @@ export function signatureHelp(index: WorkspaceIndex, uri: string, position: { li
   const signature = declaration ? signatureForDeclaration(declaration.node) : undefined;
   return declaration
     ? {
-        signatures: [signature!.info],
+        signatures: [signature!.info()],
         activeSignature: 0,
         activeParameter: boundedActiveParameter(signature!.params, state.parse.allTokens, declaration.openParenOffset, offset),
       }
@@ -405,8 +437,7 @@ function typeExprReferenceName(typeExpr: TypeExprNode | undefined): string | und
 function typeSymbolByName(index: WorkspaceIndex, uri: string, name: string, position: { line: number; character: number } | undefined, lookups: RequestLookups): VelaSymbol | undefined {
   const state = index.get(uri);
   if (state && position) {
-    const module = moduleAtOffset(state, lspPositionToOffset(state.text, position));
-    return visibleTopLevelSymbolByName(index, state, module, name, new Set(["alias", "class", "type"]), lookups);
+    return visibleTopLevelSymbolByName(index, state, lspPositionToOffset(state.text, position), name, new Set(["alias", "class", "type"]));
   }
   return index.visibleSymbols(uri).find((symbol) => ["alias", "class", "type"].includes(symbol.kind) && symbol.name === name)
     ?? index.allSymbols().find((symbol) => ["alias", "class", "type"].includes(symbol.kind) && symbol.name === name);
@@ -679,34 +710,15 @@ function workspaceSymbolFallback(index: WorkspaceIndex, item: WorkspaceSymbol): 
 }
 
 export function documentLinks(index: WorkspaceIndex, state: FileState): DocumentLink[] {
-  const links: DocumentLink[] = [];
-  for (const module of state.parse.program.modules) {
-    for (const imp of module.imports) {
-      for (let i = 0; i < imp.modules.length; i++) {
-        const moduleName = imp.modules[i];
-        if (!moduleName) {
-          continue;
-        }
-        const range = imp.moduleRanges[i] ?? imp.range;
-        const targets = moduleName === "*" ? index.filesForImport(imp) : [index.moduleForImport(imp, moduleName)].filter((target): target is FileState => !!target);
-        for (const target of targets.sort((a, b) => a.path.localeCompare(b.path))) {
-          const targetUri = index.stdlibVirtualUriForUri(target.uri) ?? target.uri;
-          links.push({
-            range: lspRange(range),
-            data: {
-              targetUri,
-              sourceUri: target.uri,
-              tooltip: documentLinkTooltip(target, moduleName),
-            },
-          });
-        }
-      }
-    }
-  }
-  return links;
-}
-
-export function resolveDocumentLink(index: WorkspaceIndex, link: DocumentLink): DocumentLink {
+  return importTargets(index, state).flatMap(({ range, targets }) => targets.map((target) => ({
+    range: lspRange(range),
+    data: {
+      targetUri: navigationUri(index, target.uri),
+      sourceUri: target.uri,
+      tooltip: documentLinkTooltip(index, target),
+    },
+  })));
+}export function resolveDocumentLink(index: WorkspaceIndex, link: DocumentLink): DocumentLink {
   const data = link.data as { targetUri?: string; sourceUri?: string; tooltip?: string } | undefined;
   if (!data?.targetUri) {
     return link;
@@ -715,7 +727,7 @@ export function resolveDocumentLink(index: WorkspaceIndex, link: DocumentLink): 
   return {
     ...link,
     target: data.targetUri,
-    tooltip: data.tooltip ?? (target ? documentLinkTooltip(target, "import") : undefined),
+    tooltip: data.tooltip ?? (target ? documentLinkTooltip(index, target) : undefined),
   };
 }
 
@@ -728,55 +740,114 @@ export interface FileDeleteEditInput {
   uri: string;
 }
 
+/**
+ * Edits keeping module paths right when module files move: the top-level module takes the new
+ * file name, and every import and path through the old module path names the new one.
+ */
 export function fileRenameImportEdit(index: WorkspaceIndex, files: FileRenameEditInput[]): WorkspaceEdit | null {
-  const changes: Record<string, TextEdit[]> = {};
-  const importRenames: { oldImport: { package: string[]; moduleName: string }; newImport: { package: string[]; moduleName: string } }[] = [];
-  for (const file of files) {
-    const oldImport = index.importPathForUri(file.oldUri);
-    const newImport = index.importPathForUri(file.newUri);
-    if (!oldImport || !newImport || (sameStringArray(oldImport.package, newImport.package) && oldImport.moduleName === newImport.moduleName)) {
-      continue;
+  const renames = files.flatMap((file) => {
+    const oldPath = index.importPathForUri(file.oldUri);
+    const newPath = index.importPathForUri(file.newUri);
+    return oldPath && newPath && !sameStringArray(oldPath, newPath) && validModuleName(newPath.at(-1)!)
+      ? [{ uri: index.canonicalUri(file.oldUri), oldPath, newPath }]
+      : [];
+  });
+  const changes = new WorkspaceEditBuilder();
+  for (const rename of renames) {
+    const renamed = index.get(rename.uri);
+    if (renamed && !renamed.defaultLibrary && rename.oldPath.at(-1) !== rename.newPath.at(-1)) {
+      changes.add(renamed.uri, renamed.parse.program.modules
+        .filter((module) => module.name === rename.oldPath.at(-1))
+        .map((module) => TextEdit.replace(lspRange(module.nameRange), rename.newPath.at(-1)!)));
     }
-    importRenames.push({ oldImport, newImport });
-    const renamedState = index.get(file.oldUri);
-    if (renamedState && !renamedState.defaultLibrary) {
-      const edits = moduleDeclarationRenameEditsForState(renamedState, oldImport.moduleName, newImport.moduleName);
-      if (edits.length > 0) {
-        changes[renamedState.uri] = [...(changes[renamedState.uri] ?? []), ...edits];
+    for (const ref of index.referencesFor(elementId(rename.uri, rename.oldPath.at(-1)!, "module"), false)) {
+      const state = index.get(ref.uri);
+      const edit = state && !state.defaultLibrary ? modulePathRenameEdit(state, ref.range, rename.oldPath, rename.newPath) : undefined;
+      if (edit) {
+        changes.add(state!.uri, [edit]);
       }
     }
   }
   for (const state of index.allFiles()) {
-    if (state.defaultLibrary) {
-      continue;
-    }
-    const edits = importRenameEditsForState(state, importRenames);
-    if (edits.length > 0) {
-      changes[state.uri] = [...(changes[state.uri] ?? []), ...edits];
+    if (!state.defaultLibrary) {
+      changes.add(state.uri, importRenameEditsForState(state, renames));
     }
   }
-  return Object.keys(changes).length > 0 ? { changes } : null;
+  return changes.result();
 }
 
 export function fileDeleteImportEdit(index: WorkspaceIndex, files: FileDeleteEditInput[]): WorkspaceEdit | null {
-  const deletedImports = files
-    .map((file) => index.importPathForUri(file.uri))
-    .filter((item): item is { package: string[]; moduleName: string } => !!item);
-  if (deletedImports.length === 0) {
-    return null;
-  }
-  const deletedUris = new Set(files.map((file) => file.uri));
-  const changes: Record<string, TextEdit[]> = {};
+  const deletedPaths = files.flatMap((file) => {
+    const path = index.importPathForUri(file.uri);
+    return path ? [path] : [];
+  });
+  const deletedUris = new Set(files.map((file) => index.canonicalUri(file.uri)));
+  const changes = new WorkspaceEditBuilder();
   for (const state of index.allFiles()) {
     if (state.defaultLibrary || deletedUris.has(state.uri)) {
       continue;
     }
-    const edits = importDeleteEditsForState(state, deletedImports);
-    if (edits.length > 0) {
-      changes[state.uri] = edits;
+    for (const imp of fileImports(state)) {
+      const shape = importShape(imp.tree);
+      const kept = removeImportLeaves(shape, (leaf) => deletedPaths.some((path) => startsWithPath(leaf.path, path)));
+      if (kept !== shape) {
+        changes.add(state.uri, [importReplaceEdit(state, imp, kept ? [kept] : [])]);
+      }
     }
   }
-  return Object.keys(changes).length > 0 ? { changes } : null;
+  return changes.result();
+}
+
+/** Text edits by document, each range edited once. */
+class WorkspaceEditBuilder {
+  private readonly changes: Record<string, TextEdit[]> = {};
+  private readonly ranges = new Set<string>();
+
+  add(uri: string, edits: TextEdit[]): void {
+    for (const edit of edits) {
+      const key = `${uri}:${edit.range.start.line}:${edit.range.start.character}:${edit.range.end.line}:${edit.range.end.character}`;
+      if (!this.ranges.has(key)) {
+        this.ranges.add(key);
+        (this.changes[uri] ??= []).push(edit);
+      }
+    }
+  }
+
+  result(): WorkspaceEdit | null {
+    return Object.keys(this.changes).length > 0 ? { changes: this.changes } : null;
+  }
+}
+
+/**
+ * The edit of a path segment naming a moved module outside imports: a path spelling the old
+ * module path in full takes the new one; a bare name, bound by an import, takes the new name.
+ */
+function modulePathRenameEdit(state: FileState, segment: VelaRange, oldPath: string[], newPath: string[]): TextEdit | undefined {
+  if (fileImports(state).some((imp) => containsOffset(imp.range, segment.start.offset))) {
+    return undefined;
+  }
+  const start = pathStartOffset(state.parse.allTokens, segment.start.offset);
+  if (start < segment.start.offset) {
+    const written = state.text.slice(start, segment.end.offset).replace(/\s+/gu, "");
+    return written === oldPath.join("::")
+      ? TextEdit.replace(lspRange(rangeBetween(state.text, state.uri, start, segment.end.offset)), newPath.join("::"))
+      : undefined;
+  }
+  return oldPath.at(-1) === newPath.at(-1) ? undefined : TextEdit.replace(lspRange(segment), newPath.at(-1)!);
+}
+
+/** Where the `a::b::` path ending with the segment at `offset` starts. */
+function pathStartOffset(tokens: Token[], offset: number): number {
+  const code = tokens.filter((token) => token.kind !== TokenKind.Comment);
+  let index = code.findIndex((token) => token.range.start.offset === offset);
+  while (index >= 2 && code[index - 1]!.kind === TokenKind.DoubleColon && code[index - 2]!.kind === TokenKind.Identifier) {
+    index -= 2;
+  }
+  return index >= 0 ? code[index]!.range.start.offset : offset;
+}
+
+function startsWithPath(path: string[], prefix: string[]): boolean {
+  return prefix.length <= path.length && prefix.every((segment, index) => path[index] === segment);
 }
 
 export function moniker(index: WorkspaceIndex, uri: string, position: { line: number; character: number }): Moniker[] {
@@ -888,16 +959,23 @@ export function formatting(state: FileState, range?: Range, options?: Formatting
     return [];
   }
   const nodes = allNodes(state.parse.program);
-  const preservedRanges = nodes.filter((node): node is AsmBlockNode => node.kind === "AsmBlock").map((node) => node.range);
+  // An import holding a comment keeps its text: the tree printer would drop the comment.
+  const imports = fileImports(state);
+  const commented = (imp: ImportDeclNode) => state.parse.allTokens.some((token) => token.kind === TokenKind.Comment && containsOffset(imp.range, token.range.start.offset));
+  const preservedRanges = [
+    ...nodes.filter((node): node is AsmBlockNode => node.kind === "AsmBlock").map((node) => node.range),
+    ...imports.filter(commented).map((imp) => imp.range),
+  ];
+  const printedImports = imports.filter((imp) => !commented(imp));
   const prefixOffsets = prefixOperatorOffsets(nodes);
   const indentUnit = formattingIndentUnit(options);
   if (!range) {
     const eol = sourceEol(state.text);
-    const formatted = normalizeEol(formatTokens(state.text, state.parse.allTokens, preservedRanges, prefixOffsets, 0, indentUnit), eol);
+    const formatted = normalizeEol(formatTokens(state.text, state.parse.allTokens, preservedRanges, prefixOffsets, 0, indentUnit, printedImports), eol);
     const fullRange = fullDocumentRange(state.text);
     return formatted === state.text ? [] : [TextEdit.replace(fullRange, formatted)];
   }
-  const edit = rangeFormattingEdit(state.text, state.parse.allTokens, range, preservedRanges, prefixOffsets, indentUnit);
+  const edit = rangeFormattingEdit(state.text, state.parse.allTokens, range, preservedRanges, prefixOffsets, indentUnit, printedImports);
   return edit ? [edit] : [];
 }
 
@@ -974,15 +1052,82 @@ export function codeActions(index: WorkspaceIndex, state: FileState, diagnostics
     if (conditionAction) {
       actions.push(conditionAction);
     }
+    const visibleAction = markVisibleAction(index, diagnostic);
+    if (visibleAction) {
+      actions.push(visibleAction);
+    }
+    const pathAction = moduleMemberPathAction(state, diagnostic);
+    if (pathAction) {
+      actions.push(pathAction);
+    }
   }
   return actions;
+}
+
+/** `geo.Area()` on a module or folder: the `.` becomes `::`, as the error's hint says. */
+function moduleMemberPathAction(state: FileState, diagnostic: Diagnostic): CodeAction | undefined {
+  if (diagnostic.code !== "vela.sem.moduleMemberAccess") {
+    return undefined;
+  }
+  const end = lspPositionToOffset(state.text, diagnostic.range.end);
+  const dot = state.parse.tokens.find((token) => token.range.start.offset >= end);
+  const member = dot && state.parse.tokens[state.parse.tokens.indexOf(dot) + 1];
+  if (dot?.kind !== TokenKind.Dot || member?.kind !== TokenKind.Identifier) {
+    return undefined;
+  }
+  return {
+    title: `Change to ${state.text.slice(lspPositionToOffset(state.text, diagnostic.range.start), end)}::${member.value}`,
+    kind: CodeActionKind.QuickFix,
+    diagnostics: [diagnostic],
+    isPreferred: true,
+    edit: { changes: { [state.uri]: [TextEdit.replace(lspRange(dot.range), "::")] } },
+  };
+}
+
+/**
+ * "Mark 'X' [[visible]] in module M" for an access to a private element: the edit goes to the file
+ * that declares X, adding `visible` to its tag list or a `[[visible]]` list before it. Never for the
+ * read-only stdlib.
+ */
+function markVisibleAction(index: WorkspaceIndex, diagnostic: Diagnostic): CodeAction | undefined {
+  const symbolId = diagnostic.code === "vela.sem.privateAccess" ? (diagnostic.data as DiagnosticData | undefined)?.privateSymbolId : undefined;
+  const symbol = symbolId ? index.symbolById(symbolId) : undefined;
+  const declaring = symbol && !symbol.defaultLibrary && index.isEditableUri(symbol.uri) ? index.get(symbol.uri) : undefined;
+  const module = /is private to module '([^']+)'/u.exec(diagnosticMessage(diagnostic.message))?.[1];
+  if (!symbol || !declaring || !module) {
+    return undefined;
+  }
+  // The source declaration at the symbol's name: for a generated accessor, the field whose tags declare it.
+  const decl = allNodes(declaring.parse.program).find((node): node is BaseNode & TaggedNode & { nameRange: VelaRange } =>
+    "tags" in node && "nameRange" in node && (node.nameRange as VelaRange).start.offset === symbol.selectionRange.start.offset);
+  if (!decl || decl.tags.includes("visible")) {
+    return undefined;
+  }
+  // On a field with `get`/`set`, `visible` publishes the accessors and the field stays private.
+  if (symbol.kind === "field" && (decl.tags.includes("get") || decl.tags.includes("set"))) {
+    return undefined;
+  }
+  const lastTag = decl.tagRanges.at(-1);
+  const edit = lastTag
+    ? TextEdit.insert(lspPosition(lastTag.end), ", visible")
+    : TextEdit.insert(lspPosition(decl.range.start), "[[visible]] ");
+  return {
+    title: `Mark '${symbol.name}' [[visible]] in module ${module}`,
+    kind: CodeActionKind.QuickFix,
+    diagnostics: [diagnostic],
+    isPreferred: true,
+    edit: { changes: { [symbol.uri]: [edit] } },
+  };
 }
 
 export function prepareRename(index: WorkspaceIndex, uri: string, position: { line: number; character: number }): PrepareRenameResult | null {
   const lookups = new RequestLookups();
   const symbol = singleSymbolAtPosition(index, uri, position);
-  if (!symbol || symbol.kind === "builtin" || symbol.kind === "module" || symbol.defaultLibrary) {
+  if (!symbol || symbol.kind === "builtin" || symbol.kind === "folder" || symbol.defaultLibrary) {
     return null;
+  }
+  if (isFileModule(index, symbol)) {
+    throw new ResponseError(ErrorCodes.InvalidRequest, FILE_MODULE_RENAME_MESSAGE);
   }
   if (symbol.generated && !isGeneratedAccessorMethod(index, symbol)) {
     return null;
@@ -999,8 +1144,11 @@ export function rename(index: WorkspaceIndex, params: RenameParams): WorkspaceEd
     return {};
   }
   const symbol = singleSymbolAtPosition(index, params.textDocument.uri, params.position);
-  if (!symbol || symbol.kind === "module" || symbol.defaultLibrary) {
+  if (!symbol || symbol.kind === "folder" || symbol.defaultLibrary) {
     return {};
+  }
+  if (isFileModule(index, symbol)) {
+    throw new ResponseError(ErrorCodes.InvalidRequest, FILE_MODULE_RENAME_MESSAGE);
   }
   if (symbol.generated) {
     return generatedAccessorRenameEdit(index, symbol, params.newName, lookups) ?? {};
@@ -1029,6 +1177,14 @@ export function rename(index: WorkspaceIndex, params: RenameParams): WorkspaceEd
     }
   }
   return { changes };
+}
+
+const FILE_MODULE_RENAME_MESSAGE = "The module of a file has the name of the file: rename the file instead.";
+
+/** A top-level module of its file: its name is the file's (§3.7), so only renaming the file renames it. */
+function isFileModule(index: WorkspaceIndex, symbol: VelaSymbol): boolean {
+  return symbol.kind === "module"
+    && (index.get(symbol.uri)?.parse.program.modules.some((module) => module.nameRange.start.offset === symbol.selectionRange.start.offset) ?? true);
 }
 
 function singleSymbolAtPosition(index: WorkspaceIndex, uri: string, position: { line: number; character: number }): VelaSymbol | undefined {
@@ -1063,33 +1219,41 @@ export function inlayHints(index: WorkspaceIndex, state: FileState, range?: Rang
   const intersects = (candidate: VelaRange) => candidate.start.offset <= endOffset && candidate.end.offset >= startOffset;
   const nodes = range ? allNodes(state.parse.program, (node) => intersects(node.range)) : allNodes(state.parse.program);
   if (settings.parameterNames) {
-    for (const item of nodes.filter((node): node is CallExprNode | MethodCallExprNode => node.kind === "CallExpr" || node.kind === "MethodCallExpr")) {
-      const signature = signatureForCall(index, state, item, lookups);
-      if (!signature) {
+    for (const node of nodes) {
+      if (node.kind !== "CallExpr" && node.kind !== "MethodCallExpr") {
+        continue;
+      }
+      const item = node as CallExprNode | MethodCallExprNode;
+      const params = calledSymbol(index, state, item, lookups)?.params;
+      if (!params) {
         continue;
       }
       item.args.forEach((arg, index) => {
-        const param = signature.params[index];
+        const param = params[index];
         if (param && !argumentAlreadyNamed(item, param.name)) {
           hints.push(InlayHint.create(lspRange(arg.range).start, `${param.name}:`, InlayHintKind.Parameter));
         }
       });
     }
-    for (const item of nodes.filter((node): node is InitExprNode => node.kind === "InitExpr")) {
-      const signature = signatureForCall(index, state, item, lookups);
-      if (!signature) {
+    for (const node of nodes) {
+      if (node.kind !== "InitExpr") {
         continue;
       }
-      const namedParameters = new Set(signature.params.map((param) => param.name));
+      const item = node as InitExprNode;
+      if (!visibleClassSymbolForInit(index, state, item)) {
+        continue;
+      }
+      const params = visibleOnAllocSymbolForInit(index, state, item, lookups)?.params ?? [];
+      const namedParameters = new Set(params.map((param) => param.name));
       const claimedParameters = new Set(item.kwargs.filter((arg) => namedParameters.has(arg.name)).map((arg) => arg.name));
       item.kwargs.forEach((arg, index) => {
         if (namedParameters.has(arg.name)) {
           return;
         }
-        const positional = signature.params[index];
+        const positional = params[index];
         const param = positional && !claimedParameters.has(positional.name)
           ? positional
-          : signature.params.find((candidate) => !claimedParameters.has(candidate.name));
+          : params.find((candidate) => !claimedParameters.has(candidate.name));
         if (param) {
           claimedParameters.add(param.name);
           hints.push(InlayHint.create(lspRange(arg.value.range).start, `${param.name}:`, InlayHintKind.Parameter));
@@ -1112,36 +1276,32 @@ export function inlayHints(index: WorkspaceIndex, state: FileState, range?: Rang
   }
   if (settings.inferredTypes) {
     const usefulRanges = usefulInferredTypeRanges(nodes);
-    for (const item of state.analysis.expressionTypes.filter((candidate) =>
-      candidate.range.uri === state.uri && usefulRanges.has(velaRangeKey(candidate.range)))) {
-      if (!isUsefulInlayType(item.type)) {
+    for (const item of state.analysis.expressionTypes) {
+      if (item.range.uri !== state.uri || usefulRanges.get(item.range.start.offset) !== item.range.end.offset || !isUsefulInlayType(item.type)) {
         continue;
       }
       hints.push(InlayHint.create(lspRange(item.range).end, `: ${typeToString(item.type)}`, InlayHintKind.Type));
     }
   }
   if (settings.layout) {
-    for (const symbol of state.analysis.symbols.filter((symbol) => symbol.uri === state.uri && intersects(symbol.selectionRange))) {
+    for (const symbol of state.analysis.symbols) {
+      if ((symbol.kind !== "class" && symbol.kind !== "field" && symbol.kind !== "method") || symbol.uri !== state.uri || !intersects(symbol.selectionRange)) {
+        continue;
+      }
       if (symbol.kind === "class" && symbol.type.kind === "class") {
         hints.push(InlayHint.create(lspRange(symbol.selectionRange).end, ` size ${symbol.type.size}`, InlayHintKind.Type));
       }
+      if (symbol.kind !== "field" && symbol.kind !== "method") {
+        continue;
+      }
+      const owner = symbol.ownerId ? index.symbolById(symbol.ownerId) : undefined;
       if (symbol.kind === "field" && symbol.type && symbol.decl?.kind === "VarDecl") {
-        const owner = state.analysis.symbols.find((candidate) =>
-          candidate.kind === "class"
-          && candidate.uri === symbol.uri
-          && candidate.moduleName === symbol.moduleName
-          && candidate.name === symbol.className);
         const field = owner?.type.kind === "class" ? owner.type.fields.find((candidate) => candidate.name === symbol.name) : undefined;
         if (field?.offset !== undefined) {
           hints.push(InlayHint.create(lspRange(symbol.selectionRange).end, ` @${field.offset}`, InlayHintKind.Type));
         }
       }
       if (symbol.kind === "method" && symbol.className) {
-        const owner = state.analysis.symbols.find((candidate) =>
-          candidate.kind === "class"
-          && candidate.uri === symbol.uri
-          && candidate.moduleName === symbol.moduleName
-          && candidate.name === symbol.className);
         const slot = owner?.type.kind === "class" ? owner.type.vtable[symbol.name] : undefined;
         if (slot !== undefined) {
           hints.push(InlayHint.create(lspRange(symbol.selectionRange).end, ` vslot ${slot}`, InlayHintKind.Type));
@@ -1170,18 +1330,16 @@ function isUsefulInlayType(type: VelaType | undefined): boolean {
   return type.kind !== "ptr" || type.inner.kind !== "unknown";
 }
 
-function usefulInferredTypeRanges(nodes: BaseNode[]): Set<string> {
-  const ranges = new Set<string>();
+/** The end offset of each variable initializer of the file, by its start offset. */
+function usefulInferredTypeRanges(nodes: BaseNode[]): Map<number, number> {
+  const ranges = new Map<number, number>();
   for (const node of nodes) {
-    if (node.kind === "VarDecl" && (node as VarDeclNode).initializer) {
-      ranges.add(velaRangeKey((node as VarDeclNode).initializer!.range));
+    const initializer = node.kind === "VarDecl" ? (node as VarDeclNode).initializer : undefined;
+    if (initializer) {
+      ranges.set(initializer.range.start.offset, initializer.range.end.offset);
     }
   }
   return ranges;
-}
-
-function velaRangeKey(range: VelaRange): string {
-  return `${range.uri}:${range.start.offset}:${range.end.offset}`;
 }
 
 export function foldingRanges(state: FileState): FoldingRange[] {
@@ -1191,13 +1349,23 @@ export function foldingRanges(state: FileState): FoldingRange[] {
       ranges.push(FoldingRange.create(node.range.start.line - 1, node.range.end.line - 1, node.range.start.column - 1, node.range.end.column - 1, node.kind === "AsmBlock" ? FoldingRangeKind.Region : undefined));
     }
   }
-  for (const module of state.parse.program.modules) {
+  for (const module of allNodes(state.parse.program).filter((node): node is ModuleDeclNode => node.kind === "ModuleDecl")) {
     if (module.imports.length > 1) {
       ranges.push(FoldingRange.create(module.imports[0]!.range.start.line - 1, module.imports.at(-1)!.range.end.line - 1, undefined, undefined, FoldingRangeKind.Imports));
+    }
+    for (const list of module.imports.flatMap((imp) => importListRanges(imp.tree))) {
+      if (list.end.line > list.start.line) {
+        ranges.push(FoldingRange.create(list.start.line - 1, list.end.line - 1, list.start.column - 1, list.end.column - 1, FoldingRangeKind.Imports));
+      }
     }
   }
   ranges.push(...commentFoldingRanges(state));
   return ranges;
+}
+
+/** The `{ ... }` lists of an import tree, outermost first. */
+function importListRanges(tree: ImportTreeNode): VelaRange[] {
+  return tree.listRange ? [tree.listRange, ...(tree.list ?? []).flatMap(importListRanges)] : [];
 }
 
 function commentFoldingRanges(state: FileState): FoldingRange[] {
@@ -1322,24 +1490,22 @@ export function prepareTypeHierarchy(index: WorkspaceIndex, uri: string, positio
   return [typeHierarchyItem(index, symbol)];
 }
 
+/** The declared parent, then the implicit Storeable root of a class: the analyzer's `superIds`. */
 export function supertypes(index: WorkspaceIndex, item: TypeHierarchyItem): TypeHierarchyItem[] {
-  const lookups = new RequestLookups();
   const symbol = index.symbolById(String(item.data));
   if (!symbol || !["class", "type"].includes(symbol.kind)) {
     return [];
   }
-  const parent = parentSymbolFor(index, symbol, lookups);
-  return parent ? [typeHierarchyItem(index, parent)] : [];
+  return (symbol.superIds ?? []).flatMap((id) => index.symbolById(id) ?? []).map((parent) => typeHierarchyItem(index, parent));
 }
 
 export function subtypes(index: WorkspaceIndex, item: TypeHierarchyItem): TypeHierarchyItem[] {
-  const lookups = new RequestLookups();
   const symbol = index.symbolById(String(item.data));
   if (!symbol) {
     return [];
   }
   return index.allSymbols()
-    .filter((candidate) => candidate.kind === "class" && parentIsSymbol(index, candidate, symbol, lookups))
+    .filter((candidate) => ["class", "type"].includes(candidate.kind) && candidate.superIds?.includes(symbol.id))
     .map((candidate) => typeHierarchyItem(index, candidate));
 }
 
@@ -1398,9 +1564,10 @@ function isParentTypeCompletionContext(state: FileState, offset: number): boolea
 }
 
 function typeContextCompletions(index: WorkspaceIndex, state: FileState, offset: number, lookups: RequestLookups): CompletionItem[] {
+  const reachable = reachableNamesAt(index, state, offset);
   return completionVisibleSymbols(index, state, offset, false, lookups)
     .filter((symbol) => symbol.kind === "class" || symbol.kind === "type")
-    .map((symbol) => visibleSymbolCompletion(index, state, offset, symbol));
+    .map((symbol) => visibleSymbolCompletion(state, offset, symbol, reachable));
 }
 
 function keywordCompletion(label: string): CompletionItem {
@@ -1504,17 +1671,20 @@ function asmRegisterCompletion(label: string): CompletionItem {
 }
 
 function visibleSymbolCompletions(index: WorkspaceIndex, state: FileState, offset: number, lookups: RequestLookups): CompletionItem[] {
+  const reachable = reachableNamesAt(index, state, offset);
   return completionVisibleSymbols(index, state, offset, false, lookups)
-    .map((symbol) => visibleSymbolCompletion(index, state, offset, symbol));
+    .map((symbol) => visibleSymbolCompletion(state, offset, symbol, reachable));
 }
 
 function visibleTypeSymbolCompletions(index: WorkspaceIndex, state: FileState, offset: number, lookups: RequestLookups): CompletionItem[] {
+  const reachable = reachableNamesAt(index, state, offset);
   return completionVisibleSymbols(index, state, offset, false, lookups)
     .filter((symbol) => symbol.kind === "alias" || symbol.kind === "class" || symbol.kind === "type")
-    .map((symbol) => visibleSymbolCompletion(index, state, offset, symbol));
+    .map((symbol) => visibleSymbolCompletion(state, offset, symbol, reachable));
 }
 
-function visibleSymbolCompletion(index: WorkspaceIndex, state: FileState, offset: number, symbol: VelaSymbol): CompletionItem {
+/** A completion for `symbol`, importing it when its name does not reach it at `offset`. */
+function visibleSymbolCompletion(state: FileState, offset: number, symbol: VelaSymbol, reachable: Map<string, VelaSymbol>): CompletionItem {
   const item: CompletionItem = {
     label: symbol.name,
     kind: completionKind(symbol.kind),
@@ -1524,9 +1694,8 @@ function visibleSymbolCompletion(index: WorkspaceIndex, state: FileState, offset
     commitCharacters: symbolCompletionCommitCharacters(symbol.kind),
     ...callCompletionInsert(symbol, state.text, offset),
   };
-  if (symbol.defaultLibrary) {
-    const importDecl = index.stdlibImportForSymbol(symbol.name);
-    const importEdit = importDecl ? importEditIfMissing(state, importDecl, moduleAtOffset(state, offset)) : undefined;
+  if (isTopLevelSymbol(symbol) && reachable.get(symbol.name)?.id !== symbol.id && symbol.moduleName) {
+    const importEdit = importPathEdit(state, moduleAtOffset(state, offset), [...symbol.moduleName.split("::"), symbol.name]);
     if (importEdit) {
       item.additionalTextEdits = [importEdit];
     }
@@ -1546,19 +1715,24 @@ function visibleValueCompletions(index: WorkspaceIndex, state: FileState, offset
   }));
 }
 
+/**
+ * The symbols completed unprefixed at `offset`: locals and parameters in scope, fields of the
+ * enclosing class, the names the module reaches, and the stdlib's public elements, which a
+ * completion imports.
+ */
 function completionVisibleSymbols(index: WorkspaceIndex, state: FileState, offset: number, valuesOnly: boolean, lookups: RequestLookups): VelaSymbol[] {
   const currentFn = functionAtOffset(state, offset);
   const currentClass = classAtOffset(state, offset);
-  const currentModule = moduleAtOffset(state, offset);
-  const visibleTopLevelIds = topLevelSymbolIdsVisibleFromModule(index, state, currentModule);
-  const currentClassSymbol = currentClass ? classSymbolVisibleAtOffset(index, state, currentClass.name, offset, lookups) : undefined;
+  const reachable = reachableNamesAt(index, state, offset);
+  const reachableIds = new Set([...reachable.values()].map((symbol) => symbol.id));
+  const currentClassSymbol = currentClass ? classSymbolForDecl(state, currentClass) : undefined;
   const currentClassHierarchy = currentClassSymbol
-    ? new Set(classHierarchySymbolsForSymbol(index, currentClassSymbol, lookups).map(classSymbolKey))
+    ? new Set(classHierarchySymbolsForSymbol(index, currentClassSymbol, lookups).map((symbol) => symbol.id))
     : new Set<string>();
   const candidates: VelaSymbol[] = [];
   const seen = new Set<string>();
-  for (const symbol of index.visibleSymbols(state.uri)) {
-    if (seen.has(symbol.id) || !isCompletionVisibleSymbol(symbol, state, offset, currentFn, currentClass, currentClassHierarchy, visibleTopLevelIds, valuesOnly)) {
+  for (const symbol of [...reachable.values(), ...index.visibleSymbols(state.uri)]) {
+    if (seen.has(symbol.id) || !isCompletionVisibleSymbol(index, symbol, state, offset, currentFn, currentClass, currentClassHierarchy, reachable, reachableIds, valuesOnly)) {
       continue;
     }
     seen.add(symbol.id);
@@ -1582,21 +1756,20 @@ function completionVisibleSymbols(index: WorkspaceIndex, state: FileState, offse
 }
 
 function isCompletionVisibleSymbol(
+  index: WorkspaceIndex,
   symbol: VelaSymbol,
   state: FileState,
   offset: number,
   currentFn: FunctionDeclNode | undefined,
   currentClass: ClassDeclNode | undefined,
   currentClassHierarchy: Set<string>,
-  visibleTopLevelIds: Set<string>,
+  reachable: Map<string, VelaSymbol>,
+  reachableIds: Set<string>,
   valuesOnly: boolean,
 ): boolean {
-  if (symbol.kind === "global") {
-    return visibleTopLevelIds.has(symbol.id) || Boolean(symbol.defaultLibrary);
-  }
   if (symbol.kind === "local" || symbol.kind === "param") {
     if (symbol.generated && symbol.name === "self") {
-      return !!currentFn && !!currentClass && symbol.className === currentClass.name;
+      return !!currentFn && symbol.selectionRange.start.offset === currentClass?.nameRange.start.offset;
     }
     if (!currentFn || !containsOffset(currentFn.range, symbol.selectionRange.start.offset) || symbol.selectionRange.start.offset > offset) {
       return false;
@@ -1604,13 +1777,21 @@ function isCompletionVisibleSymbol(
     return symbol.kind === "param" || localScopeContainsOffset(state, symbol, offset);
   }
   if (symbol.kind === "field") {
-    return !!currentClass && !!symbol.className && currentClassHierarchy.has(symbolOwnerClassKey(symbol));
+    return currentClassHierarchy.has(symbol.ownerId ?? "");
   }
-  if (valuesOnly) {
+  if (valuesOnly && symbol.kind !== "global") {
     return false;
   }
-  return ["alias", "class", "type", "function"].includes(symbol.kind)
-    && (visibleTopLevelIds.has(symbol.id) || Boolean(symbol.defaultLibrary));
+  if (!["alias", "class", "type", "function", "global", "module"].includes(symbol.kind)) {
+    return false;
+  }
+  return reachableIds.has(symbol.id) || !reachable.has(symbol.name) && isImportableLibraryElement(index, symbol);
+}
+
+/** A `[[visible]]` element of a stdlib module file, which a completion can import. */
+function isImportableLibraryElement(index: WorkspaceIndex, symbol: VelaSymbol): boolean {
+  return !!symbol.defaultLibrary && symbol.visible === true && symbol.kind !== "module"
+    && symbol.moduleName !== undefined && symbol.moduleName === index.importPathForUri(symbol.uri)?.join("::");
 }
 
 function completionShadowRank(symbol: VelaSymbol): number {
@@ -1645,63 +1826,58 @@ function localScopeRange(state: FileState, symbol: VelaSymbol): VelaRange | unde
     .sort((left, right) => rangeLength(left) - rangeLength(right))[0];
 }
 
-function topLevelSymbolIdsVisibleFromModule(index: WorkspaceIndex, state: FileState, module: ModuleDeclNode | undefined): Set<string> {
-  const visible = new Set<string>();
-  if (!module) {
-    return visible;
-  }
-  for (const symbol of state.analysis.symbols) {
-    if (symbol.uri === state.uri && symbol.moduleName === module.name && isTopLevelSymbol(symbol)) {
-      visible.add(symbol.id);
-    }
-  }
-  for (const imp of module.imports) {
-    const targets = imp.wildcard || imp.modules.includes("*")
-      ? index.filesForImport(imp)
-      : imp.modules.flatMap((moduleName) => {
-        const target = index.moduleForImport(imp, moduleName);
-        return target ? [target] : [];
-      });
-    for (const target of targets) {
-      const importedModuleName = target.parse.program.modules[0]?.name;
-      for (const symbol of target.analysis.symbols) {
-        if (symbol.uri === target.uri && symbol.moduleName === importedModuleName && isTopLevelSymbol(symbol)) {
-          visible.add(symbol.id);
-        }
-      }
-    }
-  }
-  if (moduleNeedsCanonicalBool(module)) {
-    const canonical = state.analysis.symbols.find((symbol) => symbol.kind === "class" && symbol.type.kind === "class" && symbol.type.canonicalBool);
-    if (canonical) {
-      for (const symbol of state.analysis.symbols) {
-        if (symbol.uri === canonical.uri && symbol.moduleName === canonical.moduleName && isTopLevelSymbol(symbol)) visible.add(symbol.id);
-      }
-    }
-  }
-  return visible;
+/** The innermost module around `offset`, with the names its code reaches without a path. */
+function moduleScopeAt(state: FileState, offset: number): ModuleScope | undefined {
+  return lastWhere(state.analysis.moduleScopes, (scope) => containsOffset(scope.range, offset)) ?? state.analysis.moduleScopes[0];
 }
 
-function visibleTopLevelSymbolByName(
-  index: WorkspaceIndex,
-  state: FileState,
-  module: ModuleDeclNode | undefined,
-  name: string,
-  kinds: Set<string>,
-  lookups: RequestLookups,
-): VelaSymbol | undefined {
-  let byName = lookups.visibleByModule.get(module);
-  if (!byName) {
-    const ids = topLevelSymbolIdsVisibleFromModule(index, state, module);
-    byName = new Map();
-    for (const symbol of index.allSymbols()) {
-      if (ids.has(symbol.id)) {
-        byName.set(symbol.name, [...(byName.get(symbol.name) ?? []), symbol]);
+/** Every name reaching an element unprefixed at `offset`: the module's names, then the prelude's. */
+function reachableNamesAt(index: WorkspaceIndex, state: FileState, offset: number): Map<string, VelaSymbol> {
+  const names = new Map(moduleScopeAt(state, offset)?.names);
+  for (const name of Object.keys(PRELUDE)) {
+    const symbol = names.has(name) ? undefined : preludeSymbol(index, name);
+    if (symbol) {
+      names.set(name, symbol);
+    }
+  }
+  return names;
+}
+
+/** The element a prelude name reaches, from the stdlib module the prelude takes it from. */
+function preludeSymbol(index: WorkspaceIndex, name: string): VelaSymbol | undefined {
+  const module = Object.hasOwn(PRELUDE, name) ? PRELUDE[name] : undefined;
+  const key = module ? [...module, name].join("::") : undefined;
+  return key ? index.symbolLookup().byName.get(name)?.find((symbol) => symbol.key === key) : undefined;
+}
+
+/** The element `name` reaches unprefixed at `offset`, when it is one of `kinds`. */
+function visibleTopLevelSymbolByName(index: WorkspaceIndex, state: FileState, offset: number, name: string, kinds: Set<string>): VelaSymbol | undefined {
+  const symbol = moduleScopeAt(state, offset)?.names.get(name) ?? preludeSymbol(index, name);
+  return symbol && kinds.has(symbol.kind) ? symbol : undefined;
+}
+
+/** Each analysis's references in its own file by start offset, the first one kept, built on first use. */
+const referencesByOffset = new WeakMap<FileState["analysis"], Map<number, VelaReference>>();
+
+/** The symbol the analysis recorded for the name written at `range`. */
+function referencedSymbol(index: WorkspaceIndex, state: FileState, range: VelaRange): VelaSymbol | undefined {
+  let byOffset = referencesByOffset.get(state.analysis);
+  if (!byOffset) {
+    byOffset = new Map();
+    for (const ref of state.analysis.references) {
+      if (ref.uri === state.uri && !byOffset.has(ref.range.start.offset)) {
+        byOffset.set(ref.range.start.offset, ref);
       }
     }
-    lookups.visibleByModule.set(module, byName);
+    referencesByOffset.set(state.analysis, byOffset);
   }
-  return byName.get(name)?.find((symbol) => kinds.has(symbol.kind));
+  const ref = byOffset.get(range.start.offset);
+  return ref ? index.symbolById(ref.symbolId) : undefined;
+}
+
+/** The analysis's symbol of a class declared in the file. */
+function classSymbolForDecl(state: FileState, cls: ClassDeclNode): VelaSymbol | undefined {
+  return state.analysis.symbols.find((symbol) => symbol.kind === "class" && symbol.decl === cls);
 }
 
 /**
@@ -1710,8 +1886,6 @@ function visibleTopLevelSymbolByName(
  * while a request runs.
  */
 class RequestLookups {
-  /** Top-level symbols visible from each module, keyed by name in index order. */
-  readonly visibleByModule = new Map<ModuleDeclNode | undefined, Map<string, VelaSymbol[]>>();
   /** `methodSymbolsForClassSymbol` of each class symbol id. */
   readonly methodsByClass = new Map<string, readonly VelaSymbol[]>();
   /** `parentSymbolFor` of each symbol id. */
@@ -1734,13 +1908,28 @@ class RequestLookups {
   }
 }
 
-function visibleClassSymbolForInit(index: WorkspaceIndex, state: FileState, initExpr: InitExprNode, lookups: RequestLookups): VelaSymbol | undefined {
-  return visibleTopLevelSymbolByName(index, state, moduleAtOffset(state, initExpr.range.start.offset), initExpr.className, new Set(["class"]), lookups);
+/** The class an `Init<C>(...)` allocates, or the parent an OnAlloc initializer `: C(...)` initializes. */
+function visibleClassSymbolForInit(index: WorkspaceIndex, state: FileState, initExpr: InitExprNode | BaseInitNode): VelaSymbol | undefined {
+  const referenced = referencedSymbol(index, state, initExpr.classNameRange);
+  return referenced?.kind === "class"
+    ? referenced
+    : visibleTopLevelSymbolByName(index, state, initExpr.range.start.offset, initExpr.className, new Set(["class"]));
 }
 
-function visibleOnAllocSymbolForInit(index: WorkspaceIndex, state: FileState, initExpr: InitExprNode, lookups: RequestLookups): VelaSymbol | undefined {
-  const cls = visibleClassSymbolForInit(index, state, initExpr, lookups);
-  return cls ? directLifecycleSymbolForClassSymbol(index, cls, "OnAlloc") : undefined;
+/** The OnAlloc an `Init` of the class runs: its own, else the nearest inherited one. */
+function visibleOnAllocSymbolForInit(index: WorkspaceIndex, state: FileState, initExpr: InitExprNode | BaseInitNode, lookups: RequestLookups): VelaSymbol | undefined {
+  const cls = visibleClassSymbolForInit(index, state, initExpr);
+  return cls ? effectiveOnAllocSymbol(index, cls, lookups) : undefined;
+}
+
+function effectiveOnAllocSymbol(index: WorkspaceIndex, classSymbol: VelaSymbol, lookups: RequestLookups): VelaSymbol | undefined {
+  for (const cls of classHierarchySymbolsForSymbol(index, classSymbol, lookups)) {
+    const onAlloc = directLifecycleSymbolForClassSymbol(index, cls, "OnAlloc");
+    if (onAlloc) {
+      return onAlloc;
+    }
+  }
+  return undefined;
 }
 
 function classBodyCompletions(index: WorkspaceIndex, state: FileState, offset: number, lookups: RequestLookups): CompletionItem[] {
@@ -1748,7 +1937,8 @@ function classBodyCompletions(index: WorkspaceIndex, state: FileState, offset: n
   if (!cls?.parent) {
     return [];
   }
-  const parent = visibleTopLevelSymbolByName(index, state, moduleAtOffset(state, offset), cls.parent, new Set(["class", "type"]), lookups);
+  const classSymbol = classSymbolForDecl(state, cls);
+  const parent = classSymbol ? parentSymbolFor(index, classSymbol, lookups) : undefined;
   const implemented = new Set([
     ...cls.methods.map((method) => method.name),
     ...(cls.onAlloc ? [cls.onAlloc.name] : []),
@@ -1802,21 +1992,38 @@ function memberCompletions(index: WorkspaceIndex, state: FileState, dotOffset: n
   if (!actual || actual.kind !== "class") {
     return [];
   }
-  const classSymbol = classSymbolForResolvedType(index, state, actual, dotOffset, lookups);
-  const fields = actual.fields.map((field) => {
+  const classSymbol = classSymbolForResolvedType(index, state, actual, lookups);
+  const fields = actual.fields.flatMap((field) => {
     const symbol = classSymbol ? fieldSymbolForClassSymbol(index, classSymbol, field.name, lookups) : undefined;
-    return {
+    if (symbol && !memberAccessibleAt(state, dotOffset, symbol)) {
+      return [];
+    }
+    return [{
       label: field.name,
       kind: CompletionItemKind.Field,
       detail: symbol ? symbolDetail(symbol) : sourceTypeToString(field.type, field.declaredType),
       documentation: symbol?.documentation === undefined ? undefined : documentationMarkdown(symbol.documentation),
       sortText: `1_${field.name}`,
       commitCharacters: [".", ",", ";", ")", "]"],
-    };
+    }];
   });
-  const methods = (classSymbol ? methodSymbolsForClassSymbol(index, classSymbol, lookups) : methodSymbolsForClass(index, actual.name, lookups))
+  const methods = (classSymbol ? methodSymbolsForClassSymbol(index, classSymbol, lookups) : [])
+    .filter((method) => memberAccessibleAt(state, dotOffset, method))
     .map((method) => ({ label: method.name, kind: CompletionItemKind.Method, detail: symbolDetail(method), documentation: method.documentation === undefined ? undefined : documentationMarkdown(method.documentation), sortText: `2_${method.name}`, ...callCompletionInsert(method, state.text, dotOffset + 1) }));
   return [...fields, ...methods];
+}
+
+/**
+ * Whether code at `offset` may use the field or method `member`, as the checker decides: it is
+ * public (`visible`), or the code is inside the module that declares its class, nested modules
+ * included. Modules nest lexically, so that module's range in its file holds such code.
+ */
+function memberAccessibleAt(state: FileState, offset: number, member: VelaSymbol): boolean {
+  if (member.visible) {
+    return true;
+  }
+  const owner = member.uri === state.uri ? moduleAtOffset(state, member.range.start.offset) : undefined;
+  return containsOffset(owner?.range, offset);
 }
 
 function memberCompletionDotOffset(tokens: Token[], offset: number): number | undefined {
@@ -1847,13 +2054,8 @@ function memberReceiverTypeAtDot(index: WorkspaceIndex, state: FileState, dotOff
   return symbol && ["local", "param", "global", "field"].includes(symbol.kind) ? symbol.type : undefined;
 }
 
-function methodSymbolsForClass(index: WorkspaceIndex, className: string, lookups: RequestLookups): readonly VelaSymbol[] {
-  const cls = classSymbolForName(index, className);
-  return cls ? methodSymbolsForClassSymbol(index, cls, lookups) : [];
-}
-
 function classMembers(index: WorkspaceIndex, classSymbol: VelaSymbol): VelaSymbol[] {
-  return index.symbolLookup().membersByClass.get(classMemberKey(classSymbol.uri, classSymbol.moduleName, classSymbol.name)) ?? [];
+  return index.symbolLookup().membersByClass.get(classSymbol.id) ?? [];
 }
 
 function methodSymbolsForClassSymbol(index: WorkspaceIndex, classSymbol: VelaSymbol, lookups: RequestLookups): readonly VelaSymbol[] {
@@ -1896,11 +2098,6 @@ function fieldSymbolForClassSymbol(index: WorkspaceIndex, classSymbol: VelaSymbo
   return undefined;
 }
 
-function classHierarchySymbols(index: WorkspaceIndex, className: string, lookups: RequestLookups): VelaSymbol[] {
-  const cls = classSymbolForName(index, className);
-  return cls ? classHierarchySymbolsForSymbol(index, cls, lookups) : [];
-}
-
 function classHierarchySymbolsForSymbol(index: WorkspaceIndex, classSymbol: VelaSymbol, lookups: RequestLookups): VelaSymbol[] {
   const result: VelaSymbol[] = [];
   const seen = new Set<string>();
@@ -1908,63 +2105,33 @@ function classHierarchySymbolsForSymbol(index: WorkspaceIndex, classSymbol: Vela
   while (current && !seen.has(current.id)) {
     result.push(current);
     seen.add(current.id);
-    const parent = parentSymbolFor(index, current, lookups);
-    current = parent?.kind === "class" ? parent : undefined;
+    current = classParentSymbol(index, current);
   }
   return result;
 }
 
+/**
+ * The class a class inherits its members from: its declared parent class, else Storeable, the
+ * implicit root (also of a class whose parent is a `type`). The analyzer lists it last in `superIds`.
+ */
+function classParentSymbol(index: WorkspaceIndex, classSymbol: VelaSymbol): VelaSymbol | undefined {
+  const parentId = classSymbol.superIds?.at(-1);
+  const parent = parentId ? index.symbolById(parentId) : undefined;
+  return parent?.kind === "class" ? parent : undefined;
+}
+
+/** The class or `type` a class or `type` declares as its parent. */
 function parentSymbolFor(index: WorkspaceIndex, symbol: VelaSymbol, lookups: RequestLookups): VelaSymbol | undefined {
   if (!lookups.parentBySymbol.has(symbol.id)) {
-    lookups.parentBySymbol.set(symbol.id, resolveParentSymbol(index, symbol, lookups));
+    const declared = symbol.decl?.kind === "ClassDecl" ? symbol.decl.parentPath !== undefined : symbol.decl?.kind === "TypeDecl" && symbol.decl.parent !== undefined;
+    const parentId = declared ? symbol.superIds?.[0] : undefined;
+    lookups.parentBySymbol.set(symbol.id, parentId ? index.symbolById(parentId) : undefined);
   }
   return lookups.parentBySymbol.get(symbol.id);
 }
 
-function resolveParentSymbol(index: WorkspaceIndex, symbol: VelaSymbol, lookups: RequestLookups): VelaSymbol | undefined {
-  const parentName = parentNameFor(symbol);
-  if (!parentName) {
-    return undefined;
-  }
-  const state = index.get(symbol.uri);
-  if (state) {
-    const module = moduleAtOffset(state, symbol.selectionRange.start.offset);
-    const visibleParent = visibleTopLevelSymbolByName(index, state, module, parentName, new Set(["class", "type"]), lookups);
-    if (visibleParent) {
-      return visibleParent;
-    }
-  }
-  return index.symbolLookup().byName.get(parentName)?.find((candidate) => ["class", "type"].includes(candidate.kind));
-}
-
 function parentIsSymbol(index: WorkspaceIndex, child: VelaSymbol, parent: VelaSymbol, lookups: RequestLookups): boolean {
   return parentSymbolFor(index, child, lookups)?.id === parent.id;
-}
-
-function parentNameFor(symbol: VelaSymbol): string | undefined {
-  if (symbol.type.kind === "class") {
-    return symbol.type.parent;
-  }
-  if (symbol.decl?.kind === "TypeDecl") {
-    return symbol.decl.parent;
-  }
-  return undefined;
-}
-
-function classSymbolForName(index: WorkspaceIndex, className: string): VelaSymbol | undefined {
-  return index.symbolLookup().byName.get(className)?.find((symbol) => symbol.kind === "class");
-}
-
-function classSymbolVisibleAtOffset(index: WorkspaceIndex, state: FileState, className: string, offset: number, lookups: RequestLookups): VelaSymbol | undefined {
-  return visibleTopLevelSymbolByName(index, state, moduleAtOffset(state, offset), className, new Set(["class"]), lookups);
-}
-
-function classSymbolKey(symbol: VelaSymbol): string {
-  return `${symbol.uri}:${symbol.moduleName ?? ""}:${symbol.name}`;
-}
-
-function symbolOwnerClassKey(symbol: VelaSymbol): string {
-  return `${symbol.uri}:${symbol.moduleName ?? ""}:${symbol.className ?? symbol.name}`;
 }
 
 function initNamedArgContext(tokens: Token[], initExpr: InitExprNode, offset: number): { activeName?: string } | undefined {
@@ -1998,24 +2165,134 @@ function initNamedArgCompletions(index: WorkspaceIndex, state: FileState, initEx
     }));
 }
 
-function importCompletions(index: WorkspaceIndex, tokens: Token[], imp: ImportDeclNode, offset: number): CompletionItem[] {
-  const context = importCompletionContext(tokens, imp, offset);
-  const prefix = context === "module" ? imp.package : importPackagePrefixAtOffset(imp, offset);
-  const items: CompletionItem[] = index.importPackageSegments(prefix, context === "module" ? "module" : "directory").map((label) => ({
-    label,
-    kind: CompletionItemKind.Module,
-    detail: context === "module" ? "Vela import module" : "Vela import package segment",
-    documentation: documentationMarkdown(context === "module"
-      ? "Module file available from the workspace or bundled stdlib."
-      : "Package segment available from the workspace or bundled stdlib."),
-    sortText: `1_${label}`,
-    commitCharacters: context === "module" ? [",", "}"] : [":"],
-  }));
-  if (context === "module") {
+/** What a path written so far reaches: a folder, or a module with its declaration. */
+type PathTarget =
+  | { kind: "folder"; path: string[] }
+  | { kind: "module"; path: string[]; uri: string; decl: ModuleDeclNode };
+
+/**
+ * The path written before the segment at `offset` when that segment continues a path: after
+ * `a::b::`, or, inside an import, after `import` or at an element of a `{...}` list.
+ */
+function pathPrefixAt(tokens: Token[], offset: number, inImport: boolean): { prefix: string[]; listElement: boolean } | undefined {
+  const code = tokens.filter((token) => token.kind !== TokenKind.Comment && token.kind !== TokenKind.Eof);
+  let index = lastIndexWhere(code, (token) => token.range.start.offset < offset);
+  if (code[index]?.kind === TokenKind.Identifier && offset <= code[index]!.range.end.offset) {
+    index--;
+  }
+  const first = code[index];
+  const listElement = inImport && (first?.kind === TokenKind.LBrace || first?.kind === TokenKind.Comma);
+  if (first?.kind !== TokenKind.DoubleColon && !listElement && !(inImport && first?.kind === TokenKind.KwImport)) {
+    return undefined;
+  }
+  const prefix: string[] = [];
+  for (;;) {
+    while (code[index]?.kind === TokenKind.DoubleColon && code[index - 1]?.kind === TokenKind.Identifier) {
+      prefix.unshift(code[index - 1]!.value);
+      index -= 2;
+    }
+    if (!inImport || (code[index]?.kind !== TokenKind.LBrace && code[index]?.kind !== TokenKind.Comma)) {
+      return { prefix, listElement };
+    }
+    // An element of a list continues the path that owns the list.
+    let depth = 0;
+    for (; index >= 0; index--) {
+      const kind = code[index]!.kind;
+      if (kind === TokenKind.RBrace) {
+        depth++;
+      } else if (kind === TokenKind.LBrace && depth-- === 0) {
+        break;
+      }
+    }
+    index--;
+  }
+}
+
+/** The folder or module the path `segments` reaches from `offset`, starting like a path in code. */
+function pathTargetAt(index: WorkspaceIndex, state: FileState, offset: number, segments: string[]): PathTarget | undefined {
+  const [first, ...rest] = segments;
+  if (first === undefined) {
+    return undefined;
+  }
+  const named = reachableNamesAt(index, state, offset).get(first);
+  let target: PathTarget | undefined = named?.kind === "folder"
+    ? { kind: "folder", path: named.key?.split("::") ?? [first] }
+    : named?.kind === "module" && named.decl?.kind === "ModuleDecl"
+      ? { kind: "module", path: named.key?.split("::") ?? [first], uri: named.uri, decl: named.decl }
+      : undefined;
+  const own = target ? undefined : state.parse.program.modules.find((module) => module.name === first);
+  if (own) {
+    target = { kind: "module", path: [first], uri: state.uri, decl: own };
+  }
+  target ??= folderPathTarget(index, state.uri, [first]);
+  for (const segment of rest) {
+    target = target?.kind === "folder"
+      ? folderPathTarget(index, state.uri, [...target.path, segment])
+      : nestedModuleTarget(target, segment);
+  }
+  return target;
+}
+
+function folderPathTarget(index: WorkspaceIndex, uri: string, path: string[]): PathTarget | undefined {
+  const found = index.resolveModulePath(path, uri);
+  if (found?.kind === "folder") {
+    return { kind: "folder", path };
+  }
+  const file = found?.kind === "file" ? index.moduleFile(path, uri) : undefined;
+  const decl = file?.parse.program.modules[0];
+  return file && decl ? { kind: "module", path, uri: file.uri, decl } : undefined;
+}
+
+function nestedModuleTarget(target: PathTarget | undefined, segment: string): PathTarget | undefined {
+  const decl = target?.kind === "module"
+    ? target.decl.body.find((node): node is ModuleDeclNode => node.kind === "ModuleDecl" && node.name === segment)
+    : undefined;
+  return target?.kind === "module" && decl ? { ...target, path: [...target.path, segment], decl } : undefined;
+}
+
+/**
+ * Completions continuing a path: a folder's folders and module files, a module's elements and
+ * nested modules (only `[[visible]]` ones from outside it), and `*` as an import list element.
+ */
+function pathCompletions(index: WorkspaceIndex, state: FileState, offset: number, prefix: string[], inImport: boolean, listElement: boolean): CompletionItem[] {
+  if (prefix.length === 0) {
+    const ownPath = index.importPathForUri(state.uri)?.join("::");
+    return index.importPackageSegments([], state.uri)
+      .filter((name) => name !== ownPath)
+      .map((name) => pathSegmentCompletion(index, state.uri, [name], listElement));
+  }
+  const target = pathTargetAt(index, state, offset, prefix);
+  const items: CompletionItem[] = [];
+  if (target?.kind === "folder") {
+    items.push(...index.importPackageSegments(target.path, state.uri).map((name) => pathSegmentCompletion(index, state.uri, [...target.path, name], listElement)));
+  } else if (target?.kind === "module") {
+    const inside = target.uri === state.uri && containsOffset(target.decl.range, offset);
+    for (const decl of target.decl.body.filter((node) => inside || node.tags.includes("visible"))) {
+      const key = [...target.path, decl.name].join("::");
+      const symbol = decl.kind === "ModuleDecl" ? undefined : index.symbolLookup().byName.get(decl.name)?.find((candidate) => candidate.key === key);
+      items.push(symbol && !inImport ? {
+        label: decl.name,
+        kind: completionKind(symbol.kind),
+        detail: symbolDetail(symbol),
+        documentation: symbol.documentation === undefined ? undefined : documentationMarkdown(symbol.documentation),
+        sortText: `1_${decl.name}`,
+        commitCharacters: symbolCompletionCommitCharacters(symbol.kind),
+        ...callCompletionInsert(symbol, state.text, offset),
+      } : {
+        label: decl.name,
+        kind: decl.kind === "ModuleDecl" ? CompletionItemKind.Module : completionKind(declKindName(decl)),
+        detail: `${declKindName(decl)} ${key}`,
+        documentation: symbol?.documentation === undefined ? undefined : documentationMarkdown(symbol.documentation),
+        sortText: `1_${decl.name}`,
+        commitCharacters: decl.kind === "ModuleDecl" ? [":"] : undefined,
+      });
+    }
+  }
+  if (inImport && listElement && target) {
     items.unshift({
       label: "*",
       kind: CompletionItemKind.Module,
-      detail: "Wildcard import all modules in package",
+      detail: target.kind === "folder" ? "Wildcard import all modules in package" : "Wildcard import all public elements of module",
       commitCharacters: ["}"],
       sortText: "0_*",
     });
@@ -2023,26 +2300,39 @@ function importCompletions(index: WorkspaceIndex, tokens: Token[], imp: ImportDe
   return items;
 }
 
-function importCompletionContext(tokens: Token[], imp: ImportDeclNode, offset: number): "package" | "module" {
-  const importTokens = tokens.filter((token) =>
-    token.kind !== TokenKind.Comment
-    && token.range.start.offset >= imp.range.start.offset
-    && token.range.end.offset <= imp.range.end.offset);
-  const listOpen = importTokens.find((token) => token.kind === TokenKind.LBrace);
-  const listClose = importTokens.find((token) => token.kind === TokenKind.RBrace && (!listOpen || token.range.start.offset > listOpen.range.start.offset));
-  return listOpen && offset >= listOpen.range.end.offset && (!listClose || offset <= listClose.range.start.offset)
-    ? "module"
-    : "package";
+function pathSegmentCompletion(index: WorkspaceIndex, uri: string, path: string[], listElement: boolean): CompletionItem {
+  const label = path.at(-1)!;
+  const module = index.resolveModulePath(path, uri)?.kind === "file";
+  return {
+    label,
+    kind: CompletionItemKind.Module,
+    detail: module ? "Vela import module" : "Vela import package segment",
+    documentation: documentationMarkdown(module
+      ? "Module file available from the workspace or bundled stdlib."
+      : "Package segment available from the workspace or bundled stdlib."),
+    sortText: `1_${label}`,
+    commitCharacters: module && listElement ? [",", "}"] : [":"],
+  };
 }
 
-function importPackagePrefixAtOffset(imp: ImportDeclNode, offset: number): string[] {
-  for (let index = 0; index < imp.packageRanges.length; index++) {
-    const range = imp.packageRanges[index]!;
-    if (offset <= range.end.offset) {
-      return imp.package.slice(0, index);
+function declKindName(decl: DeclNode): string {
+  switch (decl.kind) {
+    case "ModuleDecl": return "module";
+    case "ClassDecl": return "class";
+    case "TypeDecl": return "type";
+    case "AliasDecl": return "alias";
+    case "FunctionDecl": return "function";
+    case "VarDecl": return "global";
+  }
+}
+
+function lastIndexWhere<T>(items: T[], predicate: (item: T) => boolean): number {
+  for (let index = items.length - 1; index >= 0; index--) {
+    if (predicate(items[index]!)) {
+      return index;
     }
   }
-  return imp.package;
+  return -1;
 }
 
 function finalizeCompletions(items: CompletionItem[]): CompletionItem[] {
@@ -2149,6 +2439,10 @@ function symbolCompletionCommitCharacters(kind: string): string[] | undefined {
 }
 
 function symbolDetail(symbol: VelaSymbol): string {
+  if (symbol.kind === "module" || symbol.kind === "folder") {
+    // The full path tells apart same-named modules and folders.
+    return `${symbol.kind} ${symbol.key ?? symbol.name}`;
+  }
   if (symbol.staticObject) return `[[static]] ${sourceTypeToString(symbol.type, symbol.declaredType)} ${symbol.name}`;
   if (symbol.kind === "function" || symbol.kind === "method") {
     return `${sourceTypeToString(symbol.returnType ?? symbol.type, symbol.declaredType)} ${symbol.name}(${symbol.params?.map((param) => `${sourceTypeToString(param.type, param.declaredType)} ${param.name}`).join(", ") ?? ""})`;
@@ -2160,7 +2454,9 @@ function symbolDetail(symbol: VelaSymbol): string {
 function symbolMarkdown(index: WorkspaceIndex, symbol: VelaSymbol, lookups: RequestLookups): string {
   const docs = symbol.documentation ? `\n\n${symbol.documentation}` : "";
   if (symbol.kind === "class" && symbol.type.kind === "class") {
-    const parent = symbol.type.parent ? ` : ${symbol.type.parent}` : "";
+    // The parent as written: the implicit Storeable root goes without saying, like Java's Object.
+    const declared = symbol.decl?.kind === "ClassDecl" ? symbol.decl.parent : undefined;
+    const parent = declared ? ` : ${declared}` : "";
     const lines = [`class ${symbol.name}${parent} // size ${symbol.type.size}`];
     for (const field of symbol.type.fields) {
       const offset = field.offset === undefined ? "" : ` // offset ${field.offset}`;
@@ -2272,6 +2568,9 @@ function moduleSymbol(module: ModuleDeclNode): DocumentSymbol {
 }
 
 function declSymbol(node: DeclNode): DocumentSymbol {
+  if (node.kind === "ModuleDecl") {
+    return moduleSymbol(node);
+  }
   if (node.kind === "ClassDecl") {
     return {
       name: node.name,
@@ -2299,10 +2598,10 @@ function declSymbol(node: DeclNode): DocumentSymbol {
     return functionSymbol(node);
   }
   return {
-    name: "name" in node ? node.name : node.kind,
+    name: node.name,
     kind: node.kind === "AliasDecl" ? SymbolKind.TypeParameter : SymbolKind.Variable,
     range: lspRange(node.range),
-    selectionRange: "nameRange" in node ? lspRange(node.nameRange) : lspRange(node.range),
+    selectionRange: lspRange(node.nameRange),
   };
 }
 
@@ -2406,15 +2705,17 @@ function tokenClassContext(state: FileState): TokenClassContext {
   };
   for (const node of allNodes(state.parse.program)) {
     if (node.kind === "ImportDecl") {
-      const imp = node as ImportDeclNode;
-      for (const range of [...imp.packageRanges, ...imp.moduleRanges]) {
-        for (const token of tokensStartingIn(range)) {
-          const stdlib = imp.package[0] === "stdlib" && containsOffset(imp.range, token.range.start.offset);
-          importPathTokens.set(token, (importPathTokens.get(token) ?? false) || stdlib);
+      // Import segments are namespaces unless they name an element; a stdlib path is the default library.
+      for (const item of (node as ImportDeclNode).items) {
+        for (const token of item.pathRanges.flatMap(tokensStartingIn)) {
+          const symbol = symbolByToken.get(token);
+          if (!symbol || symbol.kind === "module" || symbol.kind === "folder") {
+            importPathTokens.set(token, item.path[0] === "stdlib");
+          }
         }
       }
-    } else if (node.kind === "VarDecl") {
-      markTags((node as VarDeclNode).tagRanges);
+    } else if (TAGGED_DECL_KINDS.has(node.kind)) {
+      markTags((node as DeclNode).tagRanges);
     } else if (node.kind === "AsmBinding") {
       const binding = node as AsmBindingNode;
       markTags(binding.tagRanges);
@@ -2510,7 +2811,7 @@ function semanticTypeForToken(ctx: TokenClassContext, token: Token): SemanticTok
   if (symbol?.generated && symbol.kind === "param" && symbol.name === "self") {
     return undefined;
   }
-  if (symbol?.kind === "module") return SemanticTokenTypes.namespace;
+  if (symbol?.kind === "module" || symbol?.kind === "folder") return SemanticTokenTypes.namespace;
   if (symbol?.kind === "alias") return SemanticTokenTypes.type;
   if (symbol?.kind === "class") return SemanticTokenTypes.class;
   if (symbol?.kind === "type") return SemanticTokenTypes.interface;
@@ -2646,6 +2947,7 @@ function formatTokens(
   prefixOperators = new Set<number>(),
   initialIndent = 0,
   indentUnit = "    ",
+  imports: ImportDeclNode[] = [],
 ): string {
   // Output chunks: appending to and indexing one growing string re-flattens it on every token.
   const result: string[] = [];
@@ -2675,6 +2977,7 @@ function formatTokens(
   let previous: Token | undefined;
   const filteredTokens = tokens.filter((item) => item.kind !== TokenKind.Eof);
   const preservedByStart = new Map(preservedRanges.map((range) => [range.start.offset, range]));
+  const importsByStart = new Map(imports.map((imp) => [imp.range.start.offset, imp]));
   const write = (text: string) => {
     if (lineStart && text.trim()) {
       if (indent > 0) {
@@ -2707,6 +3010,27 @@ function formatTokens(
     const token = filteredTokens[index]!;
     if (previous && sourceGapHasBlankLine(text, previous.range.end.offset, token.range.start.offset)) {
       blankLine();
+    }
+    const imp = importsByStart.get(token.range.start.offset);
+    if (imp) {
+      if (!lineStart) {
+        newline();
+      }
+      importStatementLines(importShape(imp.tree), indentUnit.length * indent, indentUnit.length).forEach((line, at) => {
+        if (at > 0) {
+          newline();
+        }
+        write(`${indentUnit.repeat(line.depth)}${line.text}`);
+      });
+      while (index + 1 < filteredTokens.length && filteredTokens[index + 1]!.range.start.offset < imp.range.end.offset) {
+        index++;
+      }
+      previous = filteredTokens[index];
+      const next = filteredTokens[index + 1];
+      if (!(next?.kind === TokenKind.Comment && next.range.start.line === previous!.range.end.line)) {
+        newline();
+      }
+      continue;
     }
     const preserved = preservedByStart.get(token.range.start.offset);
     if (preserved) {
@@ -2872,179 +3196,147 @@ function isGenericAngleStart(token: Token): boolean {
 
 function organizeImportsAction(state: FileState): CodeAction | undefined {
   const edits: TextEdit[] = [];
-  for (const module of state.parse.program.modules) {
+  for (const module of fileModules(state)) {
     const imports = module.imports;
-    if (imports.length === 0) {
+    const sorted = imports.map((imp) => sortImportTree(importShape(imp.tree)))
+      .sort((left, right) => printImportTree(left).localeCompare(printImportTree(right)));
+    if (imports.every((imp, index) => printImportTree(importShape(imp.tree)) === printImportTree(sorted[index]!))) {
       continue;
     }
-    const normalized = imports.map(sortImportModules);
-    const sorted = [...normalized].sort((a, b) => formatImportStatement(a, "").localeCompare(formatImportStatement(b, "")));
-    if (imports.map((imp) => formatImportStatement(imp, "")).join("\n") === sorted.map((imp) => formatImportStatement(imp, "")).join("\n")) {
-      continue;
-    }
-    edits.push(...sorted.map((imp, index) => TextEdit.replace(lspRange(imports[index]!.range), formatImportStatement(imp, ""))));
+    edits.push(...sorted.map((shape, index) => importReplaceEdit(state, imports[index]!, [shape])));
   }
   return edits.length > 0 ? CodeAction.create("Sort imports", { changes: { [state.uri]: edits } }, CodeActionKind.SourceOrganizeImports) : undefined;
 }
 
-function sortImportModules(imp: ImportDeclNode): ImportDeclNode {
-  return imp.wildcard || imp.modules.includes("*")
-    ? imp
-    : { ...imp, modules: [...imp.modules].sort((a, b) => a.localeCompare(b)) };
-}
-
+/** Rewrites between a `*` import and the list of every name it imports. */
 function importRefactorActions(index: WorkspaceIndex, state: FileState): CodeAction[] {
   const actions: CodeAction[] = [];
-  for (const imp of state.parse.program.modules.flatMap((module) => module.imports)) {
-    const modules = wildcardModuleNames(index, imp);
-    if (modules.length === 0) {
-      continue;
-    }
-    if (imp.wildcard || imp.modules.includes("*")) {
-      const expanded = { ...imp, modules, wildcard: false };
-      actions.push(CodeAction.create(
-        `Expand wildcard import ${imp.package.join("::")}::{*}`,
-        { changes: { [state.uri]: [TextEdit.replace(lspRange(imp.range), formatImportStatement(expanded, ""))] } },
-        CodeActionKind.RefactorRewrite,
-      ));
-      continue;
-    }
-    if (sameStringSet(imp.modules, modules)) {
-      const wildcard = { ...imp, modules: ["*"], wildcard: true };
-      actions.push(CodeAction.create(
-        `Convert import list to wildcard ${imp.package.join("::")}::{*}`,
-        { changes: { [state.uri]: [TextEdit.replace(lspRange(imp.range), formatImportStatement(wildcard, ""))] } },
-        CodeActionKind.RefactorRewrite,
-      ));
+  for (const module of fileModules(state)) {
+    const bound = boundNames(module);
+    for (const imp of module.imports) {
+      const shape = importShape(imp.tree);
+      const [expanded] = expandWildcards(index, state.uri, shape, [], bound);
+      if (expanded !== shape) {
+        actions.push(CodeAction.create(
+          `Expand wildcard import ${printImportTree(shape)}`,
+          { changes: { [state.uri]: [importReplaceEdit(state, imp, [expanded!])] } },
+          CodeActionKind.RefactorRewrite,
+        ));
+      }
+      const collapsed = mapImportLists(shape, [], (path, list) => {
+        const names = list.every((child) => child.segments.length === 1 && !child.glob && !child.list) ? globNames(index, state.uri, path) : undefined;
+        return names?.length && sameStringSet(list.map((child) => child.segments[0]!), names) ? [{ segments: [], glob: true }] : list;
+      });
+      if (collapsed !== shape) {
+        actions.push(CodeAction.create(
+          `Convert import list to wildcard ${printImportTree(collapsed)}`,
+          { changes: { [state.uri]: [importReplaceEdit(state, imp, [collapsed])] } },
+          CodeActionKind.RefactorRewrite,
+        ));
+      }
     }
   }
   return actions;
 }
 
-function wildcardModuleNames(index: WorkspaceIndex, imp: ImportDeclNode): string[] {
-  const wildcard = { ...imp, modules: ["*"], wildcard: true };
-  const names = new Set<string>();
-  for (const state of index.filesForImport(wildcard)) {
-    const name = moduleFileName(state.path);
-    if (name) {
-      names.add(name);
-    }
+/**
+ * `shape` with each `*` replaced by the names it brings, as one or more trees; `[shape]` when no
+ * `*` changes. A name in `bound` is left out: the module declares or explicitly imports it already,
+ * so importing it again would be an error.
+ */
+function expandWildcards(index: WorkspaceIndex, uri: string, shape: ImportShape, prefix: string[], bound: Set<string>): ImportShape[] {
+  const path = [...prefix, ...shape.segments];
+  if (shape.list) {
+    const list = shape.list.flatMap((child) => expandWildcards(index, uri, child, path, bound));
+    return [list.length === shape.list.length && list.every((child, position) => child === shape.list![position]) ? shape : { ...shape, list }];
   }
-  return [...names].sort();
+  const names = shape.glob ? globNames(index, uri, path)?.filter((name) => !bound.has(name)) : undefined;
+  if (!names?.length) {
+    return [shape];
+  }
+  const leaves = names.map((name) => ({ segments: [name], glob: false }));
+  // A bare `*` inside braces becomes the names; `path::*` becomes `path::{names}`.
+  return shape.segments.length === 0 ? leaves : [{ segments: shape.segments, glob: false, list: leaves }];
 }
 
-function moduleFileName(path: string): string | undefined {
-  const file = path.replace(/\\/g, "/").split("/").at(-1);
-  return file?.endsWith(".vl") ? file.slice(0, -3) : undefined;
+/** The names a module binds by declaration or by an explicit (not `*`) import. */
+function boundNames(module: ModuleDeclNode): Set<string> {
+  return new Set([
+    ...module.body.map((decl) => decl.name),
+    ...module.imports.flatMap((imp) => imp.items.filter((item) => !item.glob).map((item) => item.path.at(-1)!)),
+  ]);
 }
 
-function importRenameEditsForState(
-  state: FileState,
-  renames: { oldImport: { package: string[]; moduleName: string }; newImport: { package: string[]; moduleName: string } }[],
-): TextEdit[] {
+/** The tree with each list replaced by `map(path of its owner, list)`; the tree itself when none changes. */
+function mapImportLists(shape: ImportShape, prefix: string[], map: (path: string[], list: ImportShape[]) => ImportShape[]): ImportShape {
+  if (!shape.list) {
+    return shape;
+  }
+  const path = [...prefix, ...shape.segments];
+  const children = shape.list.map((child) => mapImportLists(child, path, map));
+  const list = map(path, children);
+  return list === children && children.every((child, index) => child === shape.list![index]) ? shape : { ...shape, list };
+}
+
+/** The names `path::*` imports: a folder's modules, or a module file's `[[visible]]` elements. */
+function globNames(index: WorkspaceIndex, uri: string, path: string[]): string[] | undefined {
+  const found = path.length > 0 ? index.resolveModulePath(path, uri) : undefined;
+  if (found?.kind === "folder") {
+    return index.folderModules(path, uri);
+  }
+  const module = found?.kind === "file" ? index.moduleFile(path, uri)?.parse.program.modules[0] : undefined;
+  return module?.body.filter((decl) => decl.tags.includes("visible")).map((decl) => decl.name).sort();
+}
+
+/** Each import's leaves moved by `renames`, in place where the path before them stays, else merged into another import. */
+function importRenameEditsForState(state: FileState, renames: { oldPath: string[]; newPath: string[] }[]): TextEdit[] {
   const edits: TextEdit[] = [];
-  for (const module of state.parse.program.modules) {
-    const explicitImports = module.imports.filter((imp) => !imp.wildcard && !imp.modules.includes("*"));
-    const plans = new Map<ImportDeclNode, Map<string, { package: string[]; modules: string[] }>>();
-    const additions = new Map<ImportDeclNode, string[]>();
-    for (const imp of explicitImports) {
-      const applicable = renames.filter(({ oldImport }) =>
-        sameStringArray(imp.package, oldImport.package) && imp.modules.includes(oldImport.moduleName));
-      if (applicable.length === 0) {
-        continue;
-      }
-      const groups = new Map<string, { package: string[]; modules: string[] }>();
-      for (const moduleName of imp.modules) {
-        const rename = applicable.find(({ oldImport }) => oldImport.moduleName === moduleName);
-        const target = rename?.newImport ?? { package: imp.package, moduleName };
-        const key = target.package.join("\0");
-        const group = groups.get(key) ?? { package: target.package, modules: [] };
-        if (!group.modules.includes(target.moduleName)) {
-          group.modules.push(target.moduleName);
+  for (const module of fileModules(state)) {
+    const shapes = new Map(module.imports.map((imp) => [imp, [importShape(imp.tree)]]));
+    const changed = new Set<ImportDeclNode>();
+    for (const imp of module.imports) {
+      let shape: ImportShape | undefined = shapes.get(imp)![0]!;
+      const moved: ImportLeaf[] = [];
+      for (const rename of renames) {
+        const result: { shape: ImportShape | undefined; moved: ImportLeaf[] } = shape ? renameImportPath(shape, rename.oldPath, rename.newPath) : { shape, moved: [] };
+        if (result.moved.length > 0 || (result.shape && shape ? printImportTree(result.shape) !== printImportTree(shape) : result.shape !== shape)) {
+          changed.add(imp);
         }
-        groups.set(key, group);
+        shape = result.shape;
+        moved.push(...result.moved);
       }
-      for (const [key, group] of [...groups]) {
-        if (sameStringArray(group.package, imp.package)) {
+      const statements = shape ? [shape] : [];
+      shapes.set(imp, statements);
+      for (const leaf of moved) {
+        if (leaf.glob) {
+          statements.push({ segments: leaf.path, glob: true });
           continue;
         }
-        const existingTarget = explicitImports.find((candidate) => candidate !== imp && sameStringArray(candidate.package, group.package));
-        if (!existingTarget) {
-          continue;
+        const target = module.imports.find((other) => other !== imp && mergeInto(shapes.get(other)!, leaf.path));
+        if (target) {
+          changed.add(target);
+        } else if (!mergeInto(statements, leaf.path)) {
+          statements.push(importShapeFor(leaf.path));
         }
-        const pending = additions.get(existingTarget) ?? [];
-        for (const name of group.modules) {
-          if (!pending.includes(name) && !existingTarget.modules.includes(name)) {
-            pending.push(name);
-          }
-        }
-        additions.set(existingTarget, pending);
-        groups.delete(key);
-      }
-      plans.set(imp, groups);
-    }
-    for (const [target, names] of additions) {
-      const groups = plans.get(target);
-      if (groups) {
-        const key = target.package.join("\0");
-        const group = groups.get(key) ?? { package: target.package, modules: [...target.modules] };
-        for (const name of names) {
-          if (!group.modules.includes(name)) group.modules.push(name);
-        }
-        groups.set(key, group);
-      } else if (names.length > 0) {
-        plans.set(target, new Map([[target.package.join("\0"), { package: target.package, modules: [...target.modules, ...names] }]]));
       }
     }
-    for (const [imp, groups] of plans) {
-      const ordered = [...groups.values()].sort((left, right) =>
-        Number(!sameStringArray(left.package, imp.package)) - Number(!sameStringArray(right.package, imp.package)));
-      if (ordered.length === 0) {
-        edits.push(TextEdit.replace(lspRange(importLineRange(state, imp)), ""));
-        continue;
-      }
-      const lineStart = lineStartOffset(state.text, imp.range.start.offset);
-      const indent = state.text.slice(lineStart, imp.range.start.offset);
-      const eol = sourceEol(state.text);
-      const replacement = ordered.map((group, index) => formatImportStatement({ ...imp, package: group.package, modules: group.modules, wildcard: false }, index === 0 ? "" : indent)).join(eol);
-      edits.push(TextEdit.replace(lspRange(imp.range), replacement));
+    for (const imp of changed) {
+      edits.push(importReplaceEdit(state, imp, shapes.get(imp)!));
     }
   }
   return edits;
 }
 
-function moduleDeclarationRenameEditsForState(state: FileState, oldModuleName: string, newModuleName: string): TextEdit[] {
-  if (!validModuleName(newModuleName)) {
-    return [];
-  }
-  return state.parse.program.modules
-    .filter((module) => module.name === oldModuleName)
-    .map((module) => TextEdit.replace(lspRange(module.nameRange), newModuleName));
-}
-
-function importDeleteEditsForState(state: FileState, deletedImports: { package: string[]; moduleName: string }[]): TextEdit[] {
-  const edits: TextEdit[] = [];
-  for (const imp of state.parse.program.modules.flatMap((module) => module.imports)) {
-    if (imp.wildcard || imp.modules.includes("*")) {
-      continue;
-    }
-    const deletedNames = new Set(deletedImports
-      .filter((deleted) => sameStringArray(deleted.package, imp.package))
-      .map((deleted) => deleted.moduleName));
-    if (deletedNames.size === 0) {
-      continue;
-    }
-    const remaining = imp.modules.filter((moduleName) => !deletedNames.has(moduleName));
-    if (remaining.length === imp.modules.length) {
-      continue;
-    }
-    if (remaining.length === 0) {
-      edits.push(TextEdit.replace(lspRange(importLineRange(state, imp)), ""));
-    } else {
-      edits.push(TextEdit.replace(lspRange(imp.range), formatImportStatement({ ...imp, modules: remaining, wildcard: false }, "")));
+/** Merge `path` into the first of `statements` taking it, in place; false when none does. */
+function mergeInto(statements: ImportShape[], path: string[]): boolean {
+  for (let index = 0; index < statements.length; index++) {
+    const merged = addImportPath(statements[index]!, path);
+    if (merged) {
+      statements[index] = merged;
+      return true;
     }
   }
-  return edits;
+  return false;
 }
 
 function sameStringSet(left: string[], right: string[]): boolean {
@@ -3057,73 +3349,104 @@ function sameStringArray(left: string[], right: string[]): boolean {
   return left.length === right.length && left.every((item, index) => item === right[index]);
 }
 
+/**
+ * One action per import leaf whose name the module's code never uses: an element or module it
+ * names, or with `*`, any element of the module or module of the folder it covers.
+ */
 function unusedImportActions(index: WorkspaceIndex, state: FileState): CodeAction[] {
   const actions: CodeAction[] = [];
-  for (const module of state.parse.program.modules) {
-    const usedSymbolIds = new Set(state.analysis.references
-      .filter((ref) => ref.uri === state.uri && containsOffset(module.range, ref.range.start.offset))
-      .map((ref) => ref.symbolId));
+  for (const module of fileModules(state)) {
+    const inImport = (offset: number) => module.imports.some((imp) => containsOffset(imp.range, offset));
+    const used = state.analysis.references
+      .filter((ref) => ref.uri === state.uri && containsOffset(module.range, ref.range.start.offset) && !inImport(ref.range.start.offset))
+      .flatMap((ref) => index.symbolById(ref.symbolId) ?? []);
+    const usedIds = new Set(used.map((symbol) => symbol.id));
     for (const imp of module.imports) {
-      if (imp.wildcard || imp.modules.includes("*")) {
-        const targets = index.filesForImport(imp);
-        if (targets.length === 0) {
-          continue;
-        }
-        const exportedIds = targets.flatMap((target) => importedExportSymbols(state, target.uri).map((symbol) => symbol.id));
-        const used = exportedIds.some((id) => usedSymbolIds.has(id));
-        if (!used) {
-          actions.push(CodeAction.create(
-            `Remove unused import ${imp.package.join("::")}::{*}`,
-            { changes: { [state.uri]: [TextEdit.replace(lspRange(importLineRange(state, imp)), "")] } },
-            CodeActionKind.SourceOrganizeImports,
-          ));
-        }
-        continue;
-      }
-      for (let i = 0; i < imp.modules.length; i++) {
-        const moduleName = imp.modules[i];
-        if (!moduleName) {
-          continue;
-        }
-        const target = index.moduleForImport(imp, moduleName);
+      const shape = importShape(imp.tree);
+      for (const item of imp.items) {
+        const owner = item.pathRanges.at(-1);
+        const target = owner ? referencedSymbol(index, state, owner) : undefined;
         if (!target) {
           continue;
         }
-        const exportedIds = importedExportSymbols(state, target.uri).map((symbol) => symbol.id);
-        const used = exportedIds.some((id) => usedSymbolIds.has(id));
-        if (!used) {
-          actions.push(CodeAction.create(
-            `Remove unused import '${moduleName}'`,
-            { changes: { [state.uri]: [removeImportModuleEdit(state, imp, i)] } },
-            CodeActionKind.SourceOrganizeImports,
-          ));
+        const isUsed = item.glob
+          ? used.some((symbol) => symbol.key === `${target.key}::${symbol.name}` && (target.kind === "folder") === (symbol.kind === "module"))
+          : usedIds.has(target.id);
+        if (isUsed) {
+          continue;
         }
+        const kept = removeImportLeaves(shape, (leaf) => leaf.glob === item.glob && sameStringArray(leaf.path, item.path));
+        const title = item.glob
+          ? `Remove unused import ${kept ? `${item.path.join("::")}::*` : printImportTree(shape)}`
+          : `Remove unused import '${item.path.at(-1)}'`;
+        actions.push(CodeAction.create(title, { changes: { [state.uri]: [importReplaceEdit(state, imp, kept ? [kept] : [])] } }, CodeActionKind.SourceOrganizeImports));
       }
     }
   }
   return actions;
 }
 
-function importedExportSymbols(state: FileState, targetUri: string): VelaSymbol[] {
-  return state.analysis.symbols.filter((symbol) => symbol.uri === targetUri && ["alias", "class", "type", "function", "global"].includes(symbol.kind));
+/** The module declarations of the file, nested ones included, outermost first. */
+function fileModules(state: FileState): ModuleDeclNode[] {
+  return allNodes(state.parse.program).filter((node): node is ModuleDeclNode => node.kind === "ModuleDecl");
 }
 
-function removeImportModuleEdit(state: FileState, imp: ImportDeclNode, moduleIndex: number): TextEdit {
-  if (imp.modules.length <= 1) {
+function fileImports(state: FileState): ImportDeclNode[] {
+  return fileModules(state).flatMap((module) => module.imports);
+}
+
+/** `statements` in place of `imp`, its line removed when none remains. */
+function importReplaceEdit(state: FileState, imp: ImportDeclNode, statements: ImportShape[]): TextEdit {
+  if (statements.length === 0) {
     return TextEdit.replace(lspRange(importLineRange(state, imp)), "");
   }
-  const current = imp.moduleRanges[moduleIndex];
-  if (!current) {
-    return TextEdit.replace(lspRange(imp.range), formatImportStatement(imp, ""));
+  const indent = state.text.slice(lineStartOffset(state.text, imp.range.start.offset), imp.range.start.offset);
+  return TextEdit.replace(lspRange(imp.range), importStatementsText(state, indent, statements).slice(indent.length));
+}
+
+/** `import` statements written at `indent`, each on one line when it fits. */
+function importStatementsText(state: FileState, indent: string, statements: ImportShape[]): string {
+  return statements
+    .flatMap((shape) => importStatementLines(shape, indent.length, IMPORT_INDENT.length)
+      .map((line) => `${indent}${IMPORT_INDENT.repeat(line.depth)}${line.text}`))
+    .join(sourceEol(state.text));
+}
+
+/**
+ * The edit importing element or module `path` into `module`: merged into the import sharing the
+ * longest path prefix with it, else a new `import` statement; undefined when one imports it.
+ */
+function importPathEdit(state: FileState, module: ModuleDeclNode | undefined, path: string[]): TextEdit | undefined {
+  if (!module) {
+    return undefined;
   }
-  if (moduleIndex < imp.modules.length - 1) {
-    const next = imp.moduleRanges[moduleIndex + 1];
-    const end = next?.start.offset ?? current.end.offset;
-    return TextEdit.replace(lspRange(rangeBetween(state.text, state.uri, current.start.offset, end)), "");
+  const candidates = module.imports
+    .map((imp) => ({ imp, shape: importShape(imp.tree) }))
+    .map(({ imp, shape }) => ({ imp, shape, shared: Math.max(0, ...importLeaves(shape).map((leaf) => sharedPrefixLength(leaf.path, path))) }))
+    .filter(({ shared }) => shared > 0)
+    .sort((left, right) => right.shared - left.shared);
+  for (const { imp, shape } of candidates) {
+    const merged = addImportPath(shape, path);
+    if (merged === shape) {
+      return undefined;
+    }
+    if (merged) {
+      return importReplaceEdit(state, imp, [merged]);
+    }
   }
-  const previous = imp.moduleRanges[moduleIndex - 1];
-  const start = previous?.end.offset ?? current.start.offset;
-  return TextEdit.replace(lspRange(rangeBetween(state.text, state.uri, start, current.end.offset)), "");
+  const lastImport = module.imports.at(-1);
+  const indent = lastImport
+    ? state.text.slice(lineStartOffset(state.text, lastImport.range.start.offset), lastImport.range.start.offset)
+    : `${/^[ \t]*/u.exec(state.text.slice(lineStartOffset(state.text, module.nameRange.start.offset)))![0]}${IMPORT_INDENT}`;
+  return TextEdit.insert(importInsertPosition(module), `${importStatementsText(state, indent, [importShapeFor(path)])}${sourceEol(state.text)}`);
+}
+
+function sharedPrefixLength(left: string[], right: string[]): number {
+  let shared = 0;
+  while (shared < left.length && shared < right.length && left[shared] === right[shared]) {
+    shared++;
+  }
+  return shared;
 }
 
 function importLineRange(state: FileState, imp: ImportDeclNode): VelaRange {
@@ -3143,9 +3466,10 @@ function lineStartOffset(text: string, offset: number): number {
 
 function overrideMethodActions(index: WorkspaceIndex, state: FileState, lookups: RequestLookups): CodeAction[] {
   const actions: CodeAction[] = [];
-  for (const cls of state.parse.program.modules.flatMap((module) => module.body).filter((node): node is ClassDeclNode => node.kind === "ClassDecl" && !!node.parent)) {
-    const parent = visibleTopLevelSymbolByName(index, state, moduleAtOffset(state, cls.nameRange.start.offset), cls.parent!, new Set(["class"]), lookups);
-    if (!parent) {
+  for (const cls of allNodes(state.parse.program).filter((node): node is ClassDeclNode => node.kind === "ClassDecl").filter((node) => node.parent !== undefined)) {
+    const classSymbol = classSymbolForDecl(state, cls);
+    const parent = classSymbol ? parentSymbolFor(index, classSymbol, lookups) : undefined;
+    if (parent?.kind !== "class") {
       continue;
     }
     const missing = missingOverrideMethods(index, cls, parent, lookups);
@@ -3273,35 +3597,18 @@ function uniqueRenameCandidate(index: WorkspaceIndex, symbol: VelaSymbol, base: 
   return undefined;
 }
 
+/** One quick fix per module file declaring a `[[visible]]` element `name`, importing `module::{name}`. */
 function missingImportActions(index: WorkspaceIndex, state: FileState, name: string, diagnostic: Diagnostic): CodeAction[] {
-  const candidates = [
-    ...index.workspaceImportsForSymbol(name, state.uri),
-    ...[index.stdlibImportForSymbol(name)].filter((item): item is ImportDeclNode => !!item),
-  ];
-  const seen = new Set<string>();
-  const actions: CodeAction[] = [];
-  for (const candidate of candidates) {
-    const key = `${candidate.package.join("::")}::{${candidate.modules.join(", ")}}`;
-    if (seen.has(key)) {
-      continue;
+  const module = moduleForRange(state, diagnostic.range);
+  return index.importableElements(name, state.uri).flatMap((modulePath) => {
+    const edit = importPathEdit(state, module, [...modulePath, name]);
+    if (!edit) {
+      return [];
     }
-    seen.add(key);
-    const action = addImportAction(state, name, candidate, diagnostic);
-    if (action) {
-      actions.push(action);
-    }
-  }
-  return actions;
-}
-
-function addImportAction(state: FileState, name: string, imp: ImportDeclNode, diagnostic: Diagnostic): CodeAction | undefined {
-  const edit = importEditIfMissing(state, imp, moduleForRange(state, diagnostic.range));
-  if (!edit) {
-    return undefined;
-  }
-  const action = CodeAction.create(`Import '${name}' from ${imp.package.join("::")}::{${imp.modules.join(", ")}}`, { changes: { [state.uri]: [edit] } }, CodeActionKind.QuickFix);
-  action.diagnostics = [diagnostic];
-  return action;
+    const action = CodeAction.create(`Import '${name}' from ${modulePath.join("::")}`, { changes: { [state.uri]: [edit] } }, CodeActionKind.QuickFix);
+    action.diagnostics = [diagnostic];
+    return [action];
+  });
 }
 
 function removePrintFormatAction(state: FileState, diagnostic: Diagnostic): CodeAction | undefined {
@@ -3492,8 +3799,9 @@ function boxedPrimitiveMethodAction(index: WorkspaceIndex, state: FileState, dia
     return undefined;
   }
   const edits = [TextEdit.replace(lspRange(methodCall.obj.range), `Init<${boxed}>(${firstParam}: ${receiver})`)];
-  const importDecl = index.stdlibImportForSymbol(boxed);
-  const importEdit = importDecl ? importEditIfMissing(state, importDecl, moduleForRange(state, diagnostic.range)) : undefined;
+  const modulePath = boxedClass.moduleName?.split("::");
+  const reachable = visibleTopLevelSymbolByName(index, state, offset, boxed, new Set(["class"]))?.id === boxedClass.id;
+  const importEdit = modulePath && !reachable ? importPathEdit(state, moduleForRange(state, diagnostic.range), [...modulePath, boxed]) : undefined;
   if (importEdit) {
     edits.unshift(importEdit);
   }
@@ -3533,8 +3841,9 @@ function implementSkeletonAction(index: WorkspaceIndex, state: FileState, diagno
   const className = match[1]!;
   const methodName = match[2]!;
   const typeName = match[3]!;
-  const cls = state.parse.program.modules.flatMap((module) => module.body).find((node): node is ClassDeclNode => node.kind === "ClassDecl" && node.name === className);
-  const typeSymbol = visibleTopLevelSymbolByName(index, state, cls ? moduleAtOffset(state, cls.nameRange.start.offset) : moduleForRange(state, diagnostic.range), typeName, new Set(["type"]), lookups);
+  const cls = allNodes(state.parse.program).filter((node): node is ClassDeclNode => node.kind === "ClassDecl").find((node) => node.name === className);
+  const classSymbol = cls ? classSymbolForDecl(state, cls) : undefined;
+  const typeSymbol = (classSymbol?.superIds ?? []).flatMap((id) => index.symbolById(id) ?? []).find((symbol) => symbol.kind === "type" && symbol.name === typeName);
   const skeleton = typeSymbol?.decl?.kind === "TypeDecl" ? typeSymbol.decl.methods.find((method) => method.name === methodName) : undefined;
   if (!cls || !skeleton) {
     return undefined;
@@ -3586,7 +3895,7 @@ function methodSnippetFromDecl(method: FunctionDeclNode, effectiveType?: VelaTyp
 function methodSnippetFromSymbol(method: VelaSymbol): string {
   const returnType = sourceTypeToString(method.returnType ?? method.type, method.declaredType);
   const params = method.params?.map((param) => `${sourceTypeToString(param.type, param.declaredType)} ${param.name}`).join(", ") ?? "";
-  return `${returnType} ${method.name}(${params}) {\n    ${defaultReturnStatementForTypeText(typeToString(method.returnType ?? method.type))}\n}`;
+  return `${returnType} ${method.name}(${params}) {\n    ${defaultReturnStatementForType(method.returnType ?? method.type)}\n}`;
 }
 
 function methodStubTextFromSymbol(state: FileState, cls: ClassDeclNode, method: VelaSymbol): string {
@@ -3599,7 +3908,7 @@ function methodStubTextFromSymbol(state: FileState, cls: ClassDeclNode, method: 
   const params = method.params?.map((param) => `${sourceTypeToString(param.type, param.declaredType)} ${param.name}`).join(", ") ?? "";
   return [
     `${memberIndent}${returnType} ${method.name}(${params}) {`,
-    `${bodyIndent}${defaultReturnStatementForTypeText(typeToString(method.returnType ?? method.type))}`,
+    `${bodyIndent}${defaultReturnStatementForType(method.returnType ?? method.type)}`,
     `${memberIndent}}`,
     "",
   ].join("\n");
@@ -3616,7 +3925,12 @@ function typeExprText(typeExpr: TypeExprNode): string {
 }
 
 function defaultReturnStatement(typeExpr: TypeExprNode, effectiveType?: VelaType): string {
-  return defaultReturnStatementForTypeText(effectiveType ? typeToString(effectiveType) : typeExprText(typeExpr));
+  return effectiveType ? defaultReturnStatementForType(effectiveType) : defaultReturnStatementForTypeText(typeExprText(typeExpr));
+}
+
+/** Decided by the type, not its spelling: a class name or an alias of one is a reference too. */
+function defaultReturnStatementForType(type: VelaType): string {
+  return type.kind === "ptr" ? "ret null;" : defaultReturnStatementForTypeText(typeToString(type));
 }
 
 function defaultReturnStatementForTypeText(typeName: string): string {
@@ -3685,39 +3999,9 @@ function topLevelInsertPosition(state: FileState, module = state.parse.program.m
   return { line: module.nameRange.end.line, character: 0 };
 }
 
-function importInsertPosition(state: FileState, module = state.parse.program.modules[0]): { line: number; character: number } {
-  return topLevelInsertPosition(state, module);
-}
-
-function importEditIfMissing(state: FileState, imp: ImportDeclNode, module = state.parse.program.modules[0]): TextEdit | undefined {
-  return hasCoveringImport(module, imp)
-    ? undefined
-    : mergeImportEdit(state, imp, module) ?? TextEdit.insert(importInsertPosition(state, module), `${formatImportStatement(imp)}\n`);
-}
-
-function hasCoveringImport(module: ModuleDeclNode | undefined, requested: ImportDeclNode): boolean {
-  return !!module
-    && module.imports.some((existing) => sameStringArray(existing.package, requested.package)
-      && (existing.wildcard || existing.modules.includes("*") || requested.modules.every((moduleName) => existing.modules.includes(moduleName))));
-}
-
-function mergeImportEdit(state: FileState, requested: ImportDeclNode, module = state.parse.program.modules[0]): TextEdit | undefined {
-  if (requested.wildcard || requested.modules.includes("*")) {
-    return undefined;
-  }
-  const existing = module?.imports.find((candidate) => sameStringArray(candidate.package, requested.package) && !candidate.wildcard && !candidate.modules.includes("*"));
-  if (!existing) {
-    return undefined;
-  }
-  const missing = requested.modules.filter((moduleName) => !existing.modules.includes(moduleName));
-  if (missing.length === 0) {
-    return undefined;
-  }
-  const lastModule = existing.moduleRanges.at(-1);
-  if (lastModule) {
-    return TextEdit.insert(lspRange(lastModule).end, `, ${missing.join(", ")}`);
-  }
-  return TextEdit.replace(lspRange(existing.range), formatImportStatement({ ...existing, modules: [...existing.modules, ...missing], wildcard: false }));
+/** The line after a module's last import, or after its header. */
+function importInsertPosition(module: ModuleDeclNode): { line: number; character: number } {
+  return { line: (module.imports.at(-1)?.range ?? module.nameRange).end.line, character: 0 };
 }
 
 function moduleForRange(state: FileState, range: Range): ModuleDeclNode | undefined {
@@ -3725,11 +4009,7 @@ function moduleForRange(state: FileState, range: Range): ModuleDeclNode | undefi
 }
 
 function moduleAtOffset(state: FileState, offset: number): ModuleDeclNode | undefined {
-  return state.parse.program.modules.find((module) => containsOffset(module.range, offset)) ?? state.parse.program.modules[0];
-}
-
-function formatImportStatement(imp: ImportDeclNode, indent = "    "): string {
-  return `${indent}import ${imp.package.join("::")}::{${imp.modules.join(", ")}};`;
+  return lastWhere(fileModules(state), (module) => containsOffset(module.range, offset)) ?? state.parse.program.modules[0];
 }
 
 function extractQuotedName(message: string): string | undefined {
@@ -3771,7 +4051,36 @@ function canRenameSingleSymbolTo(index: WorkspaceIndex, symbol: VelaSymbol, newN
   if (symbol.kind === "local" || symbol.kind === "param") {
     return canRenameLocalTo(index, symbol, newName);
   }
+  if (symbol.kind === "module") {
+    return canRenameNestedModuleTo(index, symbol, newName);
+  }
   return true;
+}
+
+/** A nested module conflicts with every name declared or imported by the module that contains it. */
+function canRenameNestedModuleTo(index: WorkspaceIndex, symbol: VelaSymbol, newName: string): boolean {
+  const state = index.get(symbol.uri);
+  const container = state ? containingModuleDecl(state.parse.program.modules, symbol.decl) : undefined;
+  if (!state || !container) {
+    return false;
+  }
+  const declared = container.body.some((decl) => "name" in decl && decl.name === newName);
+  const imported = container.imports.some((imp) => imp.items.some((item) => !item.glob && item.path.at(-1) === newName));
+  return !declared && !imported;
+}
+
+function containingModuleDecl(modules: ModuleDeclNode[], decl: BaseNode | undefined): ModuleDeclNode | undefined {
+  for (const module of modules) {
+    const nested = module.body.filter((child): child is ModuleDeclNode => child.kind === "ModuleDecl");
+    if (nested.some((child) => child === decl)) {
+      return module;
+    }
+    const found = containingModuleDecl(nested, decl);
+    if (found) {
+      return found;
+    }
+  }
+  return undefined;
 }
 
 function renameSymbolsForSymbol(index: WorkspaceIndex, symbol: VelaSymbol, lookups: RequestLookups): VelaSymbol[] {
@@ -3802,7 +4111,7 @@ function overrideFamilySymbols(index: WorkspaceIndex, ownerClass: VelaSymbol, me
     && candidate.moduleName === cls.moduleName
     && candidate.name === methodName);
   const root = classHierarchySymbolsForSymbol(index, ownerClass, lookups).filter((cls) => declaredBy(cls)).at(-1) ?? ownerClass;
-  return uniqueSymbols([root, ...descendantClassSymbols(index, root, lookups)].flatMap((cls) => {
+  return uniqueSymbols([root, ...descendantClassSymbols(index, root)].flatMap((cls) => {
     const method = declaredBy(cls);
     return method ? [method] : [];
   }));
@@ -3986,7 +4295,7 @@ function canRenameFieldTo(index: WorkspaceIndex, symbol: VelaSymbol, newName: st
   }
   const relatedClasses = [
     ...classHierarchySymbolsForSymbol(index, ownerClass, lookups).filter((candidate) => candidate.id !== ownerClass.id),
-    ...descendantClassSymbols(index, ownerClass, lookups),
+    ...descendantClassSymbols(index, ownerClass),
   ];
   return !relatedClasses.some((cls) => index.allSymbols().some((candidate) =>
     candidate.kind === "field"
@@ -4132,9 +4441,11 @@ function fieldAccessorName(prefix: "Get" | "Set", fieldName: string): string {
   return `${prefix}${fieldName.charAt(0).toUpperCase()}${fieldName.slice(1)}`;
 }
 
-function descendantClassSymbols(index: WorkspaceIndex, classSymbol: VelaSymbol, lookups: RequestLookups): VelaSymbol[] {
+/** Every class below `classSymbol`, through declared parents and the implicit Storeable root. */
+function descendantClassSymbols(index: WorkspaceIndex, classSymbol: VelaSymbol): VelaSymbol[] {
   const result: VelaSymbol[] = [];
-  const queue = index.allSymbols().filter((symbol) => symbol.kind === "class" && parentIsSymbol(index, symbol, classSymbol, lookups));
+  const childrenOf = (parent: VelaSymbol) => index.allSymbols().filter((symbol) => symbol.kind === "class" && classParentSymbol(index, symbol)?.id === parent.id);
+  const queue = childrenOf(classSymbol);
   const seen = new Set<string>();
   while (queue.length > 0) {
     const current = queue.shift()!;
@@ -4143,7 +4454,7 @@ function descendantClassSymbols(index: WorkspaceIndex, classSymbol: VelaSymbol, 
     }
     seen.add(current.id);
     result.push(current);
-    queue.push(...index.allSymbols().filter((symbol) => symbol.kind === "class" && parentIsSymbol(index, symbol, current, lookups)));
+    queue.push(...childrenOf(current));
   }
   return result;
 }
@@ -4225,6 +4536,7 @@ function rangeFormattingEdit(
   preservedRanges: VelaRange[],
   prefixOperators: Set<number>,
   indentUnit: string,
+  imports: ImportDeclNode[],
 ): TextEdit | undefined {
   const offsets = lineStartOffsets(original);
   const startLine = Math.max(0, Math.min(requested.start.line, offsets.length - 1));
@@ -4232,7 +4544,9 @@ function rangeFormattingEdit(
   const endLineExclusive = Math.max(startLine + 1, Math.min(requestedEndExclusive, offsets.length));
   const startOffset = offsets[startLine] ?? 0;
   const endOffset = offsets[endLineExclusive] ?? original.length;
-  if (preservedRanges.some((range) => range.start.offset < endOffset && range.end.offset > startOffset)) {
+  const overlaps = (range: VelaRange) => range.start.offset < endOffset && range.end.offset > startOffset;
+  const cut = (range: VelaRange) => overlaps(range) && (range.start.offset < startOffset || range.end.offset > endOffset);
+  if (preservedRanges.some(overlaps) || imports.some((imp) => cut(imp.range))) {
     return undefined;
   }
   const selectedTokens = tokens.filter((token) => token.kind !== TokenKind.Eof
@@ -4252,7 +4566,8 @@ function rangeFormattingEdit(
   const eol = sourceEol(originalText || original);
   const firstTokenLine = selectedTokens[0]!.range.start.line - 1;
   const hasLeadingBlankLine = firstTokenLine > startLine;
-  let newText = normalizeEol(formatTokens(original, selectedTokens, [], prefixOperators, context.braceDepth, indentUnit), eol);
+  const selectedImports = imports.filter((imp) => overlaps(imp.range));
+  let newText = normalizeEol(formatTokens(original, selectedTokens, [], prefixOperators, context.braceDepth, indentUnit, selectedImports), eol);
   if (hasLeadingBlankLine) {
     newText = `${eol}${newText}`;
   }
@@ -4375,28 +4690,42 @@ function findImportAt(parse: ParseResult, offset: number): ImportDeclNode | unde
   return undefined;
 }
 
-function importTargetsAtOffset(index: WorkspaceIndex, state: FileState, offset: number): { range: VelaRange; targets: FileState[] } | undefined {
-  const probeOffset = navigationProbeOffset(state, offset);
-  for (const module of state.parse.program.modules) {
-    for (const imp of module.imports) {
-      for (let i = 0; i < imp.modules.length; i++) {
-        const range = imp.moduleRanges[i];
-        if (!range || !containsOffset(range, probeOffset)) {
-          continue;
+/**
+ * The module files each import segment opens: the file of a segment naming a file's module,
+ * and every module file of the folder a `*` imports from, sorted by path.
+ */
+function importTargets(index: WorkspaceIndex, state: FileState): { range: VelaRange; targets: FileState[] }[] {
+  const symbolIdsByStart = new Map(state.analysis.references
+    .filter((ref) => ref.uri === state.uri)
+    .map((ref) => [ref.range.start.offset, ref.symbolId]));
+  const symbolAt = (range: VelaRange) => index.symbolById(symbolIdsByStart.get(range.start.offset) ?? "");
+  const result: { range: VelaRange; targets: FileState[] }[] = [];
+  for (const module of allNodes(state.parse.program).filter((node): node is ModuleDeclNode => node.kind === "ModuleDecl")) {
+    for (const item of module.imports.flatMap((imp) => imp.items)) {
+      for (const range of item.pathRanges) {
+        const symbol = symbolAt(range);
+        const target = symbol?.kind === "module" ? index.get(symbol.uri) : undefined;
+        if (target && symbol?.key === index.importPathForUri(target.uri)?.join("::")) {
+          result.push({ range, targets: [target] });
         }
-        const moduleName = imp.modules[i];
-        if (!moduleName) {
-          continue;
-        }
-        const targets = moduleName === "*" ? index.filesForImport(imp) : [index.moduleForImport(imp, moduleName)].filter((target): target is FileState => !!target);
-        return { range, targets };
+      }
+      const owner = item.pathRanges.at(-1);
+      const folder = owner ? symbolAt(owner) : undefined;
+      if (item.glob && item.tree.globRange && folder?.kind === "folder") {
+        const targets = index.folderModules(item.path, state.uri)
+          .flatMap((name) => index.moduleFile([...item.path, name], state.uri) ?? [])
+          .sort((left, right) => left.path.localeCompare(right.path));
+        result.push({ range: item.tree.globRange, targets });
       }
     }
   }
-  return undefined;
+  return result;
 }
 
-function importTargetMarkdown(targets: FileState[]): string {
+function importTargetsAtOffset(index: WorkspaceIndex, state: FileState, offset: number): { range: VelaRange; targets: FileState[] } | undefined {
+  const probeOffset = navigationProbeOffset(state, offset);
+  return importTargets(index, state).find(({ range }) => containsOffset(range, probeOffset));
+}function importTargetMarkdown(targets: FileState[]): string {
   if (targets.length === 1) {
     return `Import target:\n\n\`${targets[0]!.path}\``;
   }
@@ -4413,14 +4742,14 @@ function builtinDefinitionLocation(name: string): Location | undefined {
   return Location.create(BUILTIN_VIRTUAL_URI, Range.create(line, character, line, character + name.length));
 }
 
-function documentLinkTooltip(target: FileState, fallbackModuleName: string): string {
-  return `Open ${target.parse.program.modules[0]?.name ?? fallbackModuleName}.vl`;
-}
-
-type CallableNode =
+function documentLinkTooltip(index: WorkspaceIndex, target: FileState): string {
+  const path = index.importPathForUri(target.uri);
+  return path ? `Open module ${path.join("::")}` : `Open ${target.path}`;
+}type CallableNode =
   | CallExprNode
   | MethodCallExprNode
   | InitExprNode
+  | BaseInitNode
   | MallocExprNode
   | SizeOfExprNode
   | CastExprNode
@@ -4489,17 +4818,25 @@ function matchingCloseParenOffset(tokens: Token[], openOffset: number): number |
   return undefined;
 }
 
+/** The function or method a call names. */
+function calledSymbol(index: WorkspaceIndex, state: FileState, call: CallExprNode | MethodCallExprNode, lookups: RequestLookups): VelaSymbol | undefined {
+  if (call.kind === "MethodCallExpr") {
+    return methodSymbolForCall(index, state, call, lookups);
+  }
+  const callee = call.callee;
+  if (callee.kind !== "IdentifierExpr") {
+    return undefined;
+  }
+  const referenced = referencedSymbol(index, state, callee.segmentRanges.at(-1) ?? callee.range);
+  return referenced?.kind === "function" ? referenced : undefined;
+}
+
 function signatureForCall(index: WorkspaceIndex, state: FileState, call: CallableNode, lookups: RequestLookups) {
   let symbol: VelaSymbol | undefined;
-  if (call.kind === "CallExpr") {
-    const callee = call.callee;
-    if (callee.kind === "IdentifierExpr") {
-      symbol = visibleTopLevelSymbolByName(index, state, moduleAtOffset(state, call.range.start.offset), callee.name, new Set(["function"]), lookups);
-    }
-  } else if (call.kind === "MethodCallExpr") {
-    symbol = methodSymbolForCall(index, state, call, lookups);
-  } else if (call.kind === "InitExpr") {
-    const cls = visibleClassSymbolForInit(index, state, call, lookups);
+  if (call.kind === "CallExpr" || call.kind === "MethodCallExpr") {
+    symbol = calledSymbol(index, state, call, lookups);
+  } else if (call.kind === "InitExpr" || call.kind === "BaseInit") {
+    const cls = visibleClassSymbolForInit(index, state, call);
     if (!cls) {
       return undefined;
     }
@@ -4508,8 +4845,9 @@ function signatureForCall(index: WorkspaceIndex, state: FileState, call: Callabl
       ...param,
       detail: `${param.name}: ${sourceTypeToString(param.type, param.declaredType)}`,
     }));
+    const args = params.map((param) => param.detail).join(", ");
     return signatureFromParts(
-      `Ptr<${cls.name}> Init<${cls.name}>(${params.map((param) => param.detail).join(", ")})`,
+      call.kind === "InitExpr" ? `Ptr<${cls.name}> Init<${cls.name}>(${args})` : `: ${cls.name}(${args})`,
       params,
       onAlloc?.documentation,
     );
@@ -4553,38 +4891,37 @@ function methodSymbolForCall(index: WorkspaceIndex, state: FileState, call: Meth
   if (!actual || actual.kind !== "class") {
     return undefined;
   }
-  const classSymbol = classSymbolForResolvedType(index, state, actual, call.methodRange.start.offset, lookups);
-  return (classSymbol ? methodSymbolsForClassSymbol(index, classSymbol, lookups) : methodSymbolsForClass(index, actual.name, lookups))
-    .find((method) => method.name === call.method);
+  const classSymbol = classSymbolForResolvedType(index, state, actual, lookups);
+  return classSymbol ? methodSymbolsForClassSymbol(index, classSymbol, lookups).find((method) => method.name === call.method) : undefined;
 }
 
-function classSymbolForResolvedType(index: WorkspaceIndex, state: FileState, type: Extract<VelaType, { kind: "class" }>, offset: number, lookups: RequestLookups): VelaSymbol | undefined {
+function classSymbolForResolvedType(index: WorkspaceIndex, state: FileState, type: Extract<VelaType, { kind: "class" }>, lookups: RequestLookups): VelaSymbol | undefined {
   const resolved = lookups.classSymbolsByType(state).get(type);
-  return resolved ? index.symbolById(resolved.id) ?? resolved
-    : classSymbolVisibleAtOffset(index, state, type.name, offset, lookups);
+  return resolved ? index.symbolById(resolved.id) ?? resolved : undefined;
 }
 
 type SignatureParam = { name: string; type?: VelaType; detail?: string };
 
+/** A call's parameters; `info` renders the label and documentation, which only signature help shows. */
 function signatureFromParts(label: string, params: SignatureParam[], documentation?: string) {
   return {
     params,
-    info: {
+    info: () => ({
       label,
       documentation: documentation === undefined ? undefined : documentationMarkdown(documentation),
       parameters: params.map((param) => ({ label: param.detail ?? `${typeToString(param.type)} ${param.name}` })),
-    },
+    }),
   };
 }
 
 function builtinSignature(label: string, params: SignatureParam[], documentation?: string) {
   return {
     params,
-    info: {
+    info: () => ({
       label,
       documentation: documentation === undefined ? undefined : documentationMarkdown(documentation),
       parameters: params.map((param) => ({ label: param.detail ?? param.name })),
-    },
+    }),
   };
 }
 
@@ -4651,7 +4988,7 @@ function activeParameterForCall(
   startOffset: number,
   offset: number,
 ): number {
-  if (call.kind === "InitExpr") {
+  if (call.kind === "InitExpr" || call.kind === "BaseInit") {
     const slots = callArgumentSlots(tokens, startOffset, offset);
     const namedArguments = slots.map(namedArgumentForSlot);
     const currentName = namedArguments.at(-1);
@@ -4677,6 +5014,7 @@ function callableNodes(node: BaseNode): CallableNode[] {
     item.kind === "CallExpr"
     || item.kind === "MethodCallExpr"
     || item.kind === "InitExpr"
+    || item.kind === "BaseInit"
     || item.kind === "MallocExpr"
     || item.kind === "SizeOfExpr"
     || item.kind === "CastExpr"
@@ -4745,6 +5083,7 @@ function collectNodes(node: BaseNode, result: BaseNode[], enter: ((node: BaseNod
         const fn = node as FunctionDeclNode;
         visit(fn.returnType);
         visitMany(fn.params);
+        visit(fn.baseInit);
         if (fn.bodyBlock) {
           visit(fn.bodyBlock);
         } else {
@@ -4868,6 +5207,9 @@ function collectNodes(node: BaseNode, result: BaseNode[], enter: ((node: BaseNod
       break;
     case "InitExpr":
       visitMany((node as InitExprNode).kwargs.map((arg) => arg.value));
+      break;
+    case "BaseInit":
+      visitMany((node as BaseInitNode).kwargs.map((arg) => arg.value));
       break;
     case "MallocExpr":
       visit((node as MallocExprNode).size);

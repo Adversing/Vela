@@ -1,0 +1,14 @@
+module app {
+
+    class Base {
+        I16 tag;
+        I16 Who() { ret 1; }
+    }
+    class Derived : Base {
+        I16 extra;
+        I16 Who() { ret 2; }
+    }
+
+    I16 main() { Ptr<Derived> d = Init<Derived>(); Base b = d; Ptr<Base> p = d; ret b.Who() + p.Who(); }
+    
+}

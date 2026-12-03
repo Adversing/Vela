@@ -289,11 +289,13 @@ describe("server and workspace robustness", () => {
       expect(index.allSymbols().some((symbol) => symbol.name === "DiskProbe")).toBe(false);
 
       for (let file = 0; file < 600; file++) {
-        writeFileSync(join(volatileRoot, `race-${file.toString().padStart(4, "0")}.vl`), `module race${file} { I16 Value${file}() { ret ${file}; } }`);
+        // A file declares one module named like the file (§3.5).
+        const name = `race_${file.toString().padStart(4, "0")}`;
+        writeFileSync(join(volatileRoot, `${name}.vl`), `module ${name} { [[visible]] I16 Value${file}() { ret ${file}; } }`);
       }
       const consumerPath = join(tempRoot, "consumer.vl");
       const consumerUri = pathToFileURL(consumerPath).toString();
-      writeFileSync(consumerPath, "module consumer { import volatile::{*}; I16 main() { ret Value0(); } }");
+      writeFileSync(consumerPath, "module consumer { import volatile::{*}; import volatile::race_0000::{Value0}; I16 main() { ret Value0() + race_0001::Value1(); } }");
       index.indexWorkspace();
       expect(index.allSymbols().some((symbol) => symbol.name.startsWith("Value"))).toBe(true);
       expect(index.lspDiagnostics(consumerUri).filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
@@ -333,7 +335,8 @@ describe("server and workspace robustness", () => {
       expect(result.errors.every((error) => error.path && error.message)).toBe(true);
       expect(result.errors.some((error) => ["readDirectory", "readFile", "stat"].includes(error.operation))).toBe(true);
       expect(index.allSymbols().some((symbol) => symbol.name.startsWith("Value"))).toBe(false);
-      expect(index.lspDiagnostics(consumerUri).some((diagnostic) => diagnostic.code === "vela.import.unresolved")).toBe(true);
+      // The compiler's "undefined module or folder 'volatile'" on the imports, then the names they no longer bind.
+      expect(index.lspDiagnostics(consumerUri).some((diagnostic) => diagnostic.code === "vela.sem.undefinedPath")).toBe(true);
       expect(index.lspDiagnostics(consumerUri).some((diagnostic) => diagnostic.code === "vela.sem.unknownIdentifier")).toBe(true);
     } finally {
       if (remover && remover.exitCode === null) {

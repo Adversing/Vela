@@ -1,0 +1,7 @@
+
+module lib {
+    [[visible]] class Holder {
+        [[visible]] I16 x;
+        OnAlloc() { x = 4; }
+    }
+}

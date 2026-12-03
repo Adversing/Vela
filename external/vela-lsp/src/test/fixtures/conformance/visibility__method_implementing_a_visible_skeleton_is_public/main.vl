@@ -1,0 +1,6 @@
+
+    module app {
+        import pkg::lib::{Shape, Sq};
+        I16 main() { Sq q = Init<Sq>(); Shape s = q; ret q.Area() + s.Area(); }
+    }
+    

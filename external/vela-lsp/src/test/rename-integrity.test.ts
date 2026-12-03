@@ -22,6 +22,7 @@ const REFERENCE_PROGRAM = `module app {
         Ptr<Shape> next;
         OnAlloc(I16 w) { width = w; next = null; }
         I16 Area() { ret width; }
+        U0 Grow() { width += 1; }
     }
     class Square : Shape {
         I16 Area() { ret width * width; }
@@ -30,9 +31,9 @@ const REFERENCE_PROGRAM = `module app {
     Word Twice(Word value) { ret value + value; }
     I16 main() {
         Shape s = Init<Shape>(w: 3);
-        Square q = Init<Square>();
+        Square q = Init<Square>(w: 2);
         Shape alias_view = Cast<Shape>(q);
-        {s, alias_view}.Area();
+        {s, alias_view}.Grow();
         s.SetWidth(4);
         counter += Measure(s, s) + s.GetWidth() + Twice(2);
         Int boxed = counter;
@@ -43,7 +44,7 @@ const REFERENCE_PROGRAM = `module app {
 }
 `;
 
-const DECLARED_SYMBOLS = ["Handle", "Word", "counter", "Shape", "width", "next", "Area", "Square", "Measure", "h", "p", "Twice", "value", "s", "q", "alias_view", "boxed", "total", "w"];
+const DECLARED_SYMBOLS = ["Handle", "Word", "counter", "Shape", "width", "next", "Area", "Grow", "Square", "Measure", "h", "p", "Twice", "value", "s", "q", "alias_view", "boxed", "total", "w"];
 
 const temporaryRoots: string[] = [];
 afterAll(() => {
@@ -152,8 +153,8 @@ describe("rename and references integrity (PROMPT 3.3)", () => {
 
   it("renames a constructor parameter in every Init<C> of the workspace", () => {
     const { index, uriFor } = workspace({
-      "lib/shapes.vl": "module shapes {\n    class Box {\n        I16 size;\n        OnAlloc(I16 side) { size = side; }\n    }\n}\n",
-      "app.vl": "module app {\n    import lib::{shapes};\n    I16 main() {\n        Box b = Init<Box>(side: 2);\n        ret 0;\n    }\n}\n",
+      "lib/shapes.vl": "module shapes {\n    [[visible]] class Box {\n        I16 size;\n        OnAlloc(I16 side) { size = side; }\n    }\n}\n",
+      "app.vl": "module app {\n    import lib::shapes::{Box};\n    I16 main() {\n        Box b = Init<Box>(side: 2);\n        ret 0;\n    }\n}\n",
     });
     const libUri = uriFor("lib/shapes.vl");
     const appUri = uriFor("app.vl");
@@ -165,15 +166,16 @@ describe("rename and references integrity (PROMPT 3.3)", () => {
   });
 
   it("renames a method together with its overrides in other modules and every virtual call", () => {
-    const base = "module shapes {\n    class Shape {\n        I16 Area() { ret 1; }\n    }\n}\n";
-    const app = "module app {\n    import lib::{shapes};\n    class Square : Shape {\n        I16 Area() { ret 4; }\n    }\n    I16 Measure(Shape shape) { ret shape.Area(); }\n    I16 main() {\n        Square q = Init<Square>();\n        Shape s = Cast<Shape>(q);\n        {s, s}.Area();\n        ret Measure(s) + q.Area();\n    }\n}\n";
+    // A multi-dispatch method returns U0 (language.md, multi-dispatch).
+    const base = "module shapes {\n    [[visible]] class Shape {\n        [[visible]] U0 Area() { ret; }\n    }\n}\n";
+    const app = "module app {\n    import lib::shapes::{Shape};\n    class Square : Shape {\n        U0 Area() { ret; }\n    }\n    I16 Measure(Shape shape) { shape.Area(); ret 0; }\n    I16 main() {\n        Square q = Init<Square>();\n        Shape s = Cast<Shape>(q);\n        {s, s}.Area();\n        q.Area();\n        ret Measure(s);\n    }\n}\n";
     const { index, uriFor } = workspace({ "lib/shapes.vl": base, "app.vl": app });
     const libUri = uriFor("lib/shapes.vl");
     const appUri = uriFor("app.vl");
     expect(errors(index, appUri)).toEqual([]);
 
     // Started from the override: the base declaration in the other module is renamed too.
-    const edit = rename(index, { textDocument: { uri: appUri }, position: positionOf(app, "I16 Area", 4), newName: "Surface" });
+    const edit = rename(index, { textDocument: { uri: appUri }, position: positionOf(app, "U0 Area", 3), newName: "Surface" });
     const renamedApp = applyEdits(app, edit.changes?.[appUri] ?? []);
     const renamedBase = applyEdits(base, edit.changes?.[libUri] ?? []);
     expect(renamedBase).not.toContain("Area");

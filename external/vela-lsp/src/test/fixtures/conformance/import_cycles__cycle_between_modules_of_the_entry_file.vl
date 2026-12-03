@@ -1,0 +1,5 @@
+
+    module x { import y::{Y}; [[visible]] I16 X(I16 n) { if (n == 0) { ret 2; } ret Y(n - 1); } }
+    module y { import x::{X}; [[visible]] I16 Y(I16 n) { ret X(n) * 3; } }
+    module app { import x::{X}; I16 main() { ret X(2); } }
+    

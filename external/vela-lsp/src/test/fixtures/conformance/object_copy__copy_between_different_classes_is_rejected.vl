@@ -1,0 +1,12 @@
+module app {
+
+    class Base { I16 v; }
+    class Derived : Base { I16 w; }
+    I16 main() {
+        Base b = Init<Base>();
+        Derived d = Init<Derived>();
+        *b = *d;
+        ret 0;
+    }
+    
+}

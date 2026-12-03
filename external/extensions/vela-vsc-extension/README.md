@@ -196,8 +196,31 @@ request. The extension does not contribute a debugger.
 ## Standard Library And Imports
 
 The extension packages Vela's bundled `stdlib/`, including its VelaDoc source
-blocks. Standard-library imports such as `import stdlib::{math};` and
-`import stdlib::types::{int, bool};` resolve through the language server.
+blocks. Modules are namespaces: an import names a path of folders and modules,
+then the elements it brings into scope. Standard-library and workspace imports
+resolve through the language server:
+
+```vela
+module app {
+    import stdlib::math::{Abs, Clamp};
+    import pkg::{
+        geo::{Point, Area},
+        shapes::*,
+    };
+
+    I16 main() {
+        Point p = Init<Point>(x: 1);
+        I16 total = Abs(-5) + Area() + stdlib::math::Max(1, 2);
+        Free(p);
+        ret total;
+    }
+}
+```
+
+A path from the root, such as `stdlib::math::Max`, needs no import. Prelude
+names (`Int`, `Bool`, `true`, `false`, ...) need neither. Elements of another
+module are reachable only when tagged `[[visible]]`; the code action
+"Mark 'X' [[visible]] in module M" adds the tag in the declaring file.
 Document links to stdlib open `vela-stdlib:` virtual documents with real
 stdlib source provided by the server.
 

@@ -1,0 +1,17 @@
+module app {
+
+    type Named { skeleton I16 Id(); }
+    class Direct : Named { I16 Id() { ret 1; } }
+    class Middle : Named { I16 Own() { ret 50; } I16 Id() { ret 2; } }
+    class Leaf : Middle { I16 More() { ret 60; } I16 Id() { ret 3; } }
+    I16 Read(Named n) { ret n.Id(); }
+    I16 main() {
+        Named a = Init<Direct>();
+        Named b = Init<Leaf>();
+        Middle m = Init<Middle>();
+        I16 r = Read(a) * 100 + Read(b) * 10 + Read(m);
+        Free(a); Free(b); Free(m);
+        ret r;
+    }
+    
+}

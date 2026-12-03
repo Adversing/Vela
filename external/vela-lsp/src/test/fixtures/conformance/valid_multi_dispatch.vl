@@ -1,14 +1,22 @@
 module app {
-    class Shape {
+    type Growing {
+        skeleton U0 Grow();
+    }
+    class Shape : Growing {
         I16 width;
-        I16 Area() { ret width; }
+        U0 Grow() { width = width + 1; }
+    }
+    class Label : Growing {
+        I16 size;
+        U0 Grow() { size = size + 2; }
     }
     I16 main() {
         Shape a = Init<Shape>();
-        Shape b = Init<Shape>();
-        {a, b}.Area();
+        Label b = Init<Label>();
+        {a, b}.Grow();
+        I16 total = a.width + b.size;
         Free(a);
         Free(b);
-        ret 0;
+        ret total;
     }
 }

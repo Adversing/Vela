@@ -1,0 +1,8 @@
+module app {
+
+    type A { skeleton I16 F(); }
+    type B : A { skeleton I16 G(); }
+    class C : B { I16 G() { ret 1; } }
+    I16 main() { ret 0; }
+    
+}

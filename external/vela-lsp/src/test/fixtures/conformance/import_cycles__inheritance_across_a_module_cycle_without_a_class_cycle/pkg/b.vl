@@ -1,0 +1,9 @@
+
+module b {
+    import pkg::{a};
+    [[visible]] class B {
+        [[visible]] I16 Value() { ret 1; }
+    }
+    [[visible]] I16 Read(a::A x) { B up = x; ret up.Value(); }
+    [[visible]] I16 Twice(B y) { ret y.Value() * 2; }
+}

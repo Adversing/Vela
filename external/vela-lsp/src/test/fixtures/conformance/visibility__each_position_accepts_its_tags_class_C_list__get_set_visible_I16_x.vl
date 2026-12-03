@@ -1,0 +1,4 @@
+module app {
+class C { [[get, set, visible]] I16 x; }
+I16 main() { ret 0; }
+}

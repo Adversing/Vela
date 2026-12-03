@@ -1,0 +1,5 @@
+
+module b {
+    import pkg::{a};
+    [[visible]] class B : a::A { }
+}

@@ -1,0 +1,16 @@
+
+    module app {
+        I16 count = 6;
+        module inner {
+            [[visible]] I16 Read() {
+                I16 result = 0;
+                ASM([[out]] R0 = result;) {
+                    MOV R1, =count
+                    MOVM R0, [R1]
+                }
+                ret result;
+            }
+        }
+        I16 main() { ret inner::Read(); }
+    }
+    

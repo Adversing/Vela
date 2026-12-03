@@ -1,0 +1,8 @@
+module app {
+I16 log = 0;
+
+    class A { U0 Hit() { log = 1; } }
+    class B { U0 Hit() { log = 2; } }
+    I16 main() { A x = Init<A>(); B y = Init<B>(); {x, y}.Hit(); ret log; }
+    
+}

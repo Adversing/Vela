@@ -1,0 +1,2 @@
+module two { I16 A() { ret 1; } }
+module extra { }

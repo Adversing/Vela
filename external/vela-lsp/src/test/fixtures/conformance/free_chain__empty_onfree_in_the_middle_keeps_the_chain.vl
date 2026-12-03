@@ -1,0 +1,13 @@
+module app {
+
+    I16 log = 0;
+    class A { OnFree { log = log * 10 + 1; } }
+    class B : A { OnFree {} }
+    class C : B { OnFree { log = log * 10 + 3; } }
+    I16 main() {
+        C c = Init<C>();
+        Free(c);
+        ret log;
+    }
+    
+}

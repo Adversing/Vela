@@ -1,0 +1,1 @@
+module app { import pkg::{a, b}; I16 main() { ret b::Odd(5); } }

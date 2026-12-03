@@ -1,0 +1,21 @@
+module app {
+
+    I16 log = 0;
+    I16 early = 0;
+    class A { OnFree { log = log + 1; } }
+    class B : A {
+        OnFree {
+            if (early != 0) {
+                log = log + 5;
+                ret;
+            }
+            log = log + 100;
+        }
+    }
+    I16 main() {
+        B b = Init<B>();
+        Free(b);
+        ret log;
+    }
+    
+}

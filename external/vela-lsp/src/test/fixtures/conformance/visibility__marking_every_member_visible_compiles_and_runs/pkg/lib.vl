@@ -1,0 +1,9 @@
+
+module lib {
+    [[visible]] I16 hidden = 4;
+    [[visible]] class P {
+        [[visible]] I16 secret;
+        OnAlloc() { secret = 7; }
+        [[visible]] I16 Internal() { ret 3; }
+    }
+}

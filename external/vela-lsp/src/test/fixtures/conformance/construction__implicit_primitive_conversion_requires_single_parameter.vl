@@ -1,0 +1,9 @@
+module app {
+
+    class P { I16 a; I16 b; OnAlloc(I16 x, I16 y) { a = x; b = y; } }
+    I16 main() {
+        P p = 5;
+        ret p.a;
+    }
+    
+}

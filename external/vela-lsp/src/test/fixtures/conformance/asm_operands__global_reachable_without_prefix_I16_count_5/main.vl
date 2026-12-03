@@ -1,0 +1,12 @@
+
+module app {
+    I16 count = 5;
+    I16 main() {
+        I16 result = 0;
+        ASM([[out]] R0 = result;) {
+            MOV R1, =count
+            MOVM R0, [R1]
+        }
+        ret result;
+    }
+}

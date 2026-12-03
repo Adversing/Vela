@@ -244,6 +244,139 @@ describe("Vela TextMate grammar", () => {
     expectNoScopeForLine(tokens, "#5 string data", "invalid.illegal.hash-comment.vela");
   });
 
+  it("scopes the segments of `a::b::C` paths in types and expressions as namespaces", () => {
+    const tokens = tokenize([
+      "module app {",
+      "    alias Coord <- geo::Point;",
+      "    I16 Sum(Ptr<geo::Point> p) { ret 0; }",
+      "    I16 main() {",
+      "        pkg::geo::Point p = Init<pkg::geo::Point>(x: 1);",
+      "        I16 a = stdlib::math::Abs(-5) + geo::Origin + SizeOf(geo::Point);",
+      "        ret Cast<geo::Point>(p).x;",
+      "    }",
+      "}",
+    ]);
+
+    for (const [segment, line] of [
+      ["geo", "alias Coord <- geo::Point;"],
+      ["geo", "Ptr<geo::Point> p"],
+      ["pkg", "pkg::geo::Point p ="],
+      ["geo", "pkg::geo::Point p ="],
+      ["stdlib", "stdlib::math::Abs(-5)"],
+      ["math", "stdlib::math::Abs(-5)"],
+      ["geo", "ret Cast<geo::Point>(p).x;"],
+    ] as const) {
+      expectTokenOnLine(tokens, segment, "entity.name.namespace.vela", line);
+      expectNoToken(tokens, segment, "entity.name.type.vela", line);
+    }
+    expectTokenOnLine(tokens, "::", "keyword.operator.path.vela", "stdlib::math::Abs(-5)");
+    expectTokenOnLine(tokens, "Point", "entity.name.type.vela", "pkg::geo::Point p =");
+    expectTokenOnLine(tokens, "p", "variable.other.readwrite.vela", "pkg::geo::Point p =");
+    expectTokenOnLine(tokens, "Point", "entity.name.type.vela", "Ptr<geo::Point> p");
+    expectTokenOnLine(tokens, "Point", "entity.name.type.vela", "SizeOf(geo::Point)");
+  });
+
+  it("scopes import trees with nested braces, `*` and a trailing comma", () => {
+    const tokens = tokenize([
+      "module app {",
+      "    import pkg::{",
+      "        geo::{Point, Area},",
+      "        shapes::*,",
+      "        *,",
+      "    };",
+      "    import stdlib::math::{Abs};",
+      "    I16 main() { ret 0; }",
+      "}",
+    ]);
+
+    for (const [name, line] of [["pkg", "import pkg::{"], ["geo", "geo::{Point, Area},"], ["Point", "geo::{Point, Area},"], ["shapes", "shapes::*,"], ["math", "import stdlib::math::{Abs};"], ["Abs", "import stdlib::math::{Abs};"]] as const) {
+      expectTokenOnLine(tokens, name, "entity.name.namespace.import.vela", line);
+      expectTokenOnLine(tokens, name, "meta.import.vela", line);
+    }
+    expectTokenOnLine(tokens, "{", "punctuation.definition.import-list.vela", "geo::{Point, Area},");
+    expectTokenOnLine(tokens, "*", "keyword.operator.wildcard.vela", "shapes::*,");
+    expectTokenOnLine(tokens, "*", "keyword.operator.wildcard.vela", "        *,");
+    expectTokenOnLine(tokens, ",", "punctuation.definition.import-list.vela", "        *,");
+    expectTokenOnLine(tokens, "}", "punctuation.definition.import-list.vela", "    };");
+    expectTokenOnLine(tokens, ";", "punctuation.terminator.statement.vela", "    };");
+    // The tree ends at `;`: the next declaration is not part of the import.
+    expectNoToken(tokens, "main", "meta.import.vela", "I16 main()");
+    expectTokenOnLine(tokens, "main", "entity.name.function.vela", "I16 main()");
+  });
+
+  it("scopes tags before functions, methods, classes, types, aliases and modules", () => {
+    const lines = [
+      "[[visible]] module app {",
+      "    [[visible]] module inner { }",
+      "    [[visible]] alias Word <- I16;",
+      "    [[visible]] type Shape { [[visible]] skeleton I16 Area(); }",
+      "    [[visible]] class Box { [[visible]] I16 Read() { ret 0; } [[get, visible]] I16 value; }",
+      "    [[visible]] I16 Twice(I16 v) { ret v + v; }",
+      "}",
+    ];
+    const tokens = tokenize(lines);
+
+    for (const line of lines.slice(0, -1)) {
+      expectTokenOnLine(tokens, "visible", "entity.other.attribute-name.vela", line.trim());
+      expectTokenOnLine(tokens, "[[", "punctuation.definition.attribute.begin.vela", line.trim());
+    }
+    expectTokenOnLine(tokens, "app", "entity.name.namespace.vela", "[[visible]] module app");
+    expectTokenOnLine(tokens, "Word", "entity.name.type.alias.vela", "alias Word");
+    expectTokenOnLine(tokens, "Shape", "entity.name.type.interface.vela", "type Shape");
+    expectTokenOnLine(tokens, "Box", "entity.name.type.class.vela", "class Box");
+    expectTokenOnLine(tokens, "Read", "entity.name.function.vela", "I16 Read()");
+    expectTokenOnLine(tokens, "get", "entity.other.attribute-name.vela", "[[get, visible]] I16 value;");
+    expectTokenOnLine(tokens, "Twice", "entity.name.function.vela", "I16 Twice(");
+  });
+
+  it("scopes nested modules like top-level modules", () => {
+    const tokens = tokenize([
+      "module app {",
+      "    module inner {",
+      "        [[visible]] module deep {",
+      "            I16 Leaf() { ret 1; }",
+      "        }",
+      "    }",
+      "    I16 main() { ret inner::deep::Leaf(); }",
+      "}",
+    ]);
+
+    expectTokenOnLine(tokens, "module", "keyword.control.module.vela", "    module inner {");
+    expectTokenOnLine(tokens, "inner", "entity.name.namespace.vela", "    module inner {");
+    expectTokenOnLine(tokens, "deep", "entity.name.namespace.vela", "[[visible]] module deep {");
+    expectTokenOnLine(tokens, "Leaf", "entity.name.function.vela", "I16 Leaf()");
+    expectTokenOnLine(tokens, "inner", "entity.name.namespace.vela", "ret inner::deep::Leaf();");
+    expectTokenOnLine(tokens, "deep", "entity.name.namespace.vela", "ret inner::deep::Leaf();");
+  });
+
+  it("scopes the parent of a class, a type and an OnAlloc initializer, qualified or not", () => {
+    const tokens = tokenize([
+      "module app {",
+      "    type Named : base::Thing { }",
+      "    class Label : pkg::geo::Point {",
+      "        I16 size;",
+      "        OnAlloc(I16 l) : pkg::geo::Point(x: l, y: Twice(l)) { size = l; }",
+      "    }",
+      "    class Plain : Label {",
+      "        OnAlloc() : Label(l: 1) { }",
+      "    }",
+      "}",
+    ]);
+
+    expectTokenOnLine(tokens, "Thing", "entity.other.inherited-class.vela", "type Named : base::Thing");
+    expectTokenOnLine(tokens, "base", "entity.name.namespace.vela", "type Named : base::Thing");
+    expectTokenOnLine(tokens, "Point", "entity.other.inherited-class.vela", "class Label : pkg::geo::Point");
+    expectTokenOnLine(tokens, "pkg", "entity.name.namespace.vela", "class Label : pkg::geo::Point");
+    expectTokenOnLine(tokens, "geo", "entity.name.namespace.vela", "class Label : pkg::geo::Point");
+    expectTokenOnLine(tokens, "OnAlloc", "keyword.declaration.vela", "OnAlloc(I16 l) :");
+    expectTokenOnLine(tokens, ":", "punctuation.separator.colon.vela", "OnAlloc(I16 l) :");
+    expectTokenOnLine(tokens, "Point", "entity.other.inherited-class.vela", "OnAlloc(I16 l) : pkg::geo::Point(");
+    expectTokenOnLine(tokens, "geo", "entity.name.namespace.vela", "OnAlloc(I16 l) : pkg::geo::Point(");
+    expectTokenOnLine(tokens, "Label", "entity.other.inherited-class.vela", "OnAlloc() : Label(l: 1)");
+    // A call inside the initializer's arguments is not a parent.
+    expectNoToken(tokens, "Twice", "entity.other.inherited-class.vela", "y: Twice(l)");
+  });
+
   it("tokenizes language reference constructs used by real Vela projects", () => {
     const tokens = tokenize([
       "module advanced {",

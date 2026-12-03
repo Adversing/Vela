@@ -1,0 +1,11 @@
+
+    module app {
+        import pkg::geo::*;
+        import pkg::other::*;
+        module inner {
+            I16 Area() { ret 77; }
+            [[visible]] I16 Value() { ret Area(); }
+        }
+        I16 main() { ret inner::Value(); }
+    }
+    

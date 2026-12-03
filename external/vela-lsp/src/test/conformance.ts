@@ -101,10 +101,15 @@ export function conformanceProblems(compiler: CompilerVerdict, lsp: LspVerdict):
     return [`compiler rejects (${compiler.message} at ${compiler.file}:${compiler.line}), LSP reports no error`];
   }
   if (compiler.file === undefined || compiler.line === undefined) {
-    return [];
+    // An error without a location (an imported file's module shape): the same text, wherever the LSP puts it.
+    return [...lsp.errorsByFile.values()].flat().some((diagnostic) => diagnostic.message === compiler.message)
+      ? []
+      : [`compiler error '${compiler.message}' has no LSP error with that text; LSP: ${JSON.stringify(lspMessages)}`];
   }
-  const sameLine = (lsp.errorsByFile.get(compiler.file) ?? []).some((diagnostic) => diagnostic.range.start.line === compiler.line);
-  return sameLine ? [] : [`compiler error '${compiler.message}' at ${compiler.file}:${compiler.line} has no LSP error on that line; LSP: ${JSON.stringify(
+  // The same error: on the compiler's line, with the text the compiler prints after `error: `.
+  const sameError = (lsp.errorsByFile.get(compiler.file) ?? [])
+    .some((diagnostic) => diagnostic.range.start.line === compiler.line && diagnostic.message === compiler.message);
+  return sameError ? [] : [`compiler error '${compiler.message}' at ${compiler.file}:${compiler.line} has no LSP error with that text on that line; LSP: ${JSON.stringify(
     [...lsp.errorsByFile].flatMap(([file, diagnostics]) => diagnostics.map((diagnostic) => `${file}:${diagnostic.range.start.line}: ${diagnostic.message}`)),
   )}`];
 }

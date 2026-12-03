@@ -1,5 +1,4 @@
 module app {
-    import stdlib::types::{bool};
     I16 main() {
         Bool flag = true;
         if (flag && !false || flag.Not()) {

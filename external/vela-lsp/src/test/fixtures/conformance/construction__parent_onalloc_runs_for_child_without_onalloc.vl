@@ -1,0 +1,10 @@
+module app {
+
+    class Base { I16 a; OnAlloc() { a = 4; } }
+    class Derived : Base { I16 b; }
+    I16 main() {
+        Derived d = Init<Derived>();
+        ret d.a;
+    }
+    
+}

@@ -1,0 +1,5 @@
+module app {
+    I16 main() {
+        ret nowhere::Abs(-5);
+    }
+}

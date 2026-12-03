@@ -1,0 +1,9 @@
+
+    module a {
+        [[visible]] I16 F() { ret 11; }
+    }
+    module app {
+        import a::{F};
+        I16 main() { ret F() + a::F(); }
+    }
+    

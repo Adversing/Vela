@@ -1,0 +1,1 @@
+module app { import pkg::{a, b}; I16 main() { b::Y v = 1; ret v; } }

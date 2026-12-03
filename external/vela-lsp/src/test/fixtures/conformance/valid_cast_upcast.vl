@@ -8,9 +8,10 @@ module app {
         I16 Area() { ret width * width; }
     }
     I16 main() {
-        Square q = Init<Square>();
-        Shape s = Cast<Shape>(q);
-        I16 area = s.Area();
+        Square q = Init<Square>(w: 3);
+        Shape s = q;
+        Shape t = Cast<Shape>(q);
+        I16 area = s.Area() + t.Area();
         Free(q);
         ret area;
     }

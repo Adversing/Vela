@@ -1,4 +1,4 @@
 module app {
-    import lib::{middle};
+    import lib::middle::{Twice};
     I16 main() { ret Twice(); }
 }

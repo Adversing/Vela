@@ -1,0 +1,9 @@
+module app {
+
+    class Box { I16 v; }
+    Box Copy(Box b) {
+        ret *b;
+    }
+    I16 main() { ret 0; }
+    
+}

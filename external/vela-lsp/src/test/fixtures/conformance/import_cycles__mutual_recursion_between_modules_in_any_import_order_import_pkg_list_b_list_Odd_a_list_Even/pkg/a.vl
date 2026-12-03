@@ -1,0 +1,5 @@
+
+module a {
+    import pkg::b::{Odd};
+    [[visible]] I16 Even(I16 n) { if (n == 0) { ret 1; } ret Odd(n - 1); }
+}

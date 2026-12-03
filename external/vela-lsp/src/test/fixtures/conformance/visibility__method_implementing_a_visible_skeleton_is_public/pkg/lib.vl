@@ -1,0 +1,7 @@
+
+module lib {
+    [[visible]] type Shape { skeleton I16 Area(); }
+    type Secret { skeleton I16 Code(); }
+    [[visible]] class Sq : Shape { I16 Area() { ret 9; } }
+    [[visible]] class Locked : Secret { I16 Code() { ret 1; } }
+}

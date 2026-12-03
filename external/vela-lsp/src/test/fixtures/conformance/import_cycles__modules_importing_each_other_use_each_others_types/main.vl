@@ -1,0 +1,12 @@
+
+    module app {
+        import pkg::{a, b};
+        I16 main() {
+            a::A x = a::Make(3);
+            b::B y = b::Make(4);
+            x.other = y;
+            y.other = x;
+            ret a::Partner(x).w * 10 + b::Partner(y).v;
+        }
+    }
+    

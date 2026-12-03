@@ -1,0 +1,12 @@
+module app {
+
+    I16 log = 0;
+    class A { OnAlloc() { log = log * 10 + 1; } }
+    class B : A { OnAlloc() { log = log * 10 + 2; } }
+    class C : B { OnAlloc() { log = log * 10 + 3; } }
+    I16 main() {
+        C c = Init<C>();
+        ret log;
+    }
+    
+}

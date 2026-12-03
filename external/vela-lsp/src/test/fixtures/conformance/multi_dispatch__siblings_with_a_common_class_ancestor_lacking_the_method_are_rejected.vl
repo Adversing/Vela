@@ -1,0 +1,9 @@
+module app {
+I16 log = 0;
+
+    class Base {}
+    class Left : Base { U0 Hit() {} }
+    class Right : Base { U0 Hit() {} }
+    I16 main() { Left l = Init<Left>(); Right r = Init<Right>(); {l, r}.Hit(); ret 0; }
+    
+}

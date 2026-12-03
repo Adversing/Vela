@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -232,7 +232,9 @@ module app {
     const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-source-docs-"));
     try {
       mkdirSync(join(tempRoot, "external", "vela-lsp"), { recursive: true });
-      mkdirSync(join(tempRoot, "stdlib"), { recursive: true });
+      // Every class has Storeable as its root, so the stdlib needs it (as for the compiler).
+      mkdirSync(join(tempRoot, "stdlib", "core"), { recursive: true });
+      copyFileSync(resolve("..", "..", "stdlib", "core", "storeable.vl"), join(tempRoot, "stdlib", "core", "storeable.vl"));
       if (externalDocs === "conflicting") {
         mkdirSync(join(tempRoot, "docs"));
         writeFileSync(join(tempRoot, "docs", "stdlib.md"), [
@@ -261,18 +263,18 @@ module app {
         "        # Source documentation",
         "        Source wins.",
         "    */",
-        "    I16 Documented() { ret 1; }",
-        "    I16 Undocumented() { ret 2; }",
+        "    [[visible]] I16 Documented() { ret 1; }",
+        "    [[visible]] I16 Undocumented() { ret 2; }",
         "    /*@docs   */",
-        "    I16 Empty() { ret 3; }",
-        "    I16 Missing() { ret 4; }",
+        "    [[visible]] I16 Empty() { ret 3; }",
+        "    [[visible]] I16 Missing() { ret 4; }",
         "    alias Word <- I16;",
         "    Word counter = 0;",
         "    /*@docs Source class docs. */",
-        "    class Box {",
+        "    [[visible]] class Box {",
         "        /*@docs Source field docs. */",
-        "        [[get]] I16 value;",
-        "        [[get]] I16 raw;",
+        "        [[get, visible]] I16 value;",
+        "        [[get, visible]] I16 raw;",
         "        OnAlloc() { value = 1; raw = 2; }",
         "        OnFree() { ret; }",
         "        I16 Read(I16 amount) { I16 local = amount; ret local; }",
@@ -287,7 +289,7 @@ module app {
       index.configure([tempRoot], { requireMainDiagnostic: "off", stdlibPath: join(tempRoot, "stdlib") });
       expect(index.indexWorkspace().errors).toEqual([]);
       const libraryUri = pathToFileURL(join(tempRoot, "stdlib", "math.vl")).toString();
-      const symbols = index.allSymbols().filter((symbol) => symbol.defaultLibrary && symbol.moduleName === "math");
+      const symbols = index.allSymbols().filter((symbol) => symbol.defaultLibrary && symbol.moduleName === "stdlib::math");
 
       expect(findSymbol(symbols, "Documented", "function").documentation).toBe("# Source documentation\nSource wins.");
       expect(findSymbol(symbols, "Empty", "function").documentation).toBe("");
@@ -317,7 +319,7 @@ module app {
       expect(localSymbols.every((symbol) => symbol.documentation === undefined)).toBe(true);
 
       const source = `module app {
-    import stdlib::{math};
+    import stdlib::math::{Box, Documented, Undocumented, Empty, Missing};
     I16 main() {
         Box box = Init<Box>();
         Documented();
@@ -389,10 +391,10 @@ module app {
       const appUri = pathToFileURL(appPath).toString();
       const librarySource = (documentation?: string) => `module math {
     ${documentation === undefined ? "// No VelaDoc remains." : `/*@docs ${documentation} */`}
-    I16 Add(I16 left, I16 right) { ret left + right; }
+    [[visible]] I16 Add(I16 left, I16 right) { ret left + right; }
 }`;
       writeFileSync(libraryPath, librarySource("Imported v1."));
-      writeFileSync(appPath, "module app { import lib::{math}; I16 main() { ret Add(1, 2); } }");
+      writeFileSync(appPath, "module app { import lib::math::{Add}; I16 main() { ret Add(1, 2); } }");
 
       const index = new WorkspaceIndex(resolve("."));
       index.configure([tempRoot], { projectRoot: tempRoot, requireMainDiagnostic: "off" });

@@ -27,26 +27,27 @@ function stdlibIndex(): { index: WorkspaceIndex; tempRoot: string; result: Works
   return { index, tempRoot, result };
 }
 
-function declaredDocumentation(state: FileState): DocumentedDeclaration[] {
+/** The declarations of `state`, whose top-level module has the full path `modulePath` (`stdlib::types::bool`). */
+function declaredDocumentation(state: FileState, modulePath: string): DocumentedDeclaration[] {
   const result: DocumentedDeclaration[] = [];
   for (const module of state.parse.program.modules) {
-    result.push({ moduleName: module.name, name: module.name, kind: "module", documentation: module.documentation });
+    result.push({ moduleName: modulePath, name: module.name, kind: "module", documentation: module.documentation });
     for (const declaration of module.body) {
       switch (declaration.kind) {
         case "AliasDecl":
-          result.push({ moduleName: module.name, name: declaration.name, kind: "alias", documentation: declaration.documentation });
+          result.push({ moduleName: modulePath, name: declaration.name, kind: "alias", documentation: declaration.documentation });
           break;
         case "VarDecl":
-          result.push({ moduleName: module.name, name: declaration.name, kind: "global", documentation: declaration.documentation });
+          result.push({ moduleName: modulePath, name: declaration.name, kind: "global", documentation: declaration.documentation });
           break;
         case "FunctionDecl":
-          result.push({ moduleName: module.name, name: declaration.name, kind: "function", documentation: declaration.documentation });
+          result.push({ moduleName: modulePath, name: declaration.name, kind: "function", documentation: declaration.documentation });
           break;
         case "ClassDecl":
-          result.push({ moduleName: module.name, name: declaration.name, kind: "class", documentation: declaration.documentation });
+          result.push({ moduleName: modulePath, name: declaration.name, kind: "class", documentation: declaration.documentation });
           for (const field of declaration.fields) {
             result.push({
-              moduleName: module.name,
+              moduleName: modulePath,
               className: declaration.name,
               name: field.name,
               kind: "field",
@@ -56,7 +57,7 @@ function declaredDocumentation(state: FileState): DocumentedDeclaration[] {
           for (const method of [declaration.onAlloc, declaration.onFree, ...declaration.methods]) {
             if (method && !method.generated) {
               result.push({
-                moduleName: module.name,
+                moduleName: modulePath,
                 className: declaration.name,
                 name: method.name,
                 kind: "method",
@@ -66,10 +67,10 @@ function declaredDocumentation(state: FileState): DocumentedDeclaration[] {
           }
           break;
         case "TypeDecl":
-          result.push({ moduleName: module.name, name: declaration.name, kind: "type", documentation: declaration.documentation });
+          result.push({ moduleName: modulePath, name: declaration.name, kind: "type", documentation: declaration.documentation });
           for (const method of declaration.methods) {
             result.push({
-              moduleName: module.name,
+              moduleName: modulePath,
               className: declaration.name,
               name: method.name,
               kind: "method",
@@ -77,7 +78,7 @@ function declaredDocumentation(state: FileState): DocumentedDeclaration[] {
             });
           }
           break;
-        case "ImportDecl":
+        case "ModuleDecl":
           break;
       }
     }
@@ -116,11 +117,12 @@ describe("standard-library source documentation", () => {
         expect(state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1), state.path).toEqual([]);
       }
 
-      const declarations = index.allFiles().flatMap(declaredDocumentation);
+      const declarations = index.allFiles().flatMap((state) => declaredDocumentation(state, index.importPathForUri(state.uri)!.join("::")));
       expect(declarations).toHaveLength(176);
       expect(declarations.filter((declaration) => !declaration.documentation?.trim())).toEqual([]);
 
-      const symbols = index.allSymbols().filter((symbol) => symbol.defaultLibrary);
+      // Folders (`stdlib::types`) are symbols for import paths, not declarations.
+      const symbols = index.allSymbols().filter((symbol) => symbol.defaultLibrary && symbol.kind !== "folder");
       expect(symbols).toHaveLength(185);
       for (const declaration of declarations) {
         const symbol = symbols.find((candidate) =>
@@ -164,8 +166,7 @@ describe("standard-library source documentation", () => {
     try {
       expect(result.errors).toEqual([]);
       const source = `module app {
-    import stdlib::{math};
-    import stdlib::types::{array};
+    import stdlib::math::{Clamp};
 
     I16 main() {
         Array values = Init<Array>(cap: 4);

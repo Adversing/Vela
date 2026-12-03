@@ -1,0 +1,39 @@
+module app {
+    import pkg::{
+        geo::{Point, Origin, MakePoint},
+        shapes::{*},
+        util,
+    };
+
+    [[visible]] module inner {
+        [[visible]] alias Coord <- I16;
+        [[visible]] type Named : pkg::shapes::Shape {
+            skeleton I16 Id();
+        }
+        [[visible]] I16 Twice(Coord value) { ret value + value; }
+    }
+
+    [[visible]] class Labelled : pkg::geo::Point {
+        [[visible]] I16 label;
+        OnAlloc(I16 l) : Point(x: l, y: 2) { label = l; }
+        [[visible]] I16 Sum() { ret x + y + label; }
+    }
+
+    class Tagged : inner::Named {
+        I16 Area() { ret 1; }
+        I16 Id() { ret 7; }
+    }
+
+    [[visible]] alias PointRef <- Ptr<pkg::geo::Point>;
+
+    I16 main() {
+        Labelled l = Init<Labelled>(l: 3);
+        pkg::geo::Point p = MakePoint(1);
+        PointRef ref = Cast<Ptr<pkg::geo::Point>>(l);
+        U16 size = SizeOf(pkg::geo::Point);
+        I16 total = l.Sum() + inner::Twice(p.x) + util::Inc(Origin) + ref.x + pkg::geo::Origin + Cast<I16>(size);
+        Free(l);
+        Free(p);
+        ret total;
+    }
+}

@@ -1,0 +1,8 @@
+module app {
+
+    I16 log = 0;
+    class Base { OnFree { log = log * 10 + 1; } }
+    class Derived : Base { OnFree { log = log * 10 + 2; } }
+    I16 main() { Base b = Init<Derived>(); Free(b); ret log; }
+    
+}

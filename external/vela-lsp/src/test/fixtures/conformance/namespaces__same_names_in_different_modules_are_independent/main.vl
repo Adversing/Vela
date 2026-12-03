@@ -1,0 +1,11 @@
+
+    module app {
+        import pkg::{geo, other};
+        I16 Area() { ret 500; }
+        I16 main() {
+            geo::Point g = Init<geo::Point>(x0: 1);
+            other::Point o = Init<other::Point>(y0: 2);
+            ret Area() + geo::Area() + other::Area() + g.Scale() * 10 + o.Scale();
+        }
+    }
+    

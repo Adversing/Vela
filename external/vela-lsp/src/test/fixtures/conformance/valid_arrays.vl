@@ -1,5 +1,4 @@
 module app {
-    import stdlib::types::{array, bool};
     I16 main() {
         Array a = Init<Array>(cap: 4);
         Bool pushed = a.TryPush(7);

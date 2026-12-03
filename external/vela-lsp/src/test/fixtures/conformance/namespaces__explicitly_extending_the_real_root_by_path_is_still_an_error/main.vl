@@ -1,0 +1,7 @@
+
+    module app {
+        class Storeable { I16 x; }
+        class Bad : stdlib::core::storeable::Storeable { }
+        I16 main() { ret 0; }
+    }
+    

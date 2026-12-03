@@ -278,10 +278,12 @@ export interface VelaDiagnostic {
   source?: string;
   hint?: string;
   related?: { message: string; range: VelaRange }[];
+  /** For an access to a private element: the id of the symbol that `[[visible]]` would publish. */
+  privateSymbolId?: string;
 }
 
 export function toLspDiagnostic(diagnostic: VelaDiagnostic): Diagnostic {
-  return Diagnostic.create(
+  const lsp = Diagnostic.create(
     lspRange(diagnostic.range),
     diagnostic.hint ? `${diagnostic.message}\n${diagnostic.hint}` : diagnostic.message,
     diagnostic.severity,
@@ -291,6 +293,15 @@ export function toLspDiagnostic(diagnostic: VelaDiagnostic): Diagnostic {
       DiagnosticRelatedInformation.create(locationFromRange(item.range), item.message),
     ),
   );
+  if (diagnostic.privateSymbolId) {
+    lsp.data = { privateSymbolId: diagnostic.privateSymbolId } satisfies DiagnosticData;
+  }
+  return lsp;
+}
+
+/** What a diagnostic carries for its code actions. */
+export interface DiagnosticData {
+  privateSymbolId?: string;
 }
 
 export interface BaseNode {
@@ -304,42 +315,73 @@ export interface ProgramNode extends BaseNode {
   modules: ModuleDeclNode[];
 }
 
-export interface ModuleDeclNode extends BaseNode {
+/** A path as written, `a::b::C`: one name and one range per segment. */
+export interface PathSegments {
+  segments: string[];
+  segmentRanges: VelaRange[];
+}
+
+/** The `[[...]]` list before a declaration; the checker validates it for the position. */
+export interface TaggedNode {
+  tags: string[];
+  tagRanges: VelaRange[];
+}
+
+export interface ModuleDeclNode extends BaseNode, TaggedNode {
   kind: "ModuleDecl";
   name: string;
   nameRange: VelaRange;
   imports: ImportDeclNode[];
+  /** Declarations, including nested modules, in source order. */
   body: DeclNode[];
+}
+
+/**
+ * One import tree, `path`, `path::*` or `path::{list}`. `segments` is the path
+ * this node adds to its parent's; a bare `*` inside braces has no segments.
+ */
+export interface ImportTreeNode extends BaseNode, PathSegments {
+  kind: "ImportTree";
+  /** The `*` ending this node, when it imports every element. */
+  globRange?: VelaRange;
+  /** The braced list ending this node, with the range of `{ ... }`. */
+  list?: ImportTreeNode[];
+  listRange?: VelaRange;
+}
+
+/** One leaf of an import tree: the full path of an element, or of a module or folder with `*`. */
+export interface ImportItemNode extends BaseNode {
+  kind: "ImportItem";
+  path: string[];
+  pathRanges: VelaRange[];
+  glob: boolean;
+  /** The tree node that ends with this item. */
+  tree: ImportTreeNode;
 }
 
 export interface ImportDeclNode extends BaseNode {
   kind: "ImportDecl";
-  package: string[];
-  packageRanges: VelaRange[];
-  modules: string[];
-  moduleRanges: VelaRange[];
-  wildcard: boolean;
+  tree: ImportTreeNode;
+  items: ImportItemNode[];
 }
 
-export interface AliasDeclNode extends BaseNode {
+export interface AliasDeclNode extends BaseNode, TaggedNode {
   kind: "AliasDecl";
   name: string;
   nameRange: VelaRange;
   targetType: TypeExprNode;
 }
 
-export interface VarDeclNode extends BaseNode {
+export interface VarDeclNode extends BaseNode, TaggedNode {
   kind: "VarDecl";
   typeExpr: TypeExprNode;
   name: string;
   nameRange: VelaRange;
   initializer?: ExprNode;
-  tags: string[];
-  tagRanges: VelaRange[];
   generated?: boolean;
 }
 
-export interface FunctionDeclNode extends BaseNode {
+export interface FunctionDeclNode extends BaseNode, TaggedNode {
   kind: "FunctionDecl";
   returnType: TypeExprNode;
   name: string;
@@ -348,7 +390,23 @@ export interface FunctionDeclNode extends BaseNode {
   body: StmtNode[];
   bodyBlock?: BlockStmtNode;
   isSkeleton: boolean;
+  /** OnAlloc only: `: Parent(name: value, ...)` between the parameters and the body. */
+  baseInit?: BaseInitNode;
   generated?: boolean;
+}
+
+export interface BaseInitNode extends BaseNode, PathSegments {
+  kind: "BaseInit";
+  /** The parent as written, segments joined with `::`. */
+  className: string;
+  classNameRange: VelaRange;
+  kwargs: NamedArgumentNode[];
+}
+
+export interface NamedArgumentNode {
+  name: string;
+  nameRange: VelaRange;
+  value: ExprNode;
 }
 
 export interface ParamDeclNode extends BaseNode {
@@ -358,29 +416,32 @@ export interface ParamDeclNode extends BaseNode {
   nameRange: VelaRange;
 }
 
-export interface ClassDeclNode extends BaseNode {
+export interface ClassDeclNode extends BaseNode, TaggedNode {
   kind: "ClassDecl";
   name: string;
   nameRange: VelaRange;
+  /** The parent as written, segments joined with `::`. */
   parent?: string;
   parentRange?: VelaRange;
+  parentPath?: PathSegments;
   fields: VarDeclNode[];
   methods: FunctionDeclNode[];
   onAlloc?: FunctionDeclNode;
   onFree?: FunctionDeclNode;
 }
 
-export interface TypeDeclNode extends BaseNode {
+export interface TypeDeclNode extends BaseNode, TaggedNode {
   kind: "TypeDecl";
   name: string;
   nameRange: VelaRange;
   parent?: string;
   parentRange?: VelaRange;
+  parentPath?: PathSegments;
   methods: FunctionDeclNode[];
 }
 
 export type DeclNode =
-  | ImportDeclNode
+  | ModuleDeclNode
   | AliasDeclNode
   | VarDeclNode
   | FunctionDeclNode
@@ -389,7 +450,8 @@ export type DeclNode =
 
 export type TypeExprNode = NamedTypeNode | PtrTypeNode | MissingTypeNode;
 
-export interface NamedTypeNode extends BaseNode {
+/** A named type, `I16`, `Point` or `geo::Point`: `name` joins the segments with `::`. */
+export interface NamedTypeNode extends BaseNode, PathSegments {
   kind: "NamedType";
   name: string;
   nameRange: VelaRange;
@@ -548,7 +610,8 @@ export interface NullLiteralNode extends BaseExprNode {
   kind: "NullLiteral";
 }
 
-export interface IdentifierExprNode extends BaseExprNode {
+/** A name or a path, `x` or `geo::Area`: `name` joins the segments with `::`. */
+export interface IdentifierExprNode extends BaseExprNode, PathSegments {
   kind: "IdentifierExpr";
   name: string;
   nameRange: VelaRange;
@@ -616,9 +679,11 @@ export interface CastExprNode extends BaseExprNode {
 
 export interface InitExprNode extends BaseExprNode {
   kind: "InitExpr";
+  /** The class as written, segments joined with `::`. */
   className: string;
   classNameRange: VelaRange;
-  kwargs: { name: string; nameRange: VelaRange; value: ExprNode }[];
+  classPath: PathSegments;
+  kwargs: NamedArgumentNode[];
 }
 
 export interface MallocExprNode extends BaseExprNode {
@@ -647,10 +712,44 @@ export type VelaType =
   | { kind: "void" }
   | { kind: "int"; bits: 8 | 16; signed: boolean }
   | { kind: "float"; bits: 16 }
-  | { kind: "ptr"; inner: VelaType; implicitClassReference?: boolean }
-  | { kind: "class"; name: string; parent?: string; fields: ClassFieldInfo[]; methods: string[]; size: number; vtable: Record<string, number>; canonicalBool?: boolean }
-  | { kind: "interface"; name: string; methods: string[] }
+  /** `sourceName` is the spelling a declaration used; like `implicitClassReference` it is not part of the identity. */
+  | { kind: "ptr"; inner: VelaType; implicitClassReference?: boolean; sourceName?: string }
+  | ClassType
+  | InterfaceType
   | { kind: "unknown"; name: string };
+
+/**
+ * A class: one object per class, identified by `key`, its full path (`pkg::geo::Point`).
+ * `name` is the declared name shown in messages; layout data completes it later.
+ */
+export interface ClassType {
+  kind: "class";
+  key: string;
+  name: string;
+  /** Key of the parent class: the declared one, else Storeable (none for Storeable itself). */
+  parent?: string;
+  /** Key of the `type` the class declares as its parent. */
+  interface?: string;
+  /** Keys of every ancestor, nearest first: the `type` chain, then the parent class and its ancestors. */
+  ancestors: string[];
+  fields: ClassFieldInfo[];
+  methods: string[];
+  size: number;
+  vtable: Record<string, number>;
+  canonicalBool?: boolean;
+}
+
+/** A `type`: identified by `key`, its full path; `name` is the declared name. */
+export interface InterfaceType {
+  kind: "interface";
+  key: string;
+  name: string;
+  methods: string[];
+  /** Key of the `type` this one extends. */
+  parent?: string;
+  /** Keys of the `type`s it extends, nearest first. */
+  ancestors: string[];
+}
 
 export interface ClassFieldInfo {
   name: string;
@@ -690,7 +789,7 @@ export function typeToString(type: VelaType | undefined): string {
     case "float":
       return `F${type.bits}`;
     case "ptr":
-      return `Ptr<${typeToString(type.inner)}>`;
+      return type.sourceName ?? pointerSpelling(type);
     case "class":
       return type.name;
     case "interface":
@@ -698,6 +797,14 @@ export function typeToString(type: VelaType | undefined): string {
     case "unknown":
       return type.name;
   }
+}
+
+/**
+ * An inferred address has no declared spelling: inner pointers expand, so `&object`
+ * shows `Ptr<Ptr<Box>>` even when the object was declared with the shorthand `Box`.
+ */
+function pointerSpelling(type: VelaType & { kind: "ptr" }): string {
+  return `Ptr<${type.inner.kind === "ptr" ? pointerSpelling(type.inner) : typeToString(type.inner)}>`;
 }
 
 /** Render a declaration without confusing its source spelling with its ABI type. */
@@ -761,9 +868,9 @@ export function typeEquals(left: VelaType, right: VelaType): boolean {
     case "ptr":
       return right.kind === "ptr" && typeEquals(left.inner, right.inner);
     case "class":
-      return right.kind === "class" && left.name === right.name;
+      return right.kind === "class" && left.key === right.key;
     case "interface":
-      return right.kind === "interface" && left.name === right.name;
+      return right.kind === "interface" && left.key === right.key;
     case "unknown":
       return right.kind === "unknown";
   }
@@ -789,6 +896,10 @@ export function typesCompatible(target: VelaType, source: VelaType): boolean {
     return true;
   }
   if (target.kind === "ptr" && source.kind === "ptr") {
+    if (isObjectReference(target)) {
+      // Upcast only at the object-reference level. Ptr<U0> needs Cast; the checker admits the `null` literal itself.
+      return isObjectReference(source) && isSubtype(source.inner, target.inner);
+    }
     if (target.inner.kind === "void" || source.inner.kind === "void") {
       return true;
     }
@@ -797,12 +908,28 @@ export function typesCompatible(target: VelaType, source: VelaType): boolean {
   return false;
 }
 
+/** A reference to an object: `Ptr<C>` (spelled `C`) for a class or `type` C. */
+export function isObjectReference(type: VelaType): type is { kind: "ptr"; inner: ClassType | InterfaceType } {
+  return type.kind === "ptr" && (type.inner.kind === "class" || type.inner.kind === "interface");
+}
+
+/** Whether class or `type` `source` is `target` or derives from it. */
+export function isSubtype(source: VelaType, target: VelaType): boolean {
+  if (typeEquals(source, target)) {
+    return true;
+  }
+  return (source.kind === "class" || source.kind === "interface")
+    && (target.kind === "class" || target.kind === "interface")
+    && source.ancestors.includes(target.key);
+}
+
 export function markdown(value: string): { kind: MarkupKind; value: string } {
   return { kind: MarkupKind.Markdown, value };
 }
 
 export type SymbolKindName =
   | "module"
+  | "folder"
   | "import"
   | "alias"
   | "class"
@@ -827,8 +954,23 @@ export interface VelaSymbol {
   uri: string;
   range: VelaRange;
   selectionRange: VelaRange;
+  /**
+   * Full path identity, as the analysis reached it: `pkg::geo::Point` for a module
+   * element, `pkg::geo::Point.Area` for a member, `pkg::geo` for a module or folder.
+   */
+  key?: string;
+  /** Full path of the module declaring the symbol (of its class, for a member). */
   moduleName?: string;
   className?: string;
+  /** Id of the class or `type` symbol declaring a member. */
+  ownerId?: string;
+  /**
+   * Ids of a class's or `type`'s direct supertypes: the declared parent, and Storeable for a
+   * class whose parent class is the implicit root.
+   */
+  superIds?: string[];
+  /** Reachable from other modules: `[[visible]]`, a public method, or a top-level module. */
+  visible?: boolean;
   params?: { name: string; type: VelaType; declaredType?: TypeExprNode; range: VelaRange }[];
   returnType?: VelaType;
   defaultLibrary?: boolean;
@@ -854,6 +996,23 @@ export interface AnalysisResult {
   expressionTypes: { range: VelaRange; type: VelaType }[];
   visibleSymbols: VelaSymbol[];
   callEdges: { from: VelaSymbol; to: VelaSymbol; range: VelaRange }[];
+  /** Each module of the file, innermost last, with the names its code reaches without a path. */
+  moduleScopes: ModuleScope[];
+  /**
+   * Every other file the analysis loaded, by uri, with the range of this file whose name or
+   * import first reached it, directly or through another loaded file.
+   */
+  dependencies: { uri: string; range: VelaRange }[];
+}
+
+/**
+ * A module of an analyzed file: its declaration's range, its full path, and the element each
+ * name reaches from its code (own declarations and imports, `*` imports, enclosing modules).
+ */
+export interface ModuleScope {
+  range: VelaRange;
+  key: string;
+  names: Map<string, VelaSymbol>;
 }
 
 export interface ParseResult {

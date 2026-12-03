@@ -1,0 +1,8 @@
+
+module app {
+    import pkg::{lib};
+    I16 main() {
+        lib::P p = Init<lib::P>();
+        p.secret = 9; ret 0;
+    }
+}

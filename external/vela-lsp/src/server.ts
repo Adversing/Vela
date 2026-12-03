@@ -1301,12 +1301,19 @@ function safeResult<T>(handler: string, fallback: T, run: () => T | Promise<T>):
     const result = run();
     if (isPromiseLike(result)) {
       return result.catch((error: unknown) => {
+        if (error instanceof ResponseError) {
+          throw error;
+        }
         traceLog("handler.failed", { handler, error: errorMessage(error) });
         return fallback;
       });
     }
     return result;
   } catch (error) {
+    // A ResponseError is a deliberate refusal whose message the client shows, not a failure.
+    if (error instanceof ResponseError) {
+      throw error;
+    }
     traceLog("handler.failed", { handler, error: errorMessage(error) });
     return fallback;
   }

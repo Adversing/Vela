@@ -1,0 +1,6 @@
+module app {
+
+    class Lone { OnAlloc() : Storeable() { } }
+    I16 main() { ret 0; }
+    
+}

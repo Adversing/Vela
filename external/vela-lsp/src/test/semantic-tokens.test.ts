@@ -87,7 +87,7 @@ function tokenAt(tokens: DecodedToken[], position: { line: number; character: nu
 
 describe("semantic token performance (PROMPT 3.1)", () => {
   it("classifies a generated 1000-function file in well under two seconds", () => {
-    const header = "module app {\n    import stdlib::types::{int, bool, char, float, string, array, matrix};\n    import stdlib::{math};\n";
+    const header = "module app {\n    import stdlib::types::{int, bool, char, float, string, array, matrix};\n    import stdlib::math::{Max};\n";
     const fn = (i: number) => `    I16 f${i}(I16 a) { Int boxed = a; I16 r = boxed.Abs() + Max(a, ${i}); Free(boxed); if (r > ${i} && a != 0) { ret r; } ret a; }\n`;
     const source = header + Array.from({ length: 1000 }, (_, i) => fn(i)).join("") + "    I16 main() { ret f0(1); }\n}\n";
     const { state } = fixture(source, "perf-1000.vl");

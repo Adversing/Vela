@@ -1,0 +1,12 @@
+module app {
+
+    class Box { I16 v; }
+    U0 Use(Box b) { ret; }
+    I16 Weight(Box b) { ret 1; }
+    I16 main() {
+        Box x = Init<Box>();
+        Use(*x);
+        ret 0;
+    }
+    
+}

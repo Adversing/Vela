@@ -1,0 +1,4 @@
+module app {
+class C { [[in]] I16 x; }
+I16 main() { ret 0; }
+}

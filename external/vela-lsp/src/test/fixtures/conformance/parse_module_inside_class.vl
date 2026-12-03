@@ -1,0 +1,7 @@
+module app {
+    class Box {
+        I16 value;
+        module inner { }
+    }
+    I16 main() { ret 0; }
+}

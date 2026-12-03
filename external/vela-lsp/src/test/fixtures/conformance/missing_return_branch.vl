@@ -1,5 +1,4 @@
 module app {
-    import stdlib::types::{bool};
     I16 Sign(I16 x) {
         if (x > 0) {
             ret 1;

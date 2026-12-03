@@ -1,0 +1,8 @@
+
+    module lib {
+        class Item { I16 v; }
+        alias Private <- Item;
+        [[visible]] Private Make() { Item i = Init<Item>(); i.v = 11; ret i; }
+        [[visible]] I16 Read(Private p) { ret p.v; }
+    }
+    

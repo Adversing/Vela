@@ -1,0 +1,12 @@
+
+    module app {
+        I16 main() {
+            I16 result = 0;
+            ASM([[out]] R0 = result;) {
+                MOVM R0, [__heap_start]
+                MOV R2, __malloc
+            }
+            ret result;
+        }
+    }
+    

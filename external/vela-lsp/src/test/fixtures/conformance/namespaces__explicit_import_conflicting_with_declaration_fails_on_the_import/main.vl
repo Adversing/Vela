@@ -1,0 +1,7 @@
+
+    module app {
+        import pkg::geo::{Area};
+        I16 Area() { ret 1; }
+        I16 main() { ret 0; }
+    }
+    

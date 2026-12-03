@@ -1,0 +1,11 @@
+
+module app {
+    class Storeable { I16 x; OnAlloc() { x = 4; } I16 Get() { ret x; } }
+    class Child : Storeable { I16 y; }
+    I16 main() {
+        Child c = Init<Child>();
+        I16 r = c.Get() * 10 + c.GetSize();
+        Free(c);
+        ret r;
+    }
+}

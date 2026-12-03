@@ -1,0 +1,14 @@
+module app {
+
+    type Shape {
+        skeleton I16 Area();
+    }
+    class Sq : Shape {
+        I16 side;
+        OnAlloc(I16 s) { side = s; }
+        I16 Area() { ret side * side; }
+    }
+
+    I16 main() { Shape s = Init<Sq>(s: 3); I16 area = s.Area(); Free(s); ret area; }
+    
+}

@@ -1,0 +1,10 @@
+
+    module app {
+        I16 main() {
+            ASM() {
+                BL Missing
+            }
+            ret 0;
+        }
+    }
+    

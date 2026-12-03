@@ -1,0 +1,1 @@
+module app { import pkg::lib::{Base}; class Sub : Base { I16 Read() { ret secret; } } I16 main() { ret 0; } }

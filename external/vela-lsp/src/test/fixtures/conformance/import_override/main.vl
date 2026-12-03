@@ -1,11 +1,13 @@
 module app {
-    import lib::{shapes};
+    import lib::shapes::{Shape};
     class Square : Shape {
         I16 Area() { ret 4; }
     }
     I16 main() {
         Square q = Init<Square>();
-        Shape s = Cast<Shape>(q);
-        ret s.Area();
+        Shape s = q;
+        I16 area = s.Area();
+        Free(q);
+        ret area;
     }
 }

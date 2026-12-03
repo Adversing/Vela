@@ -1,0 +1,7 @@
+module app {
+
+    type Shape { skeleton I16 Size(); }
+    class Sq : Shape { OnAlloc() : Shape() { } I16 Size() { ret 1; } }
+    I16 main() { ret 0; }
+    
+}

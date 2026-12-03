@@ -1,0 +1,4 @@
+module app {
+[[static]] type T { skeleton I16 M(); }
+I16 main() { ret 0; }
+}

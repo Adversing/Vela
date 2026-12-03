@@ -1,0 +1,4 @@
+module app {
+[[visible]] I16 F() { ret 1; }
+I16 main() { ret 0; }
+}

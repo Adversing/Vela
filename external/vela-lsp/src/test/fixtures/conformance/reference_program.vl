@@ -1,5 +1,4 @@
 module app {
-    import stdlib::types::{int};
     alias Handle <- Shape;
     alias Word <- I16;
     I16 counter = 0;
@@ -8,6 +7,7 @@ module app {
         Ptr<Shape> next;
         OnAlloc(I16 w) { width = w; next = null; }
         I16 Area() { ret width; }
+        U0 Grow() { width += 1; }
     }
     class Square : Shape {
         I16 Area() { ret width * width; }
@@ -16,9 +16,9 @@ module app {
     Word Twice(Word value) { ret value + value; }
     I16 main() {
         Shape s = Init<Shape>(w: 3);
-        Square q = Init<Square>();
+        Square q = Init<Square>(w: 2);
         Shape alias_view = Cast<Shape>(q);
-        {s, alias_view}.Area();
+        {s, alias_view}.Grow();
         s.SetWidth(4);
         counter += Measure(s, s) + s.GetWidth() + Twice(2);
         Int boxed = counter;

@@ -1,5 +1,4 @@
 module app {
-    import stdlib::types::{bool};
     I16 Fact(I16 n) {
         if (n <= 1) {
             ret 1;

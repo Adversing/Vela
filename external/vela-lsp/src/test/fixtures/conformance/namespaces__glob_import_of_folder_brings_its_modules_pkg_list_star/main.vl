@@ -1,0 +1,6 @@
+
+    module app {
+        import pkg::{*};
+        I16 main() { ret geo::Area() + other::Area(); }
+    }
+    

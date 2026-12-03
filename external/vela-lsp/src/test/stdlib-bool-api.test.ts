@@ -28,7 +28,7 @@ function markdownText(value: unknown): string {
 }
 
 describe("standard-library Bool signatures", () => {
-  it("resolves math's Bool dependency without import-order coupling or name leakage", () => {
+  it("resolves math's Bool dependency through the prelude, without import-order coupling or element leakage", () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "vela-stdlib-bool-api-"));
     const uri = pathToFileURL(join(tempRoot, "app.vl")).toString();
     const index = new WorkspaceIndex(resolve("."));
@@ -43,12 +43,13 @@ describe("standard-library Bool signatures", () => {
     import stdlib::{math};
 
     I16 main() {
-        Free(IsEven(4));
-        ret Abs(-9);
+        Bool result = math::IsEven(4);
+        I16 value = result.ToInt();
+        ret value + math::Abs(-9);
     }
 }`,
       `module app {
-    import stdlib::{math};
+    import stdlib::math::{IsEven};
     import stdlib::types::{bool};
 
     I16 main() {
@@ -60,7 +61,7 @@ describe("standard-library Bool signatures", () => {
 }`,
       `module app {
     import stdlib::types::{bool};
-    import stdlib::{math};
+    import stdlib::math::{IsEven};
 
     I16 main() {
         Bool result = IsEven(4);
@@ -73,14 +74,8 @@ describe("standard-library Bool signatures", () => {
 
     try {
       expect(index.indexWorkspace().errors).toEqual([]);
-      expect(index.stdlibImportForSymbol("Bool")).toMatchObject({
-        package: ["stdlib", "types"],
-        modules: ["bool"],
-      });
-      expect(index.stdlibImportForSymbol("IsEven")).toMatchObject({
-        package: ["stdlib"],
-        modules: ["math"],
-      });
+      expect(index.importableElements("Bool", uri)).toContainEqual(["stdlib", "types", "bool"]);
+      expect(index.importableElements("IsEven", uri)).toContainEqual(["stdlib", "math"]);
       for (const [offset, source] of sources.entries()) {
         const state = index.updateOpenDocument(uri, source, offset + 1);
         expect(state.analysis.diagnostics, source).toEqual([]);
@@ -93,14 +88,12 @@ describe("standard-library Bool signatures", () => {
         expect(completions(index, uri, callStart).find((item) => item.label === "IsEven")?.detail).toBe(expectedSignature);
       }
 
-      const leakedSource = sources[0]!.replace(
-        "Free(IsEven(4));",
-        "Bool leaked = IsEven(4);\n        Free(leaked);",
-      );
+      // Importing the module binds only its name: its elements stay behind `math::`.
+      const leakedSource = sources[0]!.replace("math::IsEven(4)", "IsEven(4)");
       const leakedState = index.updateOpenDocument(uri, leakedSource, sources.length + 1);
-      expect(leakedState.analysis.diagnostics).toEqual(expect.arrayContaining([
-        expect.objectContaining({ code: "vela.sem.unknownType", message: expect.stringContaining("'Bool'") }),
-      ]));
+      expect(leakedState.analysis.diagnostics).toEqual([
+        expect.objectContaining({ code: "vela.sem.unknownIdentifier", message: "undefined function 'IsEven'" }),
+      ]);
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -146,12 +139,12 @@ describe("standard-library Bool signatures", () => {
       expect(state.analysis.diagnostics).toEqual([]);
       const symbols = index.allSymbols().filter((symbol) => symbol.defaultLibrary);
       const findMethod = (moduleName: string, className: string, name: string): VelaSymbol | undefined =>
-        symbols.find((symbol) => symbol.moduleName === moduleName
+        symbols.find((symbol) => symbol.moduleName === `stdlib::types::${moduleName}`
           && symbol.className === className
           && symbol.kind === "method"
           && symbol.name === name);
       const boolResults = [
-        ...functionNames.map((name) => symbols.find((symbol) => symbol.moduleName === "math"
+        ...functionNames.map((name) => symbols.find((symbol) => symbol.moduleName === "stdlib::math"
           && symbol.kind === "function"
           && symbol.name === name)),
         ...methodGroups.flatMap(([moduleName, className, names]) =>
@@ -161,7 +154,7 @@ describe("standard-library Bool signatures", () => {
       expect(boolResults).toHaveLength(56);
       for (const symbol of boolResults) {
         expect(symbol).toBeDefined();
-        expect(typeToString(symbol!.returnType ?? symbol!.type), symbol!.id).toBe("Ptr<Bool>");
+        expect(typeToString(symbol!.returnType ?? symbol!.type), symbol!.id).toBe("Bool");
         expect(symbol!.documentation?.toLowerCase(), symbol!.id).toContain("shared static");
         expect(symbol!.documentation?.toLowerCase(), symbol!.id).toContain("no allocation or `free`");
       }
@@ -173,7 +166,7 @@ describe("standard-library Bool signatures", () => {
       expect(typeToString(boolGetter.returnType ?? boolGetter.type)).toBe("I8");
       expect(typeToString(boolToInt.returnType ?? boolToInt.type)).toBe("I16");
       for (const name of ["And", "Or", "Xor", "Nand", "Nor", "Implies", "Equals"] as const) {
-        expect(findMethod("bool", "Bool", name)?.params?.map((param) => typeToString(param.type))).toEqual(["Ptr<Bool>"]);
+        expect(findMethod("bool", "Bool", name)?.params?.map((param) => typeToString(param.type))).toEqual(["Bool"]);
       }
 
       const isZero = findMethod("int", "Int", "IsZero")!;

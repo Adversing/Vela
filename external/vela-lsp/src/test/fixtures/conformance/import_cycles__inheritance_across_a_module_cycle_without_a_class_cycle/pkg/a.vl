@@ -1,0 +1,7 @@
+
+module a {
+    import pkg::{b};
+    [[visible]] class A : b::B {
+        [[visible]] I16 Value() { ret 7; }
+    }
+}

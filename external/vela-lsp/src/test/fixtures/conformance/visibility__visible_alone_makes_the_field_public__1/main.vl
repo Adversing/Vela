@@ -1,0 +1,1 @@
+module app { import pkg::lib::{Holder}; I16 main() { Holder h = Init<Holder>(); h.x = h.x + 1; ret h.x; } }

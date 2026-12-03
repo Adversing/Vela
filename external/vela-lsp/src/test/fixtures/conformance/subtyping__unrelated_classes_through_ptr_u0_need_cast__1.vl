@@ -1,0 +1,7 @@
+module app {
+
+    class A { I16 a; }
+    class B { I16 b; }
+    I16 main() { A x = Init<A>(); Ptr<U0> raw = x; B y = raw; ret 0; }
+    
+}

@@ -1,0 +1,3 @@
+module util {
+    [[visible]] I16 Inc(I16 v) { ret v + 1; }
+}

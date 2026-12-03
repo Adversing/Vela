@@ -430,9 +430,12 @@ class TestSemanticErrors:
         with pytest.raises(SemanticError, match="reserved internal prefix"):
             check_module("I16 __malloc = 0;")
 
-    def test_storeable_class_name_is_reserved_for_implicit_base(self):
-        with pytest.raises(SemanticError, match="implicit Storeable base class"):
-            check_module("class Storeable { OnAlloc() {} }")
+    def test_user_class_named_storeable_shadows_the_prelude_name(self):
+        # A local declaration takes precedence over the prelude name; the
+        # implicit root stays stdlib::core::storeable::Storeable.
+        tc = check_module("class Storeable { OnAlloc() {} }")
+        assert "test::Storeable" in tc.class_decls
+        assert tc.class_parent(tc.class_decls["test::Storeable"]) == "stdlib::core::storeable::Storeable"
 
     def test_global_named_main_is_not_the_entry_function(self):
         # Identities are full paths: the global is test::main, not the entry label.

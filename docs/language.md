@@ -269,6 +269,15 @@ declaration of the module, are errors reported on the import. Two `*` imports
 that bring the same name are an error only when that name is used without
 prefix and the lookup reaches that module.
 
+Imports may form any cycle: between files, between the modules of one file and
+through nested modules, with paths, elements or `*`. Two modules may import each
+other, use each other's classes as field, parameter and return types, call each
+other's functions, and extend each other's classes. A program is rejected only
+for a cycle between declarations: an alias that names itself through other
+aliases, or a class or `type` that is its own ancestor. The error names the
+declarations of the cycle and does not depend on the order of the imports or on
+the module from which the cycle is reached.
+
 ### Visibility
 
 Every declaration is private to the module that declares it: fields, methods,
@@ -1014,6 +1023,13 @@ A class shall not explicitly extend `Storeable`. `Storeable` is the root of
 every class: a class without a parent class, including a class whose parent is
 a `type`, has `Storeable` as its parent class and inherits its methods.
 
+The root is the entity `stdlib::core::storeable::Storeable`, not the name. A
+module may declare its own `Storeable` (class, `type`, alias, function, global
+or nested module), which hides the prelude name in its scope like any other
+declaration. The root of every class, that `Storeable` included, stays
+`stdlib::core::storeable::Storeable`; where the local `Storeable` is a class,
+`class X : Storeable` extends it.
+
 ### Semantics
 
 Class values are object references. Inside methods and `OnAlloc` or `OnFree`,
@@ -1282,7 +1298,12 @@ body.
 
 An inline label resolves within its defining block first. Other blocks can
 reference a uniquely named inline label; an ambiguous nonlocal reference is
-an error. Reusing a local label in separate blocks does not create a target
+an error. Any other name in an operand shall be a runtime symbol (such as
+`__malloc` or `__heap_start`) or a function or global that the enclosing
+function reaches as a name without prefix and may access; a local variable,
+parameter or field shall be bound with `[[in]]`/`[[out]]` instead, and a
+class, `type`, alias or module cannot be named. Text inside string and
+character literals is not a name. Reusing a local label in separate blocks does not create a target
 symbol collision. These label rules apply to every block in the program,
 including blocks that are never executed. Existing S-suffixed shift
 spellings retain their condition and special-register behavior through
@@ -1308,9 +1329,6 @@ I16 absAsm(I16 x) {
 - Declarations whose names begin with `__` are reserved.
 - Imports cannot rename (`as`) or re-export, and paths cannot start with
   `self::`, `super::` or `crate::`.
-- A cycle of imports that name elements (`import a::{F};` in `b` and
-  `import b::{G};` in `a`) is rejected; modules that only reach each other
-  through paths inside function bodies may refer to each other.
 - Memory management is manual.
 - Pointer indexing has no bounds checks.
 - Primitive values do not have fields or methods.

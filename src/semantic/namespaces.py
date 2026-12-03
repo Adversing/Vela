@@ -22,6 +22,8 @@ class ModuleScope(Scope):
         super().__init__(parent, name, depth)
         # Each entry maps names to symbols: a module's members or a folder's modules.
         self.globs: list[dict[str, Symbol]] = []
+        # The modules whose `*` import made an entry of ``globs``.
+        self.glob_modules: list[Namespace] = []
 
     def glob_lookup(self, name: str) -> Symbol | None:
         found = {id(sym): sym for names in self.globs if (sym := names.get(name)) is not None}

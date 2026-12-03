@@ -18,7 +18,7 @@ from src.semantic.namespaces import (
 from src.semantic.inheritance import InheritanceResolver, VtableInfo
 from src.semantic.tag_processor import process_tags
 from src.codegen.cpu_target import (
-    RUNTIME_NAMES, asm_branch_targets, asm_control_flow, asm_label_names,
+    RUNTIME_DATA, RUNTIME_NAMES, asm_control_flow, asm_label_names,
 )
 
 _PRIMITIVE_TO_BOXED: dict[VelaType, str] = {
@@ -83,7 +83,8 @@ class TypeChecker:
         # Resolved aliases by full path; pending ones by declaration id.
         self.aliases: dict[str, VelaType] = {}
         self._pending_aliases: dict[int, tuple[AliasDecl, Namespace, Symbol]] = {}
-        self._active_aliases: set[int] = set()
+        # Aliases being resolved, in resolution order.
+        self._active_aliases: dict[int, tuple[AliasDecl, Namespace]] = {}
         # Every table below is keyed by full path identity (see Namespace.key).
         self.class_types: dict[str, ClassType] = {}
         self.vtables: dict[str, VtableInfo] = {}
@@ -101,7 +102,9 @@ class TypeChecker:
         self._module_resolver = module_resolver
         self.namespaces: list[Namespace] = []
         self._groups: list[Group] = []
-        self._group_stack: list[Group] = []
+        # Groups whose current phase is running, and the phases running, innermost last.
+        self._running: list[Group] = []
+        self._phase_stack: list[int] = []
         self._entry_group: Group | None = None
         self._entry_modules: dict[str, Namespace] = {}
         self._namespaces_by_key: dict[str, Namespace] = {}
@@ -109,8 +112,11 @@ class TypeChecker:
         self._folders: dict[tuple[str, ...], Symbol] = {}
         self._namespace_keys: set[str] = set()
         self._prelude = PreludeScope(frozenset(_PRELUDE), self._prelude_symbol)
-        # Non-local ASM branch targets, checked once every block's labels are known.
-        self._asm_branches: list[tuple[str, SourceLocation | None]] = []
+        # ASM operand names that are no visible function or global, checked once
+        # every block's labels are known: name, block location, the error to
+        # report when the name is not a label either (None: unknown name), and
+        # the functions and globals visible from the block.
+        self._asm_operands: list[tuple[str, SourceLocation | None, SemanticError | None, list[str]]] = []
         self._asm_labels: set[str] = set()
         # Keep each resolved annotation in its declaring scope. Imported
         # members and IR lowering must not resolve private aliases again in
@@ -135,18 +141,15 @@ class TypeChecker:
         for mod in program.modules:
             self._entry_modules[mod.name] = self._declare_namespace(mod, mod.name, None, self._entry_group)
         self._entry_group.phase = DECLARED
-        self._run_group(self._entry_group, CHECKED)
-        # Modules loaded on the way stop at SIGNATURES; check their bodies too.
-        while (pending := next((g for g in self._groups if g.phase < CHECKED), None)) is not None:
-            self._run_group(pending, CHECKED)
-        for name, location in self._asm_branches:
-            if name not in self._asm_labels:
-                raise SemanticError(
-                    f"ASM branch target '{name}' is neither a label of an ASM block "
-                    "nor a function visible in this module",
-                    location,
-                    hint="import the function into this module to call it from ASM",
-                )
+        self._advance(CHECKED)
+        self._check_asm_operands()
+        # A module loads after the module that names it: initialize the static
+        # objects of later-loaded modules first, each module's in declaration order.
+        load_order = {id(group): index for index, group in enumerate(self._groups)}
+        self.static_objects = dict(sorted(
+            self.static_objects.items(),
+            key=lambda item: -load_order[id(self._namespace_of(item[0]).group)],
+        ))
 
     def _check_single_entry_point(self, program: Program) -> None:
         mains = [node for mod in program.modules for node in mod.body
@@ -275,6 +278,9 @@ class TypeChecker:
             ns = self._declare_namespace(decl, "::".join(segments), None, group)
             group.phase = DECLARED
             self._file_modules[segments] = ns
+            if self._phase_stack and self._phase_stack[-1] == CHECKED:
+                # A body reached a new file: what it uses needs the signatures.
+                self._advance(SIGNATURES)
         return ns
 
     def _folder_symbol(self, segments: tuple[str, ...]) -> Symbol:
@@ -295,27 +301,34 @@ class TypeChecker:
                 None,
                 hint=exc.message,
             ) from exc
-        self._require(ns.group, SIGNATURES, None)
         member = ns.members.get(name)
         if member is not None and not member.visible:
             raise self._private_error(f"prelude name '{name}'", ns, None)
         return member
 
-    def _require(self, group: Group, phase: int, location: SourceLocation | None) -> None:
+    def _require(self, group: Group, phase: int) -> None:
         """Bring ``group`` to ``phase`` before its declarations are used from outside it."""
-        if group.phase >= phase:
-            return
-        if group in self._group_stack:
-            if group is self._group_stack[-1]:
-                return
-            raise SemanticError(
-                f"circular import detected while resolving module '{group.namespaces[0].key}'",
-                location,
-                hint="break the cycle by moving shared declarations into a third module",
-            )
-        self._run_group(group, phase)
+        if group.phase < phase:
+            self._advance(phase)
 
-    def _run_group(self, group: Group, upto: int) -> None:
+    def _advance(self, upto: int) -> None:
+        """Bring every loaded group to ``upto``, the lowest phase first.
+
+        Groups move through each phase together, so imports may form any cycle:
+        a phase needs from other groups only what an earlier phase completed.
+        Looking up a name, checking its visibility and binding an import need
+        the declarations; a class layout needs its parents' layouts, laid out in
+        the same batch; a body needs the signatures it calls. Only cycles
+        between declarations (aliases, class or `type` parents) are errors.
+        """
+        while True:
+            pending = [g for g in self._groups if g.phase < upto and g not in self._running]
+            if not pending:
+                return
+            low = min(g.phase for g in pending)
+            self._run_phase([g for g in pending if g.phase == low], low + 1)
+
+    def _run_phase(self, batch: list[Group], phase: int) -> None:
         phases = {
             IMPORTED: self._import_phase,
             HEADERS: self._header_phase,
@@ -323,19 +336,21 @@ class TypeChecker:
             CHECKED: self._body_phase,
         }
         saved = (self.scopes.current, self._current_ns, self._current_func, self._current_class)
-        self._group_stack.append(group)
+        self._running.extend(batch)
+        self._phase_stack.append(phase)
         try:
-            while group.phase < upto:
-                phase = group.phase + 1
-                if phase == LAYOUT:
-                    self._layout_group(group)
-                else:
+            if phase == LAYOUT:
+                self._layout_groups(batch)
+            else:
+                for group in batch:
                     for ns in list(group.namespaces):
                         self._enter_namespace(ns)
                         phases[phase](ns)
+            for group in batch:
                 group.phase = phase
         finally:
-            self._group_stack.pop()
+            self._phase_stack.pop()
+            del self._running[-len(batch):]
             self.scopes.enter(saved[0])
             self._current_ns, self._current_func, self._current_class = saved[1:]
 
@@ -399,7 +414,6 @@ class TypeChecker:
                      location: SourceLocation | None) -> Symbol:
         if symbol.kind == "module":
             ns = symbol.declaration
-            self._require(ns.group, SIGNATURES, location)
             member = ns.members.get(segment)
             if member is None:
                 raise SemanticError(
@@ -507,10 +521,10 @@ class TypeChecker:
     def _bind_glob(self, ns: Namespace, target: Symbol, item: ImportItem) -> None:
         spelled = "::".join(item.path)
         if target.kind == "module":
-            self._require(target.declaration.group, SIGNATURES, item.location)
             ns.scope.globs.append({
                 name: symbol for name, symbol in target.declaration.members.items() if self._accessible(symbol)
             })
+            ns.scope.glob_modules.append(target.declaration)
         elif target.kind == "folder":
             names = self._resolver().folder_modules(list(target.declaration.segments))
             ns.scope.globs.append({
@@ -546,6 +560,8 @@ class TypeChecker:
     def _header_phase(self, ns: Namespace) -> None:
         for node in ns.decl.body:
             if isinstance(node, ClassDecl):
+                # Storeable is the root of every class: lay it out with them.
+                self._load_file_module(STOREABLE_MODULE)
                 process_tags(node)
                 self._key_class_functions(node)  # tags may have added accessors
                 if node.parent is not None:
@@ -609,12 +625,16 @@ class TypeChecker:
                 )
             seen_methods.add(method.name)
 
-    def _layout_group(self, group: Group) -> None:
-        """Register the group's classes and types and compute every class layout."""
-        classes = [(ns, node) for ns in group.namespaces for node in ns.decl.body
-                   if isinstance(node, ClassDecl)]
-        types = [node for ns in group.namespaces for node in ns.decl.body if isinstance(node, TypeDecl)]
-        if any(cls.key != STOREABLE_KEY for _, cls in classes):
+    def _layout_groups(self, batch: list[Group]) -> None:
+        """Register the batch's classes and types and compute every class layout.
+
+        Every parent of these classes was found by the header phase, so it is
+        laid out already or belongs to this batch.
+        """
+        namespaces = [ns for group in batch for ns in group.namespaces]
+        classes = [(ns, node) for ns in namespaces for node in ns.decl.body if isinstance(node, ClassDecl)]
+        types = [node for ns in namespaces for node in ns.decl.body if isinstance(node, TypeDecl)]
+        if classes:
             self._ensure_root()
         # Field types resolve in their own module (this may load other modules)
         # before the group's classes join the inheritance graph.
@@ -644,9 +664,8 @@ class TypeChecker:
             )
 
     def _ensure_root(self) -> None:
-        """Load stdlib/core/storeable.vl: Storeable is the root of every class."""
+        """Storeable, loaded by the header phase, is the root of every class."""
         ns = self._load_file_module(STOREABLE_MODULE)
-        self._require(ns.group, LAYOUT, None)
         if STOREABLE_KEY not in self.class_decls:
             raise SemanticError("stdlib/core/storeable.vl must declare class Storeable", ns.decl.location)
         self.inheritance.root = STOREABLE_KEY
@@ -742,7 +761,7 @@ class TypeChecker:
         except VelaError as exc:
             raise SemanticError("boolean expressions require stdlib::types::bool source definitions",
                                 location, hint=exc.message) from exc
-        self._require(ns.group, SIGNATURES, location)
+        self._require(ns.group, SIGNATURES)
         ct = self.class_types.get(BOOL_KEY)
         if ct is None or not ct.is_boolean or set(self.boolean_declarations) != {"true", "false"}:
             raise SemanticError("stdlib::types::bool must define class Bool and static true/false objects")
@@ -790,16 +809,6 @@ class TypeChecker:
                     getattr(node, "location", None),
                     hint="rename the declaration; labels beginning with '__' are reserved for generated CPU code",
                 )
-            if (
-                isinstance(node, ClassDecl)
-                and name == "Storeable"
-                and not self._is_builtin_storeable_module(mod)
-            ):
-                raise SemanticError(
-                    "class 'Storeable' conflicts with the implicit Storeable base class",
-                    getattr(node, "location", None),
-                    hint="rename the class; Storeable is provided by stdlib/core/storeable.vl",
-                )
             if name in seen:
                 if "module" in (kind, seen[name]):
                     raise SemanticError(
@@ -829,11 +838,6 @@ class TypeChecker:
         if isinstance(node, ModuleDecl):
             return "module"
         return "declaration"
-
-    def _is_builtin_storeable_module(self, mod: ModuleDecl) -> bool:
-        filename = mod.location.file if mod.location is not None else ""
-        normalized = filename.replace("\\", "/")
-        return mod.name == "storeable" and normalized.endswith("stdlib/core/storeable.vl")
 
     def _collect_class_fields(self, class_name: str) -> tuple[tuple[str, VelaType], ...]:
         cls = self.class_decls.get(class_name)
@@ -1340,17 +1344,76 @@ class TypeChecker:
                 )
             binding.key = sym.declaration.key if sym.is_global else None
 
-        # ASM names a Vela function or global like a bare name in this scope.
+        # ASM names a Vela function or global like a bare name in this scope;
+        # any other name must be a label of another block or a runtime symbol.
         references, _, _ = asm_control_flow(stmt.body)
-        branches = asm_branch_targets(stmt.body)
         self._asm_labels.update(asm_label_names(stmt.body))
         for name in sorted(references):
             sym = self._lookup_name(name, stmt.location)
-            key = getattr(sym.declaration, "key", None) if sym is not None and sym.kind in {"func", "var"} else None
-            if key is not None:
-                stmt.names[name] = key
-            elif name in branches and name not in RUNTIME_NAMES:
-                self._asm_branches.append((name, stmt.location))
+            if sym is not None and (sym.kind == "func" or sym.kind == "var" and sym.is_global):
+                if not self._accessible(sym):
+                    raise self._private_error(f"'{self._symbol_path(sym)}'", sym.owner, stmt.location)
+                stmt.names[name] = sym.declaration.key
+                continue
+            callable_names = [
+                visible for visible, candidate in self.scopes.current.visible_symbols().items()
+                if candidate.kind == "func" or candidate.kind == "var" and candidate.is_global
+            ]
+            self._asm_operands.append((name, stmt.location, self._asm_operand_error(name, sym, stmt.location),
+                                       callable_names))
+
+    def _asm_operand_error(self, name: str, sym: Symbol | None,
+                           location: SourceLocation | None) -> SemanticError | None:
+        """Why an ASM operand that is not a label cannot name ``sym``; None for an unknown name."""
+        if sym is None:
+            hidden = self._private_glob_member(name)
+            return self._private_error(f"'{hidden.declaration.key}'", hidden.owner, location) if hidden else None
+        if sym.kind in {"var", "param"}:
+            if sym.class_name is not None:
+                if not self._accessible(sym):
+                    return self._private_error(
+                        f"field '{name}' of class {self.class_types[sym.class_name]}", sym.owner, location,
+                    )
+                subject = "field"
+            else:
+                subject = "parameter" if sym.kind == "param" else "local variable"
+            return SemanticError(
+                f"{subject} '{name}' cannot be named inside ASM; bind it with [[in]] or [[out]]",
+                location,
+                hint=f"add [[in]] R1 = {name}; to the bindings and use the register in the body",
+            )
+        return SemanticError(
+            f"'{name}' is a {self._symbol_kind_name(sym)}; "
+            "ASM operands can name only functions, globals, labels and runtime symbols",
+            location,
+        )
+
+    def _private_glob_member(self, name: str) -> Symbol | None:
+        """A private element ``name`` of a module that a `*` import in scope reaches."""
+        scope = self.scopes.current
+        while scope is not None:
+            for ns in scope.glob_modules if isinstance(scope, ModuleScope) else ():
+                member = ns.members.get(name)
+                if member is not None and not self._accessible(member):
+                    return member
+            scope = scope.parent
+        return None
+
+    def _check_asm_operands(self) -> None:
+        """Every ASM operand name that is not a function or global is a label or a runtime symbol."""
+        known = self._asm_labels | set(RUNTIME_NAMES) | set(RUNTIME_DATA)
+        for name, location, error, callable_names in self._asm_operands:
+            if name in known:
+                continue
+            if error is not None:
+                raise error
+            raise SemanticError(
+                f"ASM operand '{name}' is neither a label of an ASM block, a runtime symbol, "
+                "nor a function or global visible in this module",
+                location,
+                hint=did_you_mean(name, [*callable_names, *sorted(known)])
+                or "import the function or global into this module, or bind a value with [[in]] or [[out]]",
+            )
 
     def _reject_module_member_access(self, obj: Expr | None, member: str) -> None:
         """`geo.Area()`: '.' reaches into objects only; modules use '::'."""
@@ -2350,13 +2413,23 @@ class TypeChecker:
         if pending is None:
             raise SemanticError(f"alias '{declaration.name}' is already resolved", declaration.location)
         _, ns, symbol = pending
+        # The target is spelled with the names the alias's module imports.
+        self._require(ns.group, IMPORTED)
         if id(declaration) in self._active_aliases:
+            # Report the whole cycle from its smallest path: the same error
+            # whichever alias the resolution started from.
+            active = list(self._active_aliases)
+            cycle = [self._active_aliases[key] for key in active[active.index(id(declaration)):]]
+            start = min(range(len(cycle)), key=lambda i: f"{cycle[i][1].key}::{cycle[i][0].name}")
+            cycle = cycle[start:] + cycle[:start]
+            names = [f"'{alias.name}'" for alias, _ in cycle]
+            listed = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
             raise SemanticError(
-                f"cyclic alias involving '{declaration.name}'",
-                declaration.location,
+                f"cyclic alias involving {listed}",
+                cycle[0][0].location,
                 hint="break the alias cycle by naming a concrete type",
             )
-        self._active_aliases.add(id(declaration))
+        self._active_aliases[id(declaration)] = (declaration, ns)
         previous_scope, previous_ns = self.scopes.enter(ns.scope), self._current_ns
         self._current_ns = ns
         try:
@@ -2364,7 +2437,7 @@ class TypeChecker:
         finally:
             self.scopes.enter(previous_scope)
             self._current_ns = previous_ns
-            self._active_aliases.remove(id(declaration))
+            del self._active_aliases[id(declaration)]
         self.aliases[f"{ns.key}::{declaration.name}"] = resolved
         symbol.type = resolved
         del self._pending_aliases[id(declaration)]

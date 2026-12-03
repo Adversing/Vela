@@ -4,9 +4,11 @@ import pytest
 
 from src.errors import SemanticError
 from src.lexer.lexer import Lexer
+from src.main import compile_source
 from src.parser.parser import Parser
 from src.semantic.module_resolver import ModuleResolver
 from src.semantic.type_checker import TypeChecker
+from tests.cpu_helpers import run_program
 
 
 def _write_module(root: Path, name: str, source: str) -> None:
@@ -112,7 +114,8 @@ def test_missing_dependency_type_is_reported_in_declaring_module(tmp_path):
     assert "broken.vl" in str(exc_info.value)
 
 
-def test_circular_import_is_reported_without_recursive_resolution(tmp_path):
+def test_circular_element_imports_compile_and_run(tmp_path):
+    # Imports may form cycles, as in Rust: each module needs only the other's declarations.
     _write_module(
         tmp_path,
         "a",
@@ -124,8 +127,6 @@ def test_circular_import_is_reported_without_recursive_resolution(tmp_path):
         "module b { import lib::a::{FromA}; [[visible]] I16 FromB() { ret 1; } }",
     )
 
-    with pytest.raises(SemanticError, match="circular import detected.*module 'lib::a'"):
-        _check(
-            tmp_path,
-            "module app { import lib::a::{FromA}; I16 main() { ret FromA(); } }",
-        )
+    source = "module app { import lib::a::{FromA}; I16 main() { ret FromA(); } }"
+    assembly = compile_source(source, str(tmp_path / "app.vl"), project_root=tmp_path)
+    assert run_program(assembly, max_cycles=100_000, timeout=30)["registers"]["R0"]["dec"] == 1

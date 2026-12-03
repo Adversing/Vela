@@ -453,6 +453,76 @@ def test_user_class_named_bool_does_not_replace_canonical_bool(tmp_path):
     """) == 31
 
 
+STOREABLE_SHADOW = """
+module app {
+    class Storeable { I16 x; OnAlloc() { x = 4; } I16 Get() { ret x; } }
+    class Child : Storeable { I16 y; }
+    I16 main() {
+        Child c = Init<Child>();
+        I16 r = c.Get() * 10 + c.GetSize();
+        Free(c);
+        ret r;
+    }
+}
+"""
+
+
+def test_user_class_named_storeable_is_extended_under_the_real_root(tmp_path):
+    # GetSize comes from the real root: Child is vtable + x + y = 6 bytes.
+    assert _run(_project(tmp_path), STOREABLE_SHADOW) == 46
+
+
+def test_user_class_named_storeable_in_a_nested_module(tmp_path):
+    assert _run(_project(tmp_path), """
+    module app {
+        module inner {
+            [[visible]] class Storeable { [[visible]] I16 x; OnAlloc() { x = 7; } }
+            [[visible]] class Leaf : Storeable { }
+        }
+        I16 main() {
+            inner::Leaf leaf = Init<inner::Leaf>();
+            ret leaf.x * 10 + leaf.GetSize();
+        }
+    }
+    """) == 74
+
+
+@pytest.mark.parametrize("declaration", [
+    "type Storeable { skeleton U0 Hit(); }",
+    "alias Storeable <- I16;",
+    "I16 Storeable() { ret 1; }",
+    "I16 Storeable = 3;",
+    "module Storeable { }",
+])
+def test_other_user_declarations_named_storeable_compile(tmp_path, declaration):
+    _compile(_project(tmp_path), f"module app {{ {declaration} I16 main() {{ ret 0; }} }}")
+
+
+def test_explicitly_extending_the_real_root_by_path_is_still_an_error(tmp_path):
+    source = """
+    module app {
+        class Storeable { I16 x; }
+        class Bad : stdlib::core::storeable::Storeable { }
+        I16 main() { ret 0; }
+    }
+    """
+    error = _error(_project(tmp_path), source)
+    assert "must not explicitly extend Storeable" in error.message
+    assert _line(error) == _line_of(source, "class Bad")
+
+
+def test_user_storeable_is_not_a_common_ancestor_for_multi_dispatch(tmp_path):
+    error = _error(_project(tmp_path), """
+    module app {
+        class Storeable { U0 Hit() { } }
+        class A { U0 Hit() { } }
+        class B { U0 Hit() { } }
+        I16 main() { A x = Init<A>(); B y = Init<B>(); {x, y}.Hit(); ret 0; }
+    }
+    """)
+    assert "multi-dispatch targets A and B have no common ancestor other than Storeable" in error.message
+
+
 def test_program_without_prelude_keeps_its_assembly_size():
     source = """module app {
     I16 total = 3;

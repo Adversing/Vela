@@ -199,8 +199,12 @@ def _map_identifiers(text: str, resolve: Callable[[str], str]) -> str:
         # V(expr) is a syntax marker, not a user identifier named V.
         if token.upper() in {"V", "VB", "F"} and re.match(r"\s*[+\-\d.(]", text[match.end():]):
             return token
-        if token.upper() in {"LSL", "LSR", "ASR", "ROR"} and re.search(
-                r"(?:R\d+|LR|SP|PC|LE|HEX)\s*,?\s*$", text[:match.start()], re.IGNORECASE):
+        # A barrel shift follows its register, in the same operand or as the
+        # next one (`R6, ASR V5`), where the amount follows the keyword.
+        if token.upper() in {"LSL", "LSR", "ASR", "ROR"} and (
+                re.search(r"(?:R\d+|LR|SP|PC|LE|HEX)\s*,?\s*$", text[:match.start()], re.IGNORECASE)
+                or not text[:match.start()].strip()
+                and re.match(r"\s*(?:#|VB?\b|VB?[+\-\d]|[+\-\d])", text[match.end():], re.IGNORECASE)):
             return token
         return resolve(token)
     mapped = _TOKENS.sub(replace, text)
@@ -259,25 +263,6 @@ def asm_control_flow(lines: list[str]) -> tuple[set[str], bool, bool]:
                 return name
             _map_identifiers(operand, collect)
     return references, dynamic, linked
-
-
-def asm_branch_targets(lines: list[str]) -> set[str]:
-    """Symbolic B/BL targets that are not labels of the block itself."""
-    local = asm_label_names(lines)
-    targets: set[str] = set()
-    for line in comment_free_lines(lines):
-        stripped = line.strip()
-        if not stripped or _LABEL.fullmatch(stripped):
-            continue
-        parts = normalize_asm_line(stripped).split(None, 1)
-        mnemonic = parts[0].upper()
-        base = mnemonic[:-2] if mnemonic[-2:] in CONDITIONS else mnemonic
-        operands = _split_operands(parts[1]) if len(parts) > 1 else []
-        if base in {"B", "BL"} and operands:
-            target = operands[0]
-            if target not in local and re.fullmatch(_IDENT, target) and not _OPERAND_TOKEN.fullmatch(target):
-                targets.add(target)
-    return targets
 
 
 def validate_inline_asm(blocks: list[list[str]]) -> None:

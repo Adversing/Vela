@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from src.errors import SemanticError
@@ -79,9 +80,9 @@ class InheritanceResolver:
                     cls.location,
                 )
         for name in self._types:
-            self._check_type_cycle(name)
+            self._check_cycle(name, self._types, "type ")
         for name in self._classes:
-            self._check_cycle(name, set())
+            self._check_cycle(name, self._classes, "")
         for name, cls in self._classes.items():
             self._validate_skeletons(cls)
         for name in self._classes:
@@ -102,28 +103,29 @@ class InheritanceResolver:
             td = self._types.get(td.parent_key)
         return chain[::-1]
 
-    def _check_type_cycle(self, name: str) -> None:
-        seen: set[str] = set()
-        while name in self._types:
-            td = self._types[name]
-            if name in seen:
-                raise SemanticError(
-                    f"inheritance cycle detected involving type '{td.name}'",
-                    td.location,
-                )
-            seen.add(name)
-            name = td.parent_key
+    @staticmethod
+    def _check_cycle(name: str, declarations: Mapping[str, ClassDecl | TypeDecl], kind: str) -> None:
+        """Reject a cycle of parents reached from ``name``, naming every declaration in it.
 
-    def _check_cycle(self, name: str, visited: set[str]) -> None:
-        cls = self._classes.get(name)
-        if name in visited:
-            raise SemanticError(
-                f"inheritance cycle detected involving '{cls.name if cls else name}'",
-                cls.location if cls else None,
-            )
-        visited.add(name)
-        if cls and cls.parent_key in self._classes:
-            self._check_cycle(cls.parent_key, visited)
+        The error is reported on the cycle member with the smallest full path,
+        so it does not depend on the order in which modules were loaded.
+        """
+        chain: list[str] = []
+        while name in declarations and name not in chain:
+            chain.append(name)
+            name = declarations[name].parent_key
+        if name not in chain:
+            return
+        cycle = chain[chain.index(name):]
+        start = cycle.index(min(cycle))
+        cycle = cycle[start:] + cycle[:start]
+        names = [f"{kind}'{declarations[key].name}'" for key in cycle]
+        listed = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+        raise SemanticError(
+            f"inheritance cycle detected involving {listed}",
+            declarations[cycle[0]].location,
+            hint="a class or type cannot be its own ancestor; break the cycle of parents",
+        )
 
     def _validate_skeletons(self, cls: ClassDecl) -> None:
         """Ensure all skeleton methods from parent type are implemented."""

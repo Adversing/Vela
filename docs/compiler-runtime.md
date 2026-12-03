@@ -34,6 +34,16 @@ assembly for the CPU assembler and simulator.
 Imported modules that are required for code generation are inserted into the
 compilation unit before IR generation.
 
+Semantic analysis moves every loaded file's module tree through the same
+phases together: declarations, imports, class and `type` parents, layouts,
+signatures, bodies. A phase needs from other modules only what an earlier phase
+completed: name lookup, visibility and imports need the declarations; a class
+layout needs its parents', laid out in the same step; a call needs the callee's
+signature. Imports can therefore form any cycle. A file first reached from a
+function body is brought to the signature phase before the body uses it.
+Static objects are initialized module by module, the modules loaded later
+(the dependencies) first.
+
 `codegen/cpu_target.py` defines the target symbol namespace and lowers inline
 assembly source spellings. The emitter, data layout and runtime share one
 compilation-owned symbol context. There is one output path; the compiler does
@@ -345,11 +355,30 @@ nonlocal definitions are an ambiguity error. Because `::` is not DE1 syntax,
 a Vela function or global named in an inline block is a bare name resolved like
 any name without prefix in the scope of the enclosing function: an element of
 another module must be visible to it (`[[visible]]`) and imported first, and
-an ambiguous name is an error. A
-`B`/`BL` target that is neither an inline label nor a visible function is a
-compile-time error. Function, global and runtime references bind to the same
-target symbols as generated code. Literal text and register operands are not
-renamed.
+an ambiguous name is an error.
+
+The type checker resolves every identifier of an operand, `B`/`BL` targets
+included, once the labels of all blocks are known. Registers, operand tokens
+(`V5`, `VB101`, `V(...)`, shift keywords) and text inside string or character
+literals are not identifiers. Every other identifier shall be a label of the
+block itself, a label of another block, a runtime symbol (`__malloc`, `__free`,
+`__syscall`, `__vdispatch`, `__heap_start`, `__free_list_head`,
+`__syscall_param`, `__syscall_id`), or a function or global reachable as a
+name without prefix and accessible from the enclosing function. Anything else
+is a compile-time error on the block:
+
+```text
+error: ASM operand 'coutn' is neither a label of an ASM block, a runtime symbol, nor a function or global visible in this module
+help: did you mean 'count'?
+error: local variable 'x' cannot be named inside ASM; bind it with [[in]] or [[out]]
+error: 'P' is a class; ASM operands can name only functions, globals, labels and runtime symbols
+```
+
+Parameters and fields get the local-variable error with their own noun, and
+a private element of another module, reached through a `*` import, gets the
+usual visibility error. Function, global and runtime references bind to the
+same target symbols as generated code. Literal text and register operands are
+not renamed.
 
 The register allocator reserves physical registers that inline assembly uses.
 If an inline assembly block mentions callee-saved registers, the function frame

@@ -136,7 +136,7 @@ class TestUnusedValueWarnings:
     I16 Doppio(I16 x) { ret x + x; }
     U0 main() {
         Persona mario = Init<Persona>();
-        Ptr<Persona> p = mario;
+        Ptr<Persona> p = mario.Pointer();
         I16 i = 0;
         mario.GetEta();
         p.GetEta();

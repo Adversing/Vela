@@ -16,6 +16,8 @@ class IROp(Enum):
     STORE_8 = auto()
     STORE_16 = auto()
     LOAD_GLOBAL_ADDR = auto()
+    # dest = address of a frame slot of `imm` bytes owned by this instruction
+    FRAME_ADDR = auto()
 
     # arithmetic
     ADD = auto()
@@ -101,6 +103,8 @@ class IRInstr:
     asm_lines: list[str] = field(default_factory=list)
     # for ASM_INLINE: Vela names used by the block -> their full path identities
     asm_names: dict[str, str] = field(default_factory=dict)
+    # for PRINT_SYSCALL: the syscall id; for FRAME_ADDR: the slot size in bytes
+    # (both use `imm`)
     # for CALL: number of arguments
     arg_count: int = 0
     # for VCALL: static class or type of the receiver; its dynamic class is a subtype

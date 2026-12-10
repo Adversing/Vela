@@ -5,7 +5,7 @@ from src.ir.builder import IRBuilder
 from src.ir.instructions import IROp
 from src.lexer.lexer import Lexer
 from src.parser.ast_nodes import (
-    AddressOfExpr, BinaryExpr, CallExpr, ClassDecl, Expr, IdentifierExpr,
+    AddressOfExpr, BinaryExpr, CallExpr, Expr, IdentifierExpr,
     IntLiteral, Stmt,
 )
 from src.parser.parser import Parser
@@ -35,8 +35,8 @@ def test_ir_builder_rejects_unsupported_expression_node():
 def test_ir_builder_rejects_unsupported_assignment_target():
     builder = IRBuilder(TypeChecker())
     target = BinaryExpr(op="+", left=IntLiteral(value=1), right=IntLiteral(value=2))
-    with pytest.raises(CodeGenError, match="unsupported assignment target BinaryExpr"):
-        builder._store_lvalue(target, "%value")
+    with pytest.raises(CodeGenError, match="unsupported place BinaryExpr"):
+        builder._place_addr(target)
 
 
 def test_ir_builder_rejects_non_identifier_call_target():
@@ -58,28 +58,30 @@ def test_ir_builder_rejects_missing_class_field_metadata():
     builder = IRBuilder(checker)
 
     with pytest.raises(CodeGenError, match="class 'Box' has no field 'other'"):
-        builder._class_field_info("Box", "other")
+        builder._field_offset(checker.class_types["Box"], "other")
 
 
 def test_ir_builder_does_not_lower_shadowing_local_as_field_address():
     checker = TypeChecker()
     checker.class_types["Box"] = ClassType(name="Box", fields=(("value", I16),))
     builder = IRBuilder(checker)
-    builder._current_class = ClassDecl(name="Box")
-    builder._locals = {"self": "%self", "value": "%local"}
+    builder._class = checker.class_types["Box"]
+    builder._self = "%self"
+    builder._locals = {"value": "%local"}
 
-    with pytest.raises(CodeGenError, match="cannot take address of local"):
-        builder._build_address_of(
-            AddressOfExpr(operand=IdentifierExpr(name="value"))
+    with pytest.raises(CodeGenError, match="cannot take address of local 'value'"):
+        builder._build_expr(
+            AddressOfExpr(operand=IdentifierExpr(name="value", ref_kind="local", inferred_type=I16))
         )
 
 
 def test_bool_wrapper_equality_loads_payload_before_compare():
     func_ir = _build_ir("""
         module test {
+            class Flag { B8 value; OnAlloc(B8 v) { value = v; } }
             I16 main() {
-                Bool flag = true;
-                if (flag == true) { ret 1; }
+                Flag flag = true;
+                if (flag.value == true) { ret 1; }
                 ret 0;
             }
         }
@@ -107,7 +109,6 @@ def test_multi_dispatch_lowers_to_class_method_with_arguments():
             I16 main() {
                 A a = Init<A>();
                 {a}.M(7);
-                Free(a);
                 ret 0;
             }
         }
@@ -140,9 +141,7 @@ def test_init_onalloc_call_does_not_overwrite_object_pointer():
             }
             I16 main() {
                 Foo f = Init<Foo>();
-                I16 value = f.Value();
-                Free(f);
-                ret value;
+                ret f.Value();
             }
         }
     """)
@@ -167,7 +166,6 @@ def test_autobox_onalloc_call_does_not_overwrite_object_pointer():
             }
             I16 main() {
                 Int value = 1;
-                Free(value);
                 ret 0;
             }
         }
@@ -330,7 +328,7 @@ def test_init_without_onalloc_does_not_emit_missing_constructor_call():
                 I16 value;
             }
             I16 main() {
-                Ptr<Plain> p = Init<Plain>();
+                Ptr<Plain> p = Init<Ptr<Plain>>();
                 Free(p);
                 ret 0;
             }
@@ -359,13 +357,12 @@ def test_i8_cast_sign_extends_in_register():
 def test_logical_expression_short_circuits_rhs_call():
     func_ir = _build_ir("""
         module test {
-            Bool rhs() {
+            B8 rhs() {
                 ret true;
             }
             I16 main() {
-                Bool value = false && rhs();
-                Free(value);
-                ret 0;
+                B8 value = false && rhs();
+                ret Cast<I16>(value);
             }
         }
     """)
@@ -436,3 +433,35 @@ def test_block_local_shadowing_does_not_replace_outer_register(keyword):
     assert main_ir[-1].op == IROp.RET
     assert main_ir[-1].src1 == outer_dest
     assert main_ir[-1].src1 != inner_dest
+
+
+def test_free_tests_for_null_only_before_a_destruction():
+    # The runtime's __free ignores null; only a destroy call needs the inline test.
+    ir = _build_ir("""
+        module app {
+            class Cell { I16 v; OnAlloc() { v = 1; } OnFree { v = 0; } }
+            U0 Plain(Ptr<I16> p) { Free(p); }
+            U0 Object(Ptr<Cell> c) { Free(c); }
+            I16 main() { ret 0; }
+        }
+    """)
+    plain = ir["app::Plain"]
+    assert not any(instr.op in (IROp.CMP, IROp.BRANCH_EQ) for instr in plain)
+    assert any(instr.op == IROp.CALL and instr.label == "__free" for instr in plain)
+    destroyed = ir["app::Object"]
+    assert [instr.op for instr in destroyed if instr.op in (IROp.CMP, IROp.BRANCH_EQ, IROp.VCALL)] == [
+        IROp.CMP, IROp.BRANCH_EQ, IROp.VCALL,
+    ]
+
+
+def test_free_of_null_without_destruction_runs():
+    from src.main import compile_source
+    from tests.cpu_helpers import run_program
+
+    assembly = compile_source("""
+        module app {
+            Ptr<I16> kept = null;
+            I16 main() { kept = Cast<Ptr<I16>>(Malloc(2)); Free(kept); kept = null; Free(kept); ret 7; }
+        }
+    """, "free_null.vl")
+    assert run_program(assembly)["registers"]["R0"]["dec"] == 7

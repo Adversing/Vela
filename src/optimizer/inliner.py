@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 
+from src.codegen.cpu_target import asm_is_linear
 from src.ir.instructions import IROp, IRInstr
 
 INLINE_THRESHOLD = 32
@@ -293,7 +294,8 @@ def _compute_eligible(
             continue
         if len(body) > SINGLE_USE_INLINE_THRESHOLD:
             continue
-        if any(i.op == IROp.ASM_INLINE for i in body):
+        # A block with labels or jumps has one identity; copies would duplicate it.
+        if any(i.op == IROp.ASM_INLINE and not asm_is_linear(i.asm_lines) for i in body):
             continue
         if len(body) > INLINE_THRESHOLD:
             if call_counts[name] > 1 or name in virtual_targets:

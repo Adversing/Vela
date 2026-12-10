@@ -172,14 +172,14 @@ def test_qualified_paths_in_every_position(tmp_path):
         I16 main() {
             geo::Point p = Init<geo::Point>(x0: 6);
             P same = p;
-            Ptr<U0> raw = Cast<Ptr<U0>>(p);
-            geo::Point back = Cast<geo::Point>(raw);
+            Ptr<U0> raw = Cast<Ptr<U0>>(p.Pointer());
+            Ptr<geo::Point> back = Cast<Ptr<geo::Point>>(raw);
             Child child = Init<Child>();
-            I16 size = Cast<I16>(SizeOf(geo::Point));
+            I16 size = SizeOf<geo::Point>();
             ret Read(back) * 1000 + same.Scale() * 10 + child.b + size + geo::count;
         }
     }
-    """) == 6131
+    """) == 6133
 
 
 def test_module_member_access_with_dot_suggests_path(tmp_path):
@@ -196,8 +196,11 @@ def test_module_member_access_with_dot_suggests_path(tmp_path):
     assert _line(error) == _line_of(source, "geo.Area()")
 
 
-@pytest.mark.parametrize("expression", ["Point::x", "Point::Scale()"])
-def test_classes_are_not_namespaces(tmp_path, expression):
+@pytest.mark.parametrize("expression, message", [
+    ("Point::x", "'x' is an instance field of Point; use an object, as in p.x"),
+    ("Point::Scale()", "'Scale' is an instance method of Point; use an object, as in p.Scale()"),
+])
+def test_classes_are_not_namespaces(tmp_path, expression, message):
     root = _project(tmp_path)
     source = f"""
     module app {{
@@ -206,7 +209,8 @@ def test_classes_are_not_namespaces(tmp_path, expression):
     }}
     """
     error = _error(root, source)
-    assert "'Point' is a class, not a module" in error.message
+    assert message in error.message
+    assert _line(error) == _line_of(source, expression)
 
 
 # --- nested modules ---------------------------------------------------------------
@@ -305,7 +309,7 @@ def test_two_explicit_imports_of_one_name_fail_on_the_import(tmp_path):
     }
     """
     error = _error(root, source)
-    assert "'Area' is imported more than once" in error.message
+    assert "'Area' is imported from two different modules: pkg::geo and pkg::other" in error.message
     assert _line(error) == _line_of(source, "pkg::other::{Area}")
 
 
@@ -459,9 +463,7 @@ module app {
     class Child : Storeable { I16 y; }
     I16 main() {
         Child c = Init<Child>();
-        I16 r = c.Get() * 10 + c.GetSize();
-        Free(c);
-        ret r;
+        ret c.Get() * 10 + c.GetSize();
     }
 }
 """
@@ -539,9 +541,11 @@ def test_program_without_prelude_keeps_its_assembly_size():
 }
 """
     assembly = compile_source(source, "baseline.vl")
-    # Measured with the compiler before namespaces existed (commit e1bc1fb).
-    assert len(assembly.splitlines()) == 332
-    assert len(assembly) == 4801
+    # Commit e1bc1fb measured 332 lines and 4801 characters. The prelude adds nothing;
+    # the optimizer since then (inlined linear ASM, constant MOV, no null test before
+    # __free) shrinks it to exactly this size.
+    assert len(assembly.splitlines()) == 329
+    assert len(assembly) == 4752
 
 
 def test_exactly_one_entry_point(tmp_path):

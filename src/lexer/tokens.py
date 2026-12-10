@@ -14,6 +14,8 @@ class TokenKind(Enum):
     CHAR_LITERAL = auto()
     ASM_IMMEDIATE = auto()
     NULL_LITERAL = auto()
+    TRUE_LITERAL = auto()
+    FALSE_LITERAL = auto()
 
     # keywords
     KW_CLASS = auto()
@@ -30,23 +32,7 @@ class TokenKind(Enum):
     KW_ASM = auto()
     KW_ONALLOC = auto()
     KW_ONFREE = auto()
-
-    # primitive types
-    TY_U0 = auto()
-    TY_U8 = auto()
-    TY_I8 = auto()
-    TY_U16 = auto()
-    TY_I16 = auto()
-    TY_F16 = auto()
-    TY_PTR = auto()
-
-    # built-in functions
-    BI_MALLOC = auto()
-    BI_FREE = auto()
-    BI_INIT = auto()
-    BI_SIZEOF = auto()
-    BI_CAST = auto()
-    BI_PRINT = auto()
+    KW_PRIMITIVE = auto()
 
     # identifiers
     IDENTIFIER = auto()
@@ -88,6 +74,7 @@ class TokenKind(Enum):
     COLON = auto()         # :
     DOT = auto()           # .
     DOUBLE_COLON = auto()  # ::
+    ELLIPSIS = auto()      # ...
 
     # tags
     TAG_OPEN = auto()      # [[
@@ -113,20 +100,10 @@ KEYWORDS: dict[str, TokenKind] = {
     "ASM": TokenKind.KW_ASM,
     "OnAlloc": TokenKind.KW_ONALLOC,
     "OnFree": TokenKind.KW_ONFREE,
+    "primitive": TokenKind.KW_PRIMITIVE,
     "null": TokenKind.NULL_LITERAL,
-    "U0": TokenKind.TY_U0,
-    "U8": TokenKind.TY_U8,
-    "I8": TokenKind.TY_I8,
-    "U16": TokenKind.TY_U16,
-    "I16": TokenKind.TY_I16,
-    "F16": TokenKind.TY_F16,
-    "Ptr": TokenKind.TY_PTR,
-    "Malloc": TokenKind.BI_MALLOC,
-    "Free": TokenKind.BI_FREE,
-    "Init": TokenKind.BI_INIT,
-    "SizeOf": TokenKind.BI_SIZEOF,
-    "Cast": TokenKind.BI_CAST,
-    "Print": TokenKind.BI_PRINT,
+    "true": TokenKind.TRUE_LITERAL,
+    "false": TokenKind.FALSE_LITERAL,
 }
 
 

@@ -14,12 +14,17 @@ module linked_list {
     }
 
     I16 main() {
-        Ptr<Node> head = Init<Node>(val: 10);
-        Ptr<Node> second = Init<Node>(val: 20);
+        Ptr<Node> head = Init<Ptr<Node>>(val: 10);
+        head.next = Init<Ptr<Node>>(val: 20);
 
-        I16 sum = 10 + 20;
+        I16 sum = 0;
+        Ptr<Node> node = head;
+        while (node != null) {
+            sum = sum + node.getValue();
+            node = node.next;
+        }
         Print(sum);
-        Free(second);
+        Free(head.next);
         Free(head);
         ret sum;
     }

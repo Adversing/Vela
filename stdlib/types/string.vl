@@ -1,30 +1,35 @@
 /*@docs
-Provides the byte-oriented `String` view type.
+Provides `String`, a byte-oriented view of zero-terminated text.
 
-`String` belongs to the prelude: every module uses it without an import.
+Import it with `import stdlib::types::string::{String};`.
 */
 module string {
-    import stdlib::types::{bool};
-
     /*@docs
-    Represents a borrowed, fixed-length view of contiguous `U8` values.
+    Represents a borrowed view of contiguous `U8` values ended by a zero byte.
 
-    `String` stores a pointer and a byte count. Construction does not copy the
-    buffer, and the object does not append a terminator, resize, or release the
-    referenced buffer. Indexes are zero-based, and all operations treat the
-    contents as raw bytes rather than decoding a text encoding. The buffer must
-    remain valid while the view is in use.
+    `String` stores a pointer and the byte count before the terminator, which
+    it computes when it is built. Construction does not copy the buffer, and the
+    object does not resize or release it. Indexes are zero-based, and all
+    operations treat the contents as raw bytes rather than decoding a text
+    encoding. The buffer must remain valid while the view is in use. `String`
+    is small and copyable, so methods take other strings by value.
+
+    A string literal converts to a `String` wherever an object is initialized,
+    assigned, passed or returned; `Init<String>(value: ...)` is the explicit
+    form. `Print` records the text of a `String`.
 
     ```vela
     module example {
-        import stdlib::types::{string};
+        import stdlib::types::string::{String};
 
         I16 main() {
-            Ptr<U8> bytes = "Vela";
-            String text = Init<String>(p: bytes, length: 4);
-            U8 initial = text.First();
-            Free(text);
-            ret Cast<I16>(initial);
+            String text = "Vela";
+            String same = Init<String>(value: "Vela");
+            if (text.Equals(same) && text.StartsWith("Ve")) {
+                Print(text);
+                ret text.GetLen();
+            }
+            ret 0;
         }
     }
     ```
@@ -33,47 +38,44 @@ module string {
         /*@docs
         Points to the first byte of the borrowed buffer.
 
-        The generated `GetPtr()` accessor returns this address. Writes through
-        this pointer, or through another alias of the buffer, change the bytes
-        subsequently observed by the view.
+        The generated `GetPtr()` accessor returns this address. `Print` records
+        the text it points to. Writes through this pointer, or through another
+        alias of the buffer, change the bytes subsequently observed by the view.
         */
         [[get, visible]] Ptr<U8> ptr;
 
         /*@docs
-        Stores the number of bytes in the view.
+        Stores the number of bytes in the view, before the terminating zero.
 
-        The generated `GetLen()` accessor returns this value. A valid `String`
-        has a non-negative length.
+        The generated `GetLen()` accessor returns this value.
         */
         [[get, visible]] I16 len;
 
         /*@docs
-        Initializes a borrowed view without copying the buffer.
+        Initializes a borrowed view of zero-terminated text without copying it.
 
         **Parameters**
 
-        - `p`: Pointer to the first byte. It must remain readable for at least
-          `length` bytes while the view is used.
-        - `length`: Number of addressable bytes; must be non-negative.
+        - `value`: Pointer to the first byte, such as a string literal. The
+          bytes must end with a zero byte and remain readable while the view is
+          used. A buffer filled by hand must store that final zero itself.
 
-        Ownership of the buffer remains with the caller.
+        The length is the number of bytes before the first zero. Ownership of
+        the buffer remains with the caller.
         */
-        OnAlloc(Ptr<U8> p, I16 length) {
-            ptr = p;
-            len = length;
+        OnAlloc(Ptr<U8> value) {
+            ptr = value;
+            len = 0;
+            while (value[len] != 0) {
+                len = len + 1;
+            }
         }
 
         /*@docs
-        Returns a shared static `Bool` with payload `1` when the view contains
-        zero bytes, or payload `0` otherwise.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` when the view contains zero bytes, otherwise `false`.
         */
-        [[visible]] Bool IsEmpty() {
-            if (len == 0) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 IsEmpty() {
+            ret len == 0;
         }
 
         /*@docs
@@ -108,27 +110,24 @@ module string {
         }
 
         /*@docs
-        Compares this view with another byte sequence.
+        Compares this view with another string.
 
         **Parameters**
 
-        - `otherPtr`: Pointer to the first byte of the other sequence.
-        - `otherLen`: Number of bytes in the other sequence; must be
-          non-negative. `otherPtr` must be readable for that many bytes.
+        - `other`: The string to compare, a copy; a string literal converts to
+          it, as in `s.Equals("abc")`.
 
-        Returns a shared static `Bool` with payload `1` when both sequences
-        have the same length and identical bytes, or payload `0` otherwise.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` when both strings have the same length and identical
+        bytes, otherwise `false`.
         */
-        [[visible]] Bool Equals(Ptr<U8> otherPtr, I16 otherLen) {
-            if (len != otherLen) {
+        [[visible]] B8 Equals(String other) {
+            if (len != other.len) {
                 ret false;
             }
             I16 i = 0;
             while (i < len) {
                 U8 a = ptr[i];
-                U8 b = otherPtr[i];
+                U8 b = other.ptr[i];
                 if (a != b) {
                     ret false;
                 }
@@ -138,27 +137,24 @@ module string {
         }
 
         /*@docs
-        Tests whether this view begins with another byte sequence.
+        Tests whether this view begins with another string.
 
         **Parameters**
 
-        - `otherPtr`: Pointer to the first byte of the candidate prefix.
-        - `otherLen`: Prefix length; must be non-negative. `otherPtr` must be
-          readable for that many bytes.
+        - `prefix`: The candidate prefix, a copy; a string literal converts to
+          it.
 
-        Returns a shared static `Bool` with payload `1` for a matching prefix,
-        including an empty prefix, or payload `0` otherwise.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` for a matching prefix, including an empty one, otherwise
+        `false`.
         */
-        [[visible]] Bool StartsWith(Ptr<U8> otherPtr, I16 otherLen) {
-            if (otherLen > len) {
+        [[visible]] B8 StartsWith(String prefix) {
+            if (prefix.len > len) {
                 ret false;
             }
             I16 i = 0;
-            while (i < otherLen) {
+            while (i < prefix.len) {
                 U8 a = ptr[i];
-                U8 b = otherPtr[i];
+                U8 b = prefix.ptr[i];
                 if (a != b) {
                     ret false;
                 }
@@ -168,29 +164,26 @@ module string {
         }
 
         /*@docs
-        Tests whether this view ends with another byte sequence.
+        Tests whether this view ends with another string.
 
         **Parameters**
 
-        - `otherPtr`: Pointer to the first byte of the candidate suffix.
-        - `otherLen`: Suffix length; must be non-negative. `otherPtr` must be
-          readable for that many bytes.
+        - `suffix`: The candidate suffix, a copy; a string literal converts to
+          it.
 
-        Returns a shared static `Bool` with payload `1` for a matching suffix,
-        including an empty suffix, or payload `0` otherwise.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` for a matching suffix, including an empty one, otherwise
+        `false`.
         */
-        [[visible]] Bool EndsWith(Ptr<U8> otherPtr, I16 otherLen) {
-            if (otherLen > len) {
+        [[visible]] B8 EndsWith(String suffix) {
+            if (suffix.len > len) {
                 ret false;
             }
-            I16 offset = len - otherLen;
+            I16 offset = len - suffix.len;
             I16 i = 0;
-            while (i < otherLen) {
+            while (i < suffix.len) {
                 I16 selfIndex = offset + i;
                 U8 a = ptr[selfIndex];
-                U8 b = otherPtr[i];
+                U8 b = suffix.ptr[i];
                 if (a != b) {
                     ret false;
                 }
@@ -200,13 +193,11 @@ module string {
         }
 
         /*@docs
-        Returns a shared static `Bool` with payload `1` when the view contains
-        `ch`, or payload `0` otherwise.
+        Returns `true` when the view contains `ch`, otherwise `false`.
 
         The search compares raw `U8` values from the beginning of the view.
-        The shared static result needs no allocation or `Free`.
         */
-        [[visible]] Bool Contains(U8 ch) {
+        [[visible]] B8 Contains(U8 ch) {
             I16 i = 0;
             while (i < len) {
                 U8 c = ptr[i];

@@ -1,4 +1,4 @@
-"""`*y = *x` copies the fields of same-class objects (3.4)."""
+"""Assigning an object copies all its bytes between objects of the same class (§3.2)."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -46,7 +46,7 @@ def test_copy_assigns_fields():
         A x = Init<A>();
         A y = Init<A>();
         x.a = 5;
-        *y = *x;
+        y = x;
         ret y.a;
     }
     """)) == 5
@@ -60,7 +60,7 @@ def test_copy_handles_mixed_field_widths_field_by_field():
         Mixed y = Init<Mixed>();
         x.a = 200; x.b = -3; x.c = 7; x.d = 1234;
         y.a = 1; y.b = 1; y.c = 1; y.d = 1;
-        *y = *x;
+        y = x;
         x.a = 0; x.b = 0; x.c = 0; x.d = 0;
         I16 ok = 0;
         if (y.a == 200) { ok = ok + 1; }
@@ -72,16 +72,19 @@ def test_copy_handles_mixed_field_widths_field_by_field():
     """)) == 1111
 
 
-def test_copy_keeps_the_destination_vtable():
+def test_copy_into_raw_memory_writes_the_vtable():
     assert _r0(_app("""
     class Base { I16 v; I16 Who() { ret 1; } }
     class Derived : Base { I16 Who() { ret 2; } }
     I16 main() {
-        Base target = Cast<Base>(Init<Derived>());
-        Base source = Init<Base>();
+        Ptr<Derived> slots = Malloc(SizeOf<Derived>());
+        Derived source = Init<Derived>();
         source.v = 9;
-        *target = *source;
-        ret target.Who() * 10 + target.v;
+        slots[0] = source;
+        Ptr<Base> seen = slots;
+        I16 result = seen.Who() * 10 + seen.v;
+        Free<U0>(slots);
+        ret result;
     }
     """)) == 29
 
@@ -93,27 +96,46 @@ def test_copy_between_different_classes_is_rejected():
     I16 main() {
         Base b = Init<Base>();
         Derived d = Init<Derived>();
-        *b = *d;
+        b = d;
         ret 0;
     }
     """)
     error = _error(source)
-    assert "cannot copy a Derived object into a Base object" in error.message
-    assert _error_line(error) == _line_of(source, "*b = *d;")
+    assert error.message == (
+        "cannot assign Derived to Base: objects are copied only between the same class; "
+        "use d.Reference() or d.Pointer()")
+    assert _error_line(error) == _line_of(source, "b = d;")
 
 
-@pytest.mark.parametrize("statement", [
-    "Use(*x);",
-    "Box copy = *x;",
-    "I16 n = Weight(*x) + 1;",
-    "Bool same = *x == *x;",
-    "Print(*x);",
+@pytest.mark.parametrize("statement, expected", [
+    ("Use(x);", 5),
+    ("Box copy = x; copy.v = 7;", 5),
+    ("I16 n = Weight(x) + 1; x.v = x.v + n;", 7),
 ])
-def test_object_value_outside_copy_is_rejected(statement):
+def test_object_values_are_copied_where_they_are_used(statement, expected):
+    assert _r0(_app(f"""
+    class Box {{ I16 v; }}
+    U0 Use(Box b) {{ b.v = 9; }}
+    I16 Weight(Box b) {{ b.v = 0; ret 1; }}
+    I16 main() {{
+        Box x = Init<Box>();
+        x.v = 5;
+        {statement}
+        ret x.v;
+    }}
+    """)) == expected
+
+
+@pytest.mark.parametrize("statement, message", [
+    ("B8 same = x == x;",
+     "cannot compare Box objects with ==; use Equals, or a.Pointer() == b.Pointer() for identity"),
+    ("Print(x);",
+     "Print cannot print a Box object; pass a String, for example from a method that returns one"),
+    ("Box y = *x;", "dereference requires a pointer, got Box"),
+])
+def test_object_values_where_no_copy_applies_are_rejected(statement, message):
     source = _app(f"""
     class Box {{ I16 v; }}
-    U0 Use(Box b) {{ ret; }}
-    I16 Weight(Box b) {{ ret 1; }}
     I16 main() {{
         Box x = Init<Box>();
         {statement}
@@ -121,50 +143,56 @@ def test_object_value_outside_copy_is_rejected(statement):
     }}
     """)
     error = _error(source)
-    assert "objects are used by reference" in error.message
+    assert error.message == message
     assert _error_line(error) == _line_of(source, statement)
 
 
-def test_returning_an_object_value_is_rejected():
-    source = _app("""
+def test_returning_an_object_value_returns_a_copy():
+    assert _r0(_app("""
     class Box { I16 v; }
     Box Copy(Box b) {
-        ret *b;
+        ret b;
     }
-    I16 main() { ret 0; }
-    """)
-    error = _error(source)
-    assert "objects are used by reference" in error.message
-    assert _error_line(error) == _line_of(source, "ret *b;")
-
-
-def test_copy_into_named_static_object_is_rejected():
-    source = _app("""
     I16 main() {
-        Bool h = Init<Bool>(val: 3);
-        *true = *h;
+        Box x = Init<Box>();
+        x.v = 4;
+        Box y = Copy(x);
+        y.v = y.v + 1;
+        ret x.v * 10 + y.v;
+    }
+    """)) == 45
+
+
+def test_assigning_to_a_literal_is_rejected():
+    source = _app("""
+    import stdlib::types::bool::{Bool};
+    I16 main() {
+        Bool h = true;
+        true = h;
         ret 0;
     }
     """)
     error = _error(source)
-    assert "static object 'true' is immutable" in error.message
-    assert _error_line(error) == _line_of(source, "*true = *h;")
+    assert error.message == "assignment '=' requires an assignable target"
+    assert _error_line(error) == _line_of(source, "true = h;")
 
 
-def test_copy_into_static_object_through_alias_traps():
+def test_object_globals_are_writable_through_a_pointer():
     assembly = compile_with_symbols(_app("""
+    import stdlib::types::bool::{Bool};
+    Bool shared = false;
     I16 main() {
-        Bool h = Init<Bool>(val: 3);
-        Bool t = true;
-        *t = *h;
-        ret 1;
+        Bool h = true;
+        Ptr<Bool> view = shared.Pointer();
+        view[0] = h;
+        ret shared.ToInt();
     }
     """), "object_copy.vl", project_root=ROOT)
     snapshot = run_program(assembly, max_cycles=400_000, timeout=60)
-    assert snapshot["registers"]["R0"]["dec"] == 65535
-    true_address = snapshot["labels"][assembly.symbols.data(TRUE_KEY)]
-    payload = {cell["addr"]: cell["dec"] for cell in snapshot["memory"]}[true_address + 2]
+    assert snapshot["registers"]["R0"]["dec"] == 1
+    shared_address = snapshot["labels"][assembly.symbols.data(SHARED_KEY)]
+    payload = {cell["addr"]: cell["dec"] for cell in snapshot["memory"]}[shared_address + 2]
     assert payload == 1
 
 
-TRUE_KEY = "stdlib::types::bool::true"
+SHARED_KEY = "app::shared"

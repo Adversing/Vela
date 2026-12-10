@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from src.codegen.cpu_target import CpuSymbols
 from src.semantic.type_checker import TypeChecker
-from src.semantic.types import FloatType, IntType, PtrType_, VelaType, I16, U16, U8, I8, F16
+from src.semantic.types import ClassType, FloatType
 
 
 @dataclass
@@ -29,10 +29,14 @@ class MemoryLayout:
         self._uid = 0
         self._uses_heap_runtime = True
         self._uses_syscall_runtime = True
+        self._vtables: list[str] | None = None
 
-    def configure_runtime_usage(self, *, uses_heap: bool, uses_syscall: bool) -> None:
+    def configure_runtime_usage(self, *, uses_heap: bool, uses_syscall: bool,
+                                vtables: list[str] | None = None) -> None:
+        """Record what the emitted code uses; ``vtables`` lists the classes whose vtable it reads."""
         self._uses_heap_runtime = uses_heap
         self._uses_syscall_runtime = uses_syscall
+        self._vtables = vtables
 
     def _next_uid(self) -> int:
         self._uid += 1
@@ -41,7 +45,6 @@ class MemoryLayout:
     def build(self) -> list[str]:
         """Return assembly lines for the space: section."""
         self._emit_runtime_vars()
-        self._emit_static_objects()
         self._emit_globals()
         self._emit_vtables()
         self._emit_string_literals()
@@ -85,9 +88,11 @@ class MemoryLayout:
 
     def _emit_globals(self) -> None:
         for name, ty, init_expr in self._tc.globals:
-            if name in self._tc.static_objects:
+            size = self._tc.value_size(ty)
+            if isinstance(ty, ClassType):
+                # Reserved here; the globals initializer builds the object before main.
+                self._entries.append(DataEntry(name, size, f": {size}"))
                 continue
-            size = max(ty.size(), 1)
             if isinstance(ty, FloatType) and init_expr:
                 init_val = self._float_initializer_value(init_expr)
                 if init_val is not None:
@@ -108,19 +113,6 @@ class MemoryLayout:
                         init_val = self._int_bytes_initializer(value, size)
                 self._entries.append(DataEntry(name, 2, f"= {init_val}"))
 
-    def _emit_static_objects(self) -> None:
-        if not self._tc.static_objects:
-            return
-        # The leading word keeps the protected region away from address zero,
-        # including for word writes overlapping its first byte.
-        self._entries.append(DataEntry("__static_guard_padding", 2, ": 2"))
-        self._entries.append(DataEntry("__static_region_begin", 2, ": 2"))
-        self._entries.append(DataEntry("__static_init_end", 2, ": 2"))
-        for name, declaration in self._tc.static_objects.items():
-            size = self._tc.vtables[declaration.initializer.class_key].class_size
-            self._entries.append(DataEntry(name, size, f": {size}"))
-        self._entries.append(DataEntry("__static_region_end", 1, ": 1"))
-
     def _int_bytes_initializer(self, value: int, size: int) -> str:
         mask = (1 << (size * 8)) - 1
         encoded = value & mask
@@ -130,8 +122,10 @@ class MemoryLayout:
         )
 
     def _int_initializer_value(self, expr) -> int | None:
-        from src.parser.ast_nodes import CharLiteral, IntLiteral, UnaryExpr
+        from src.parser.ast_nodes import BoolLiteral, CharLiteral, IntLiteral, UnaryExpr
 
+        if isinstance(expr, BoolLiteral):
+            return int(expr.value)
         if isinstance(expr, IntLiteral):
             return expr.value
         if isinstance(expr, CharLiteral):
@@ -159,7 +153,9 @@ class MemoryLayout:
 
     def _emit_vtables(self) -> None:
         for cls_name, vt in self._tc.vtables.items():
-            # Vtable: [class_size (2B)] [OnFree ptr (2B)] [method_0 ptr (2B)] ...
+            if self._vtables is not None and cls_name not in self._vtables:
+                continue
+            # Vtable: [class_size (2B)] [destroy routine ptr (2B)] [method_0 ptr (2B)] ...
             total = 2 + 2 + len(vt.entries) * 2
             self._entries.append(DataEntry(f"__vtable_{cls_name}", total, f": {total}"))
 

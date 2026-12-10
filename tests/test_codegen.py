@@ -169,3 +169,21 @@ def test_emitter_rejects_unsupported_ir_opcode():
 
     with pytest.raises(CodeGenError, match="unsupported IR op NOT"):
         emitter._emit_instr(instr, {"%out": "R0", "%in": "R1"}, allocator, "main", True)
+
+
+def test_only_vtables_of_constructed_classes_are_emitted():
+    from tests.codegen_helpers import compile_with_symbols
+    from tests.cpu_helpers import run_program
+
+    asm = compile_with_symbols("""
+        module app {
+            class Used { I16 v; OnAlloc(I16 x) { v = x; } I16 Get() { ret v; } }
+            class Unused { I16 w; OnAlloc() { w = 1; } }
+            Ptr<Used> kept = null;  // a global pointer keeps the object on the heap
+            I16 main() { kept = Init<Ptr<Used>>(42); ret kept.Get(); }
+        }
+    """)
+    assert asm.symbols.resolve("__vtable_app::Used") is not None
+    assert asm.symbols.resolve("__vtable_app::Unused") is None
+    assert asm.symbols.resolve("__vtable_stdlib::core::storeable::Storeable") is None
+    assert run_program(asm)["registers"]["R0"]["dec"] == 42

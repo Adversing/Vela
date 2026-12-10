@@ -1,4 +1,4 @@
-from src.codegen.register_allocator import RegisterAllocator
+from src.codegen.register_allocator import CALLEE_SAVED, RegisterAllocator
 from src.ir.instructions import IROp, IRInstr
 
 
@@ -138,3 +138,20 @@ def test_allocate_resets_previous_spill_state_when_reused():
 
     assert allocator.spills == {}
     assert alloc == {"%x": "R0"}
+
+
+def test_value_live_across_an_inline_asm_call_gets_a_callee_saved_register():
+    # A `BL` in inline assembly clobbers R0-R3 like a call does.
+    instrs = [
+        IRInstr(op=IROp.CONST, dest="%kept", imm=5),
+        IRInstr(op=IROp.ASM_INLINE, asm_lines=["BL __free"]),
+        IRInstr(op=IROp.RET, src1="%kept"),
+    ]
+    alloc = RegisterAllocator().allocate(instrs)
+    assert alloc["%kept"] in CALLEE_SAVED
+    plain = RegisterAllocator().allocate([
+        IRInstr(op=IROp.CONST, dest="%kept", imm=5),
+        IRInstr(op=IROp.ASM_INLINE, asm_lines=["MOV R12, V1"]),
+        IRInstr(op=IROp.RET, src1="%kept"),
+    ])
+    assert plain["%kept"] not in CALLEE_SAVED

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 
+from src.codegen.calling_convention import ARG_REGS
 from src.ir.instructions import IROp, IRInstr
 from src.optimizer.asm_comments import comment_free_lines
 
@@ -18,6 +19,7 @@ _SIDE_EFFECTS = {
 
 def eliminate_dead_code(instrs: list[IRInstr]) -> list[IRInstr]:
     """Remove assignments whose results are never read."""
+    instrs = _drop_overwritten(instrs)
     # collect all registers that are read (used as src)
     used: set[str] = set()
     for instr in instrs:
@@ -54,7 +56,31 @@ def eliminate_dead_code(instrs: list[IRInstr]) -> list[IRInstr]:
         if instr.op == IROp.BRANCH and instr.label:
             skip = True
 
-    return final
+    # A jump to the label right after it falls through anyway.
+    return [instr for index, instr in enumerate(final)
+            if not (instr.op == IROp.BRANCH and index + 1 < len(final)
+                    and final[index + 1].op == IROp.LABEL and final[index + 1].label == instr.label)]
+
+
+def _drop_overwritten(instrs: list[IRInstr]) -> list[IRInstr]:
+    """Remove a pure assignment to a virtual register that is assigned again before any read.
+
+    Only straight-line code counts: a label or a branch ends the search, since
+    another path may read the value. Inline assembly names only physical registers.
+    """
+    dead: set[int] = set()
+    pending: dict[str, int] = {}  # virtual register -> index of its unread assignment
+    for index, instr in enumerate(instrs):
+        if instr.op == IROp.LABEL or instr.op.name.startswith("BRANCH") or instr.op == IROp.RET:
+            pending.clear()
+        for source in (instr.src1, instr.src2):
+            pending.pop(source, None)
+        if instr.dest and not _regs_in(instr.dest):
+            if instr.dest in pending:
+                dead.add(pending.pop(instr.dest))
+            if instr.op not in _SIDE_EFFECTS:
+                pending[instr.dest] = index
+    return [instr for index, instr in enumerate(instrs) if index not in dead]
 
 
 def _asm_read_regs(line: str) -> set[str]:
@@ -74,7 +100,10 @@ def _asm_read_regs(line: str) -> set[str]:
         return _regs_in(args)
     if op in {"MOV", "MVN", "MOVM", "FMOV"}:
         return _regs_in(", ".join(parts[1:])) if len(parts) >= 2 else set()
-    if op.startswith("B"):
+    if op == "BL":
+        # A call reads its argument registers.
+        return set(ARG_REGS)
+    if op == "B":
         return set()
     if len(parts) >= 3:
         return _regs_in(", ".join(parts[1:]))

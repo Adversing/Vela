@@ -3,14 +3,16 @@ import pytest
 from src.lexer.lexer import Lexer
 from src.parser.parser import Parser
 from src.parser.ast_nodes import CallExpr, Expr, IntLiteral, Program
-from src.semantic.type_checker import TypeChecker
+from src.semantic.type_checker import PRIMITIVES, TypeChecker
 from src.semantic.types import (
     VelaType, VoidType, IntType, FloatType, PtrType_,
-    ClassType, U0, U8, I8, U16, I16, F16, NULL_PTR,
-    PRIMITIVE_MAP, types_compatible,
+    ClassType, U0, U8, I8, U16, I16, F16, B8, NULL_PTR,
+    types_compatible,
 )
 from src.semantic.scope import ScopeStack, Symbol, Scope
 from src.errors import SemanticError, VelaError
+from src.main import compile_source
+from tests.cpu_helpers import run_program
 
 
 def check(source: str) -> TypeChecker:
@@ -85,11 +87,13 @@ class TestTypeResolution:
             """)
 
     def test_init_class_does_not_leak_between_modules_without_import(self):
-        with pytest.raises(SemanticError, match="undefined class 'Foo'"):
+        with pytest.raises(SemanticError) as error:
             check("""
                 module a { class Foo { OnAlloc() {} } }
                 module b { I16 main() { Init<Foo>(); ret 0; } }
             """)
+        assert error.value.message == "unknown type 'Foo'"
+        assert error.value.location is not None and error.value.location.line == 3
 
     def test_type_decl_does_not_leak_between_modules_without_import(self):
         with pytest.raises(SemanticError, match="unknown type 'Shape'"):
@@ -127,10 +131,9 @@ class TestFunctionChecking:
             I16 foo() { ret 1; }
             I16 bar() { ret 2; }
         """)
-        func_names = [f.name for f in tc.functions]
-        assert "foo" in func_names
-        assert "bar" in func_names
-        assert len(tc.functions) == 2
+        # The prelude's Vela functions (Malloc) are checked too; count this module's.
+        module_functions = [f.name for f in tc.functions if f.key.startswith("test::")]
+        assert module_functions == ["foo", "bar"]
 
 
 class TestClassChecking:
@@ -451,7 +454,7 @@ class TestSemanticErrors:
 
     def test_function_named_space_is_accepted(self):
         tc = check_module("I16 space() { ret 0; }")
-        assert [fn.key for fn in tc.functions] == ["test::space"]
+        assert [fn.key for fn in tc.functions if fn.key.startswith("test::")] == ["test::space"]
 
     def test_function_like_a_mangled_method_is_a_distinct_entity(self):
         tc = check_module("""
@@ -462,7 +465,7 @@ class TestSemanticErrors:
             }
         """)
         assert tc.class_decls["test::Box"].methods[0].key == "test::Box.Get"
-        assert [fn.key for fn in tc.functions] == ["test::Box_Get"]
+        assert [fn.key for fn in tc.functions if fn.key.startswith("test::")] == ["test::Box_Get"]
 
     def test_duplicate_local_name_rejected(self):
         with pytest.raises(SemanticError, match="duplicate local declaration 'x'"):
@@ -633,13 +636,23 @@ class TestSemanticErrors:
             """)
 
     def test_explicit_storeable_inheritance(self):
-        with pytest.raises(SemanticError, match="must not explicitly extend Storeable"):
+        with pytest.raises(SemanticError) as error:
             check_module("""
+                import stdlib::core::storeable::{Storeable};
                 class Bad : Storeable {
                     OnAlloc() {}
                 }
                 I16 main() { ret 0; }
             """)
+        assert error.value.message == (
+            "class 'Bad' must not explicitly extend Storeable; all classes inherit Storeable implicitly")
+
+    def test_unimported_stdlib_parent_suggests_its_import(self):
+        # Storeable is not in the prelude (§3.1): the parent name needs an import.
+        with pytest.raises(SemanticError) as error:
+            check_module("class Bad : Storeable { OnAlloc() {} }")
+        assert error.value.message == "class 'Bad' extends unknown class or type 'Storeable'"
+        assert error.value.diagnostic.hint == "import stdlib::core::storeable::{Storeable};"
 
     def test_unknown_class_parent_rejected(self):
         with pytest.raises(SemanticError, match="extends unknown class or type 'Missing'"):
@@ -969,7 +982,7 @@ class TestSemanticErrors:
             """)
 
     def test_bare_function_name_is_not_a_value(self):
-        with pytest.raises(SemanticError, match="'f' is a func, not a value"):
+        with pytest.raises(SemanticError, match="'f' is a function, not a value"):
             check_module("""
                 I16 f() { ret 7; }
                 I16 main() {
@@ -1001,28 +1014,45 @@ class TestSemanticErrors:
         types = {name: ty for name, ty, _ in tc.globals}
         assert str(types["test::p"]) == "Ptr<I16>"
 
-    def test_boxed_bool_local_and_assignment_accept_null(self):
+    def test_boxed_bool_pointer_local_and_assignment_accept_null(self):
+        # A class value is never null (§3.2); a Ptr to it is.
         check_module("""
             class Bool {
                 I8 value;
                 OnAlloc(I8 initial) { value = initial; }
             }
             I16 main() {
-                Bool flag = null;
+                Ptr<Bool> flag = null;
                 flag = null;
                 ret 0;
             }
         """)
+        with pytest.raises(SemanticError) as error:
+            check_module("""
+                class Bool {
+                    I8 value;
+                    OnAlloc(I8 initial) { value = initial; }
+                }
+                I16 main() {
+                    Bool flag = null;
+                    ret 0;
+                }
+            """)
+        assert error.value.message == "cannot initialise Bool from Ptr<U0>"
+        assert error.value.diagnostic.hint.startswith("null is a pointer")
 
     def test_boxed_bool_local_still_rejects_number(self):
-        with pytest.raises(SemanticError, match="cannot initialise Bool"):
+        with pytest.raises(SemanticError) as error:
             check_module("""
+                import stdlib::types::bool::{Bool};
                 I16 main() {
                     Bool known = true;
                     Bool flag = 1;
                     ret 0;
                 }
             """)
+        assert error.value.message == "cannot initialise Bool from I16"
+        assert error.value.location is not None and error.value.location.line == 5
 
     def test_void_global_variable_rejected(self):
         with pytest.raises(SemanticError, match="global variable 'x' cannot have type U0"):
@@ -1085,7 +1115,6 @@ class TestSemanticErrors:
             }
             I16 main() {
                 Int x = 42;
-                Free(x);
                 ret 0;
             }
         """)
@@ -1109,22 +1138,30 @@ class TestSemanticErrors:
         """)
 
     def test_malloc_size_must_be_integer(self):
-        with pytest.raises(SemanticError, match="Malloc size must be an integer"):
+        # Malloc is a prelude function (§3.1): its size is an ordinary I16 argument.
+        with pytest.raises(SemanticError) as error:
             check_module("""
                 I16 main() {
                     Ptr<I16> p = Malloc(null);
                     ret 0;
                 }
             """)
+        assert error.value.message == "argument 1 of Malloc expects I16, got Ptr<U0>"
 
-    def test_malloc_negative_literal_size_rejected(self):
-        with pytest.raises(SemanticError, match="Malloc size must be non-negative"):
-            check_module("""
-                I16 main() {
-                    Ptr<I16> p = Malloc(-1);
-                    ret 0;
-                }
-            """)
+    @pytest.mark.parametrize("size", [-4, -1, -5])
+    def test_malloc_negative_size_returns_null_at_runtime(self, size):
+        # §3.0: no compile-time check on a negative literal; the allocator fails.
+        # -4 and -1 wrap when the header is added, -5 when the block end is.
+        assembly = compile_source(f"""
+            module test {{
+                I16 main() {{
+                    Ptr<I16> p = Malloc({size});
+                    if (p == null) {{ ret 1; }}
+                    ret 2;
+                }}
+            }}
+        """, "malloc_negative.vl")
+        assert run_program(assembly)["registers"]["R0"]["dec"] == 1
 
     def test_print_rejects_unsupported_format_argument(self):
         with pytest.raises(SemanticError, match="Print expects 1 argument, got 2"):
@@ -1385,8 +1422,14 @@ class TestSemanticErrors:
             check_module("Ptr<Missing> value = null;")
 
     def test_sizeof_unknown_type_rejected(self):
-        with pytest.raises(SemanticError, match="unknown type 'Missing'"):
+        with pytest.raises(SemanticError) as error:
+            check_module("I16 main() { ret SizeOf<Missing>(); }")
+        assert error.value.message == "unknown type 'Missing'"
+
+    def test_sizeof_old_spelling_names_the_new_one(self):
+        with pytest.raises(SemanticError) as error:
             check_module("I16 main() { ret SizeOf(Missing); }")
+        assert error.value.message == "SizeOf takes no arguments; write SizeOf<Missing>()"
 
     def test_function_can_reference_later_class_type(self):
         tc = check_module("""
@@ -1462,17 +1505,18 @@ class TestTypeCompatibility:
     def test_null_to_ptr(self):
         assert types_compatible(PtrType_(inner=I16), NULL_PTR) is True
 
-    def test_bool_from_int(self):
-        # Bool is NOT implicitly convertible from integers
-        assert types_compatible(PtrType_(inner=ClassType(name="Bool", is_boolean=True)), I16) is False
+    def test_b8_from_int(self):
+        # B8 is NOT implicitly convertible from integers (§3.6)
+        assert types_compatible(B8, I16) is False
+        assert types_compatible(B8, U8) is False
 
-    def test_int_from_bool(self):
-        # Bool is NOT implicitly convertible to integers
-        assert types_compatible(I16, PtrType_(inner=ClassType(name="Bool", is_boolean=True))) is False
+    def test_int_from_b8(self):
+        # B8 is NOT implicitly convertible to integers
+        assert types_compatible(I16, B8) is False
+        assert types_compatible(U8, B8) is False
 
-    def test_bool_self_compatible(self):
-        boolean = PtrType_(inner=ClassType(name="Bool", is_boolean=True))
-        assert types_compatible(boolean, boolean) is True
+    def test_b8_self_compatible(self):
+        assert types_compatible(B8, B8) is True
 
     def test_different_ptr_incompatible(self):
         assert types_compatible(PtrType_(inner=I16), PtrType_(inner=U8)) is False
@@ -1494,8 +1538,8 @@ class TestTypeProperties:
     def test_ptr_size(self):
         assert PtrType_(inner=I16).size() == 2
 
-    def test_bool_size(self):
-        assert PtrType_(inner=ClassType(name="Bool", is_boolean=True)).size() == 2
+    def test_b8_size(self):
+        assert B8.size() == 1
 
     def test_int_is_numeric(self):
         assert I16.is_numeric() is True
@@ -1515,9 +1559,11 @@ class TestTypeProperties:
     def test_unsigned_int(self):
         assert U16.is_signed() is False
 
-    def test_primitive_map_contains_all(self):
-        for name in ["U0", "U8", "I8", "U16", "I16", "F16"]:
-            assert name in PRIMITIVE_MAP
+    def test_prelude_primitive_table_contains_all(self):
+        # The prelude declares the primitives; the checker keys them by full path (§3.1).
+        for name in ["U0", "U8", "I8", "U16", "I16", "F16", "B8"]:
+            assert str(PRIMITIVES[f"stdlib::core::prelude::{name}"]) == name
+        assert len(PRIMITIVES) == 7
 
 
 class TestStringLiterals:

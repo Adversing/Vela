@@ -1,27 +1,14 @@
+"""Standard-library predicates return the primitive `B8`; `Bool` is the box class of `B8` (§3.6)."""
 from __future__ import annotations
 
 import re
 from pathlib import Path
 
+import pytest
+
 from src.lexer.lexer import Lexer
 from src.main import compile_source
-from src.parser.ast_nodes import (
-    CallExpr,
-    ClassDecl,
-    Expr,
-    FreeStmt,
-    FunctionDecl,
-    IdentifierExpr,
-    IfStmt,
-    InitExpr,
-    IntLiteral,
-    MethodCallExpr,
-    NamedType,
-    ReturnStmt,
-    VarDecl,
-    WhileStmt,
-    ForStmt,
-)
+from src.parser.ast_nodes import ClassDecl, FunctionDecl, NamedType
 from src.parser.parser import Parser
 from tests.cpu_helpers import assemble_programs, run_program
 
@@ -30,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 SCALAR_METHODS = {
     "stdlib/types/bool.vl": (
-        "Not", "IsTrue", "IsFalse", "Normalize", "And", "Or", "Xor",
+        "Not", "IsTrue", "IsFalse", "And", "Or", "Xor",
         "Nand", "Nor", "Implies", "Equals",
     ),
     "stdlib/types/int.vl": (
@@ -65,11 +52,6 @@ MATH_FUNCTIONS = {
 
 TARGETS = {**SCALAR_METHODS, **AGGREGATE_METHODS, **MATH_FUNCTIONS}
 BOOL_OPERAND_METHODS = ("And", "Or", "Xor", "Nand", "Nor", "Implies", "Equals")
-TARGET_METHOD_NAMES = {
-    name for relative_path, names in TARGETS.items()
-    if relative_path != "stdlib/math.vl" for name in names
-}
-TARGET_FUNCTION_NAMES = set(MATH_FUNCTIONS["stdlib/math.vl"])
 
 
 def _type_name(type_expr) -> str:
@@ -104,26 +86,9 @@ def _target_functions(mapping: dict[str, tuple[str, ...]]):
             yield relative_path, name, available[name]
 
 
-def _return_statements(statements):
-    for statement in statements:
-        if isinstance(statement, ReturnStmt):
-            yield statement
-        elif isinstance(statement, IfStmt):
-            yield from _return_statements(statement.then_body)
-            yield from _return_statements(statement.else_body)
-        elif isinstance(statement, (WhileStmt, ForStmt)):
-            yield from _return_statements(statement.body)
-
-
-def _assert_bool_return_surface(mapping: dict[str, tuple[str, ...]]) -> None:
+def _assert_b8_return_surface(mapping: dict[str, tuple[str, ...]]) -> None:
     for relative_path, name, function in _target_functions(mapping):
-        assert _type_name(function.return_type) == "Bool", f"{relative_path}: {name}"
-        returns = list(_return_statements(function.body))
-        assert returns, f"{relative_path}: {name} has no return"
-        for statement in returns:
-            value = statement.value
-            assert isinstance(value, IdentifierExpr), f"{relative_path}: {name} must return a static Bool reference"
-            assert value.name in {"true", "false"}
+        assert _type_name(function.return_type) == "B8", f"{relative_path}: {name}"
 
 
 def _has_bool_import(relative_path: str) -> bool:
@@ -135,18 +100,9 @@ def _has_bool_import(relative_path: str) -> bool:
     )
 
 
-def _compile(source: str, name: str) -> str:
-    return compile_source(source, str(ROOT / f".{name}.vl"), project_root=ROOT)
-
-
-def _assert_static_bool_consumer_output(asm: str) -> None:
-    """Check executable structure without requiring an uninlined symbol."""
-    assert re.search(r"^main:\s*$", asm, re.MULTILINE)
-    last_line = next(line.strip() for line in reversed(asm.splitlines()) if line.strip())
-    assert last_line.endswith(":"), asm
-    halt_target = last_line[:-1]
-    assert re.search(rf"^\s*B\s+{re.escape(halt_target)}\s*$", asm, re.MULTILINE)
-    assert not re.search(r"^\s*MOV\s+PC\s*,\s*R12\s*$", asm, re.MULTILINE)
+def _run(source: str, name: str) -> int:
+    asm = compile_source(source, str(ROOT / f".{name}.vl"), project_root=ROOT)
+    return run_program(asm)["registers"]["R0"]["dec"]
 
 
 def _preceding_docblock(source: str, function: FunctionDecl) -> str:
@@ -183,10 +139,12 @@ def test_preceding_docblock_selects_only_adjacent_block():
 
 
 def test_scalar_inventory():
-    _assert_bool_return_surface(SCALAR_METHODS)
+    _assert_b8_return_surface(SCALAR_METHODS)
+    # B8 needs no import: no predicate module depends on Bool.
     for relative_path in SCALAR_METHODS:
         if relative_path != "stdlib/types/bool.vl":
-            assert _has_bool_import(relative_path)
+            assert not _has_bool_import(relative_path), relative_path
+    assert "Normalize" not in _functions("stdlib/types/bool.vl")
 
 
 def test_bool_operand_contract():
@@ -200,191 +158,147 @@ def test_bool_operand_contract():
     _, module = _parse("stdlib/types/bool.vl")
     bool_class = next(item for item in module.body if isinstance(item, ClassDecl) and item.name == "Bool")
     value_field = next(field for field in bool_class.fields if field.name == "value")
-    assert _type_name(value_field.type_expr) == "I8"
+    assert _type_name(value_field.type_expr) == "B8"
     assert bool_class.on_alloc is not None
-    assert [_type_name(param.type_expr) for param in bool_class.on_alloc.params] == ["I8"]
+    assert [_type_name(param.type_expr) for param in bool_class.on_alloc.params] == ["B8"]
     assert _type_name(functions["ToInt"].return_type) == "I16"
 
-    _compile(
+    # A B8 operand converts to the Bool parameter; the B8 result needs no Free.
+    assert _run(
         """
         module bool_contract {
-            import stdlib::types::{bool};
+            import stdlib::types::bool::{Bool};
             I16 main() {
                 Bool left = true;
                 Bool right = false;
-                Bool combined = left.And(right);
-                I16 value = combined.ToInt() + Cast<I16>(left.GetValue());
-                Free(combined);
-                Free(right);
-                Free(left);
-                ret value;
+                B8 combined = left.And(right);
+                B8 either = left.Or(1 < 2);
+                ret Cast<I16>(combined) * 100 + Cast<I16>(either) * 10 + Cast<I16>(left.GetValue());
             }
         }
         """,
         "bool-operand-contract",
-    )
+    ) == 11
 
 
-def test_scalar_compile():
-    asm = _compile(
+def test_scalar_predicates_execute_without_importing_bool():
+    assert _run(
         """
         module scalar_bool_api {
-            import stdlib::types::{int, float, char, bool};
+            import stdlib::types::int::{Int};
+            import stdlib::types::float::{Float};
+            import stdlib::types::char::{Char};
             I16 main() {
                 Int number = -7;
                 Float decimal = 2.5;
                 Char letter = 'F';
-                Bool zero = number.IsZero();
-                Bool positive = decimal.IsPositive();
-                Bool digit = letter.IsHexDigit();
-                Bool either = zero.Or(digit);
-                I16 result = zero.ToInt() + positive.ToInt() + digit.ToInt() + either.ToInt();
-                Free(either);
-                Free(digit);
-                Free(positive);
-                Free(zero);
-                Free(letter);
-                Free(decimal);
-                Free(number);
-                ret result;
+                B8 zero = number.IsZero();
+                B8 positive = decimal.IsPositive();
+                B8 digit = letter.IsHexDigit();
+                B8 either = zero || digit;
+                ret Cast<I16>(zero) + Cast<I16>(positive) * 10 + Cast<I16>(digit) * 100 + Cast<I16>(either) * 1000;
             }
         }
         """,
         "scalar-bool-api",
-    )
-    _assert_static_bool_consumer_output(asm)
+    ) == 1110
 
 
 def test_aggregate_inventory():
-    _assert_bool_return_surface(AGGREGATE_METHODS)
-    assert all(_has_bool_import(path) for path in AGGREGATE_METHODS)
+    _assert_b8_return_surface(AGGREGATE_METHODS)
+    assert not any(_has_bool_import(path) for path in AGGREGATE_METHODS)
 
 
-def test_aggregate_compile():
-    asm = _compile(
+def test_aggregate_predicates_execute():
+    assert _run(
         """
         module aggregate_bool_api {
-            import stdlib::types::{array, matrix, string, bool};
+            import stdlib::types::array::{Array};
+            import stdlib::types::matrix::{Matrix};
+            import stdlib::types::string::{String};
             I16 main() {
-                Array values = Init<Array>(cap: 2);
-                Bool pushed = values.TryPush(7);
-                Bool present = values.Contains(7);
-                Matrix square = Init<Matrix>(r: 1, c: 1);
-                Bool isSquare = square.IsSquare();
-                Ptr<U8> bytes = "ok";
-                String text = Init<String>(p: bytes, length: 2);
-                Bool starts = text.StartsWith(bytes, 1);
-                I16 result = pushed.ToInt() + present.ToInt() + isSquare.ToInt() + starts.ToInt();
-                Free(starts);
-                Free(text);
-                Free(isSquare);
-                Free(square);
-                Free(present);
-                Free(pushed);
-                Free(values);
-                ret result;
+                Array<I16> values = Init<Array<I16>>(2);
+                B8 pushed = values.TryPush(7);
+                B8 present = values.Contains(7);
+                Matrix square = Init<Matrix>(1, 1);
+                B8 isSquare = square.IsSquare();
+                String text = "ok";
+                B8 starts = text.StartsWith("o");
+                ret Cast<I16>(pushed) + Cast<I16>(present) * 10 + Cast<I16>(isSquare) * 100 + Cast<I16>(starts) * 1000;
             }
         }
         """,
         "aggregate-bool-api",
-    )
-    _assert_static_bool_consumer_output(asm)
+    ) == 1111
 
 
 def test_math_inventory():
-    _assert_bool_return_surface(MATH_FUNCTIONS)
-    assert _has_bool_import("stdlib/math.vl")
+    _assert_b8_return_surface(MATH_FUNCTIONS)
+    assert not _has_bool_import("stdlib/math.vl")
 
 
-def test_math_compile():
-    asm = _compile(
+def test_math_predicates_execute():
+    assert _run(
         """
         module math_bool_api {
-            import stdlib::math::*;
-            import stdlib::types::{bool};
+            import stdlib::math::{IsEven, IsOdd, InRange};
             I16 main() {
-                Bool even = IsEven(-4);
-                Bool odd = IsOdd(-3);
-                Bool inside = InRange(5, 1, 9);
-                I16 result = even.ToInt() + odd.ToInt() + inside.ToInt();
-                Free(inside);
-                Free(odd);
-                Free(even);
-                ret result;
+                B8 even = IsEven(-4);
+                B8 odd = IsOdd(-3);
+                B8 inside = InRange(5, 1, 9);
+                B8 outside = InRange(10, 1, 9);
+                ret Cast<I16>(even) + Cast<I16>(odd) * 10 + Cast<I16>(inside) * 100 + Cast<I16>(outside) * 1000;
             }
         }
         """,
         "math-bool-api",
-    )
-    _assert_static_bool_consumer_output(asm)
+    ) == 111
 
 
-def test_transitive_import_compile():
-    # Loading math must resolve its own Bool dependency even when the consumer
-    # only calls a non-predicate and does not import Bool into its own scope.
-    _compile(
-        """
-        module transitive_math_import {
-            import stdlib::math::*;
+@pytest.mark.parametrize("imports", [
+    "import stdlib::math::{IsEven, Abs}; import stdlib::types::bool::{Bool};",
+    "import stdlib::types::bool::{Bool}; import stdlib::math::{IsEven, Abs};",
+])
+def test_predicate_result_boxes_in_either_import_order(imports):
+    assert _run(
+        "module order { " + imports + """
             I16 main() {
-                Free(IsEven(4));
-                ret Abs(-9);
+                Bool result = IsEven(4);
+                ret result.ToInt() + Abs(-9);
+            }
+        }
+        """,
+        "math-import-order",
+    ) == 10
+
+
+def test_predicate_used_directly_as_a_condition():
+    # A B8 result is a condition as it is: no Bool, no import, no Free.
+    assert _run(
+        """
+        module direct {
+            import stdlib::math::{IsEven, Abs};
+            I16 main() {
+                if (IsEven(4) && !IsEven(3)) { ret Abs(-9); }
+                ret 0;
             }
         }
         """,
         "transitive-math-import",
-    )
-
-
-def test_import_order_compile():
-    sources = (
-        """
-        module math_then_bool {
-            import stdlib::math::*;
-            import stdlib::types::{bool};
-            I16 main() {
-                Bool result = IsEven(4);
-                I16 value = result.ToInt();
-                Free(result);
-                ret value;
-            }
-        }
-        """,
-        """
-        module bool_then_math {
-            import stdlib::types::{bool};
-            import stdlib::math::*;
-            I16 main() {
-                Bool result = IsEven(4);
-                I16 value = result.ToInt();
-                Free(result);
-                ret value;
-            }
-        }
-        """,
-    )
-    for index, source in enumerate(sources):
-        _compile(source, f"math-import-order-{index}")
+    ) == 9
 
 
 def test_repository_consumer_inventory():
     language = (ROOT / "docs/language.md").read_text(encoding="utf-8")
     example = (ROOT / "examples/boxed_values.vl").read_text(encoding="utf-8")
-    extended = (ROOT / "tests/test_stdlib_extended.py").read_text(encoding="utf-8")
     frontend = (ROOT / "external/vela-lsp/src/test/frontend.test.ts").read_text(encoding="utf-8")
 
-    assert "Many standard library predicates return `I8`" not in language
-    assert ".IsZero() != 0" not in language
-    assert "I8 is_z = zero.IsZero()" not in example
-    assert "I8 inv = flag.Not()" not in example
-    assert not re.search(r"Cast<I16>\([^\n]*(?:IsEven|IsOdd|InRange|IsTrue|IsFalse|Normalize|StartsWith|EndsWith)\(", extended)
-    assert not re.search(r"\.\s*(?:Nand|Nor|Implies)\s*\(\s*[01]\s*\)", extended)
-    assert not re.search(r"^\s*a\.(?:TryPush|TryPop|Insert|RemoveAt)\([^\n;]*\);", extended, re.MULTILINE)
+    assert "canonical `Bool`" not in language
+    assert "Normalize()" not in language
+    assert "Bool inv = flag.Not()" not in example
     for name in sorted({name for names in TARGETS.values() for name in names}):
-        assert not re.search(
-            rf'\{{\s*name:\s*"{re.escape(name)}",\s*returns:\s*"I8"',
-            frontend,
-        ), f"stale LSP signature for {name}"
+        for match in re.finditer(rf'name:\s*"{re.escape(name)}",\s*returns:\s*"(\w+)"', frontend):
+            assert match.group(1) == "B8", f"stale LSP signature for {name}: {match.group(1)}"
     for name in BOOL_OPERAND_METHODS:
         assert not re.search(
             rf'name:\s*"{name}"[\s\S]{{0,100}}params:\s*\["I8 other"\]',
@@ -399,49 +313,28 @@ def _consumer_sources():
         yield f"test_stdlib_extended[{index}]", match.group(1)
 
 
-def _walk_expr(expr: Expr | None):
-    if expr is None:
-        return
-    yield expr
-    for value in vars(expr).values():
-        if isinstance(value, Expr):
-            yield from _walk_expr(value)
-        elif isinstance(value, list):
-            for item in value:
-                if isinstance(item, Expr):
-                    yield from _walk_expr(item)
-
-
-def _is_target_call(expr: Expr) -> bool:
-    if isinstance(expr, MethodCallExpr):
-        return expr.method in TARGET_METHOD_NAMES
-    if isinstance(expr, CallExpr) and isinstance(expr.callee, IdentifierExpr):
-        return expr.callee.name in TARGET_FUNCTION_NAMES
-    return False
-
-
-def test_ownership_consumers():
-    # Shared predicate values need no explicit binding or Free. Compile every
-    # real consumer so both direct uses and legacy safe Free calls stay valid.
-    for label, source in _consumer_sources():
-        assert "main:" in _compile(source, label)
+def test_predicate_consumers_compile():
+    sources = list(_consumer_sources())
+    assert len(sources) >= 2
+    for label, source in sources:
+        assert "main:" in compile_source(source, str(ROOT / f".{label}.vl"), project_root=ROOT), label
 
 
 def test_documentation_contract():
     for relative_path, name, function in _target_functions(TARGETS):
         source = (ROOT / relative_path).read_text(encoding="utf-8")
         documentation = _preceding_docblock(source, function)
-        assert "`Bool`" in documentation, f"{relative_path}: {name} must name Bool"
-        assert "shared static" in documentation.casefold(), f"{relative_path}: {name} must state shared storage"
-        assert "no allocation or `Free`" in documentation, f"{relative_path}: {name} must state no release obligation"
+        assert "`true`" in documentation or "`B8`" in documentation, f"{relative_path}: {name} must name its B8 result"
+        assert "shared static" not in documentation.casefold(), f"{relative_path}: {name}"
     source = (ROOT / "stdlib/types/bool.vl").read_text(encoding="utf-8")
+    functions = _functions("stdlib/types/bool.vl")
     for name in BOOL_OPERAND_METHODS:
-        documentation = _preceding_docblock(source, _functions("stdlib/types/bool.vl")[name])
-        assert "borrow" in documentation.casefold(), f"Bool.{name}: operand ownership is undocumented"
+        documentation = _preceding_docblock(source, functions[name])
+        assert "a copy" in documentation, f"Bool.{name}: operand passing is undocumented"
 
 
 def test_complete_public_api():
-    _assert_bool_return_surface(TARGETS)
+    _assert_b8_return_surface(TARGETS)
     bool_returns: list[str] = []
     i8_returns: list[str] = []
     for path in sorted((ROOT / "stdlib").rglob("*.vl")):
@@ -452,41 +345,33 @@ def test_complete_public_api():
                 bool_returns.append(f"{relative_path}:{name}")
             elif return_name == "I8":
                 i8_returns.append(f"{relative_path}:{name}")
-    assert len(bool_returns) == 56, bool_returns
+    assert not bool_returns, f"predicates must return B8: {bool_returns}"
     assert not i8_returns, f"raw public I8 returns remain: {i8_returns}"
 
 
 BOOL_END_TO_END_SOURCE = """
         module bool_e2e {
-            import stdlib::math::*;
-            import stdlib::types::{int, array, string, bool};
+            import stdlib::math::{InRange};
+            import stdlib::types::int::{Int};
+            import stdlib::types::array::{Array};
+            import stdlib::types::string::{String};
+            import stdlib::types::bool::{Bool};
             I16 main() {
                 Int number = 8;
                 Bool scalar = number.IsEven();
-                Array values = Init<Array>(cap: 1);
-                Bool status = values.TryPush(8);
-                Ptr<U8> bytes = "v";
-                String text = Init<String>(p: bytes, length: 1);
-                Bool textOk = text.Contains('v');
-                Bool mathOk = InRange(8, 0, 10);
-                Bool both = scalar.And(mathOk);
-                I16 result = status.ToInt() + textOk.ToInt() + both.ToInt();
-                Free(both);
-                Free(mathOk);
-                Free(textOk);
-                Free(text);
-                Free(status);
-                Free(values);
-                Free(scalar);
-                Free(number);
-                ret result;
+                Array<I16> values = Init<Array<I16>>(1);
+                B8 status = values.TryPush(8);
+                String text = "v";
+                B8 textOk = text.Contains('v');
+                B8 both = scalar.And(InRange(8, 0, 10));
+                ret Cast<I16>(status) + Cast<I16>(textOk) + Cast<I16>(both);
             }
         }
         """
 
 
 def test_end_to_end() -> None:
-    asm = _compile(BOOL_END_TO_END_SOURCE, "bool-e2e")
+    asm = compile_source(BOOL_END_TO_END_SOURCE, str(ROOT / ".bool-e2e.vl"), project_root=ROOT)
     image, symbols = assemble_programs(asm)[0]
     assert image and "main" in symbols
     assert 0 < symbols["main"] < len(image)

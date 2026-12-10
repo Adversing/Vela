@@ -220,11 +220,17 @@ def test_stack_argument_swaps_and_values_live_across_nested_calls() -> None:
             I16 x4 = 4; I16 x5 = 5; I16 x6 = 6;
             I16 firstOut = 0; I16 secondOut = 0;
             I16 weigh(I16 a, I16 b, I16 c, I16 d, I16 e, I16 f) {
-                ASM() { ADD R12, R12, V0 }
+                ASM() {
+                    weighBody:
+                    ADD R12, R12, V0
+                }
                 ret a * 2 + b * 3 + c * 5 + d * 7 + e * 11 + f * 13;
             }
             I16 relay(I16 a, I16 b, I16 c, I16 d, I16 e, I16 f) {
-                ASM() { ADD R12, R12, V0 }
+                ASM() {
+                    relayBody:
+                    ADD R12, R12, V0
+                }
                 I16 held = a * 17 + f * 19;
                 I16 value = weigh(a, b, c, d, e, f);
                 ret value + held + a + f;
@@ -254,11 +260,17 @@ def test_stack_eight_mixed_width_arguments_survive_another_call(nested_call: boo
             I8 x1 = -1; U8 x2 = 255; I16 x3 = 300; U16 x4 = 50000;
             I8 x5 = -128; U8 x6 = 254; I16 x7 = -32768; U16 x8 = 65535;
             I16 keep(I16 value) {
-                ASM([[in]] R0 = value; [[out]] R0 = value;) { ADD R0, R0, V0 }
+                ASM([[in]] R0 = value; [[out]] R0 = value;) {
+                    keepBody:
+                    ADD R0, R0, V0
+                }
                 ret value;
             }
             I16 eight(I8 a, U8 b, I16 c, U16 d, I8 e, U8 f, I16 g, U16 h) {
-                ASM() { ADD R12, R12, V0 }
+                ASM() {
+                    eightBody:
+                    ADD R12, R12, V0
+                }
                 I16 marker = keep(77);
                 if (a != -1) { ret 1; }
                 if (b != 255) { ret 2; }
@@ -313,7 +325,10 @@ def test_short_circuit_skips_or_executes_rhs_side_effects(
         module control {{
             I16 left = {left}; I16 right = {right}; I16 calls = 0;
             I16 rhs() {{
-                ASM() {{ ADD R12, R12, V0 }}
+                ASM() {{
+                    rhsBody:
+                    ADD R12, R12, V0
+                }}
                 calls = calls + 1;
                 ret right;
             }}
@@ -334,7 +349,10 @@ def test_short_circuit_nested_rhs_order(gate: int, answer: int, trace: int) -> N
         module control {{
             I16 gate = {gate}; I16 answer = {answer}; I16 trace = 0;
             I16 probe(I16 digit, I16 value) {{
-                ASM() {{ ADD R12, R12, V0 }}
+                ASM() {{
+                    probeBody:
+                    ADD R12, R12, V0
+                }}
                 trace = trace * 10 + digit;
                 ret value;
             }}

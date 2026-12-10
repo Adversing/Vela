@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -20,7 +21,10 @@ from src.codegen.asm_emitter import AsmEmitter
 from src.codegen.cpu_target import validate_inline_asm
 from src.errors import DiagnosticCollector, SemanticError, VelaError
 from src.parser.ast_nodes import FunctionDecl, Program
-from src.semantic.inheritance import VtableInfo
+from src.semantic.inheritance import DESTROY_SLOT, VtableInfo
+
+# The destroy target of a class without destruction, in `_devirtualize_unique_vcalls`.
+DESTROY_SLOT_TRIVIAL = ""
 
 
 def _require_main_function(ast: Program) -> None:
@@ -59,7 +63,10 @@ def _devirtualize_unique_vcalls(
                     and not is_subtype(vtable.class_name, instr.receiver_class)):
                 continue
             entry = vtable.entry_at(instr.imm)
-            if entry is not None and entry.method_name == instr.label:
+            if entry is None and instr.imm == DESTROY_SLOT:
+                # A class whose objects need no destruction is a target too.
+                found.add(DESTROY_SLOT_TRIVIAL)
+            elif entry is not None and entry.method_name == instr.label:
                 found.add(entry.mangled_name)
         return found
 
@@ -72,7 +79,7 @@ def _devirtualize_unique_vcalls(
             and isinstance(instr.imm, int)
             else set()
         )
-        if len(candidates) == 1:
+        if len(candidates) == 1 and DESTROY_SLOT_TRIVIAL not in candidates:
             result.append(IRInstr(
                 op=IROp.CALL,
                 dest=instr.dest,
@@ -195,6 +202,12 @@ def _argument_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _report(text: str) -> None:
+    """Print to the console; a character its encoding lacks, quoted from the source, is escaped."""
+    encoding = sys.stdout.encoding or "utf-8"
+    print(text.encode(encoding, errors="backslashreplace").decode(encoding))
+
+
 def main(argv: list[str] | None = None) -> None:
     args = _argument_parser().parse_args(argv)
     input_file: Path = args.input
@@ -217,11 +230,11 @@ def main(argv: list[str] | None = None) -> None:
         )
     except VelaError as e:
         if diagnostics.diagnostics:
-            print(diagnostics.dump())
-        print(str(e))
+            _report(diagnostics.dump())
+        _report(str(e))
         raise SystemExit(1)
     if diagnostics.diagnostics:
-        print(diagnostics.dump())
+        _report(diagnostics.dump())
 
     output_file.write_text(asm, encoding="utf-8")
 

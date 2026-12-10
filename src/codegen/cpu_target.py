@@ -29,6 +29,8 @@ _OPERAND_TOKEN = re.compile(
     r"(?:[RQA]\d+|SP|LR|PC|LE|HEX|V(?:B)?[+-]?[\d_]+|F[+-]?[\d_.]+)",
     re.IGNORECASE,
 )
+# SP (R13), LR (R14) and the frame pointer R11 belong to the enclosing function's frame.
+_FRAME_REGISTER = re.compile(r"\b(?:SP|LR|R1[134])\b", re.IGNORECASE)
 _SHIFT = re.compile(r"^(LSL|LSR|ASR|ROR)(.*)$", re.IGNORECASE)
 _AMOUNT = re.compile(r"^\s*#?\s*(VB|V)?\s*([+-]?\s*[\d_]+)\s*$", re.IGNORECASE)
 
@@ -263,6 +265,34 @@ def asm_control_flow(lines: list[str]) -> tuple[set[str], bool, bool]:
                 return name
             _map_identifiers(operand, collect)
     return references, dynamic, linked
+
+
+def asm_is_linear(lines: list[str]) -> bool:
+    """Whether a block runs straight through: no labels, no jumps, only calls that return.
+
+    Such a block acts on the program like a call, so it can be copied into
+    another function and analysed as one opaque call. A block that touches the
+    stack or the frame (PUSH, POP, SP, LR, the frame pointer R11) depends on the
+    frame of its own function, so it never qualifies.
+    """
+    if asm_label_names(lines):
+        return False
+    for line in comment_free_lines(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = normalize_asm_line(stripped).split(None, 1)
+        mnemonic = parts[0].upper()
+        base = mnemonic[:-2] if mnemonic[-2:] in CONDITIONS else mnemonic
+        operands = _split_operands(parts[1]) if len(parts) > 1 else []
+        if base in {"PUSH", "POP"} or _FRAME_REGISTER.search(parts[1] if len(parts) > 1 else ""):
+            return False
+        if base == "B" or (operands and operands[0].upper() in {"PC", "R15"}):
+            return False
+        if base == "BL" and (not operands or not re.fullmatch(_IDENT, operands[0])
+                             or _OPERAND_TOKEN.fullmatch(operands[0])):
+            return False
+    return True
 
 
 def validate_inline_asm(blocks: list[list[str]]) -> None:

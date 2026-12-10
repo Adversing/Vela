@@ -41,24 +41,24 @@ CROSS_TYPES = {
 module a {
     import pkg::{b};
     [[visible]] class A {
-        [[visible]] b::B other;
+        [[visible]] Ptr<b::B> other;
         [[visible]] I16 v;
         OnAlloc(I16 v0) { v = v0; }
     }
-    [[visible]] A Make(I16 v0) { ret Init<A>(v0: v0); }
-    [[visible]] b::B Partner(A x) { ret x.other; }
+    [[visible]] Ptr<A> Make(I16 v0) { ret Init<Ptr<A>>(v0: v0); }
+    [[visible]] Ptr<b::B> Partner(Ptr<A> x) { ret x.other; }
 }
 """,
     "pkg/b.vl": """
 module b {
     import pkg::{a};
     [[visible]] class B {
-        [[visible]] a::A other;
+        [[visible]] Ptr<a::A> other;
         [[visible]] I16 w;
         OnAlloc(I16 w0) { w = w0; }
     }
-    [[visible]] B Make(I16 w0) { ret Init<B>(w0: w0); }
-    [[visible]] a::A Partner(B y) { ret y.other; }
+    [[visible]] Ptr<B> Make(I16 w0) { ret Init<Ptr<B>>(w0: w0); }
+    [[visible]] Ptr<a::A> Partner(Ptr<B> y) { ret y.other; }
 }
 """,
 }
@@ -70,11 +70,14 @@ def test_modules_importing_each_other_use_each_others_types(tmp_path):
     module app {
         import pkg::{a, b};
         I16 main() {
-            a::A x = a::Make(3);
-            b::B y = b::Make(4);
+            Ptr<a::A> x = a::Make(3);
+            Ptr<b::B> y = b::Make(4);
             x.other = y;
             y.other = x;
-            ret a::Partner(x).w * 10 + b::Partner(y).v;
+            I16 r = a::Partner(x).w * 10 + b::Partner(y).v;
+            Free(x);
+            Free(y);
+            ret r;
         }
     }
     """) == 43
@@ -166,8 +169,8 @@ module b {
     [[visible]] class B {
         [[visible]] I16 Value() { ret 1; }
     }
-    [[visible]] I16 Read(a::A x) { B up = x; ret up.Value(); }
-    [[visible]] I16 Twice(B y) { ret y.Value() * 2; }
+    [[visible]] I16 Read(Ref<a::A> x) { Ref<B> up = x; ret up.Value(); }
+    [[visible]] I16 Twice(Ref<B> y) { ret y.Value() * 2; }
 }
 """,
 }
@@ -180,7 +183,7 @@ def test_inheritance_across_a_module_cycle_without_a_class_cycle(tmp_path):
         import pkg::{a, b};
         I16 main() {
             a::A x = Init<a::A>();
-            ret b::Read(x) * 10 + b::Twice(x);
+            ret b::Read(x.Reference()) * 10 + b::Twice(x.Reference());
         }
     }
     """) == 84

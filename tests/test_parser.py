@@ -7,11 +7,11 @@ from src.parser.ast_nodes import (
     Program, ModuleDecl, ImportDecl, FunctionDecl, VarDecl, ClassDecl,
     TypeDecl, AliasDecl, ParamDecl,
     ReturnStmt, IfStmt, ForStmt, WhileStmt, Assignment, ExprStmt,
-    FreeStmt, PrintStmt, AsmBlock,
-    IntLiteral, FloatLiteral, StringLiteral, NullLiteral,
+    AsmBlock,
+    IntLiteral, FloatLiteral, StringLiteral, NullLiteral, BoolLiteral,
     IdentifierExpr, BinaryExpr, UnaryExpr, CallExpr, MethodCallExpr,
-    FieldAccessExpr, InitExpr, MallocExpr, SizeOfExpr, CastExpr,
-    NamedType, PtrType,
+    FieldAccessExpr,
+    NamedType,
 )
 from src.errors import ParseError, LexerError
 
@@ -58,17 +58,18 @@ class TestModuleParsing:
         assert prog.modules[0].name == "a"
         assert prog.modules[1].name == "b"
 
-    def test_stdlib_null_is_valid_in_module_name_context(self):
-        prog = parse("module null {}")
-        assert prog.modules[0].name == "null"
+    @pytest.mark.parametrize("reserved", ["true", "false", "null"])
+    def test_literals_are_not_module_names(self, reserved):
+        with pytest.raises(ParseError, match="expected module name"):
+            parse(f"module {reserved} {{}}")
 
-    def test_stdlib_null_is_valid_in_import_name_context(self):
-        prog = parse("module test { import stdlib::types::{null}; }")
-        assert [item.path for item in prog.modules[0].imports[0].items] == [["stdlib", "types", "null"]]
-
-    @pytest.mark.parametrize("reserved", ["true", "false"])
-    def test_boolean_names_are_ordinary_identifiers(self, reserved):
-        assert parse(f"module {reserved} {{}}").modules[0].name == reserved
+    @pytest.mark.parametrize("source", [
+        "module test { import stdlib::types::{null}; }",
+        "module test { I16 main() { ret stdlib::types::null::x; } }",
+    ])
+    def test_null_is_not_a_path_segment(self, source):
+        with pytest.raises(ParseError):
+            parse(source)
 
 
 class TestCommentParsing:
@@ -313,7 +314,8 @@ class TestClassDecl:
                 I16 extra;
             }
         """)
-        assert cls.parent == "Parent"
+        assert isinstance(cls.parent, NamedType)
+        assert cls.parent.name == "Parent" and cls.parent.args == []
 
     def test_class_with_ptr_field(self):
         cls = parse_single_decl("""
@@ -323,7 +325,9 @@ class TestClassDecl:
             }
         """)
         assert len(cls.fields) == 2
-        assert isinstance(cls.fields[1].type_expr, PtrType)
+        ptr = cls.fields[1].type_expr
+        assert isinstance(ptr, NamedType) and ptr.name == "Ptr"
+        assert [arg.name for arg in ptr.args] == ["Node"]
 
 
 class TestTypeDecl:
@@ -434,13 +438,13 @@ class TestExpressions:
 
     def test_literal_true(self):
         stmts = parse_func_body("I16 f() { ret true; }")
-        assert isinstance(stmts[0].value, IdentifierExpr)
-        assert stmts[0].value.name == "true"
+        assert isinstance(stmts[0].value, BoolLiteral)
+        assert stmts[0].value.value is True
 
     def test_literal_false(self):
         stmts = parse_func_body("I16 f() { ret false; }")
-        assert isinstance(stmts[0].value, IdentifierExpr)
-        assert stmts[0].value.name == "false"
+        assert isinstance(stmts[0].value, BoolLiteral)
+        assert stmts[0].value.value is False
 
     def test_literal_null(self):
         stmts = parse_func_body("I16 f() { ret null; }")
@@ -533,14 +537,20 @@ class TestStatements:
         assert isinstance(stmts[0], VarDecl)
         assert stmts[0].name == "x"
 
-    def test_free_statement(self):
+    def test_free_is_a_call_statement(self):
         stmts = parse_func_body("I16 f() { Free(ptr); ret 0; }")
-        assert isinstance(stmts[0], FreeStmt)
+        assert isinstance(stmts[0], ExprStmt)
+        call = stmts[0].expr
+        assert isinstance(call, CallExpr) and call.callee.name == "Free"
+        assert len(call.args) == 1 and call.args[0].name is None
+        assert isinstance(call.args[0].value, IdentifierExpr) and call.args[0].value.name == "ptr"
 
-    def test_print_statement(self):
+    def test_print_is_a_call_statement(self):
         stmts = parse_func_body("I16 f() { Print(42); ret 0; }")
-        assert isinstance(stmts[0], PrintStmt)
-        assert isinstance(stmts[0].value, IntLiteral)
+        assert isinstance(stmts[0], ExprStmt)
+        call = stmts[0].expr
+        assert isinstance(call, CallExpr) and call.callee.name == "Print"
+        assert isinstance(call.args[0].value, IntLiteral)
 
     def test_asm_binding_requires_direction_tag(self):
         with pytest.raises(ParseError, match="expected TAG_OPEN"):
@@ -645,8 +655,10 @@ class TestStatements:
         assert isinstance(stmts[0].expr, CallExpr)
 
     def test_nested_block_statement_rejected(self):
-        with pytest.raises(ParseError, match="unexpected token in expression"):
+        with pytest.raises(ParseError) as error:
             parse_func_body("I16 f() { { I16 x = 1; } ret 0; }")
+        assert error.value.message == "expected '}', got IDENTIFIER ('x')"
+        assert error.value.location is not None and error.value.location.column == 31
 
     def test_trailing_comma_in_call_args_rejected(self):
         with pytest.raises(ParseError, match="unexpected token in expression"):
@@ -669,7 +681,7 @@ class TestTypeExpressions:
         assert isinstance(fn.return_type, NamedType)
         assert fn.return_type.name == "U0"
 
-    @pytest.mark.parametrize("type_name", ["I16", "U16", "I8", "U8", "F16", "U0"])
+    @pytest.mark.parametrize("type_name", ["I16", "U16", "I8", "U8", "F16", "U0", "B8"])
     def test_primitive_types_parse(self, type_name):
         fn = parse_single_decl(f"{type_name} f() {{ ret; }}")
         assert isinstance(fn.return_type, NamedType)
@@ -677,41 +689,52 @@ class TestTypeExpressions:
 
     def test_ptr_type(self):
         node = parse_single_decl("Ptr<Node> f() { ret null; }")
-        assert isinstance(node.return_type, PtrType)
-        assert isinstance(node.return_type.inner, NamedType)
-        assert node.return_type.inner.name == "Node"
+        assert isinstance(node.return_type, NamedType) and node.return_type.name == "Ptr"
+        assert isinstance(node.return_type.args[0], NamedType)
+        assert node.return_type.args[0].name == "Node"
 
     def test_nested_ptr_type(self):
         node = parse_single_decl("Ptr<Ptr<I16>> f() { ret null; }")
-        assert isinstance(node.return_type, PtrType)
-        assert isinstance(node.return_type.inner, PtrType)
+        assert isinstance(node.return_type, NamedType) and node.return_type.name == "Ptr"
+        inner = node.return_type.args[0]
+        assert isinstance(inner, NamedType) and inner.name == "Ptr"
+        assert [arg.name for arg in inner.args] == ["I16"]
 
 
-class TestBuiltinExpressions:
-    def test_init_expr(self):
-        stmts = parse_func_body("I16 f() { Ptr<Foo> p = Init<Foo>(val: 10); ret 0; }")
+class TestBuiltinCalls:
+    """The builtins are prelude functions (§3.4): ordinary calls with type arguments."""
+
+    def test_init_call(self):
+        stmts = parse_func_body("I16 f() { Foo p = Init<Foo>(val: 10); ret 0; }")
         decl = stmts[0]
         assert isinstance(decl, VarDecl)
-        assert isinstance(decl.initializer, InitExpr)
-        assert decl.initializer.class_name == "Foo"
-        assert len(decl.initializer.kwargs) == 1
-        assert decl.initializer.kwargs[0][0] == "val"
+        call = decl.initializer
+        assert isinstance(call, CallExpr) and call.callee.name == "Init"
+        assert [arg.name for arg in call.type_args] == ["Foo"]
+        assert len(call.args) == 1
+        assert call.args[0].name == "val" and isinstance(call.args[0].value, IntLiteral)
 
-    def test_malloc_expr(self):
+    def test_malloc_call(self):
         stmts = parse_func_body("I16 f() { Ptr<I16> p = Malloc(16); ret 0; }")
-        decl = stmts[0]
-        assert isinstance(decl.initializer, MallocExpr)
+        call = stmts[0].initializer
+        assert isinstance(call, CallExpr) and call.callee.name == "Malloc" and call.type_args == []
+        assert call.args[0].value.value == 16
 
-    def test_sizeof_expr(self):
-        stmts = parse_func_body("I16 f() { I16 s = SizeOf(Node); ret s; }")
-        decl = stmts[0]
-        assert isinstance(decl.initializer, SizeOfExpr)
+    def test_sizeof_call(self):
+        stmts = parse_func_body("I16 f() { I16 s = SizeOf<Node>(); ret s; }")
+        call = stmts[0].initializer
+        assert isinstance(call, CallExpr) and call.callee.name == "SizeOf"
+        assert [arg.name for arg in call.type_args] == ["Node"] and call.args == []
 
-    def test_cast_expr(self):
+    def test_cast_call(self):
         stmts = parse_func_body("I16 f() { Ptr<I16> p = Cast<Ptr<I16>>(Malloc(4)); ret 0; }")
-        decl = stmts[0]
-        assert isinstance(decl.initializer, CastExpr)
-        assert isinstance(decl.initializer.target_type, PtrType)
+        call = stmts[0].initializer
+        assert isinstance(call, CallExpr) and call.callee.name == "Cast"
+        target = call.type_args[0]
+        assert isinstance(target, NamedType) and target.name == "Ptr"
+        assert [arg.name for arg in target.args] == ["I16"]
+        inner = call.args[0].value
+        assert isinstance(inner, CallExpr) and inner.callee.name == "Malloc"
 
 
 class TestParserErrors:

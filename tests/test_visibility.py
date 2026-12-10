@@ -196,8 +196,9 @@ def test_visible_alone_makes_the_field_public(tmp_path):
 
 
 def test_stdlib_value_getters_are_public_and_the_fields_private(tmp_path):
-    assert _run(tmp_path, "module app { I16 main() { Int n = 5; ret n.GetValue(); } }") == 5
-    error = _error(tmp_path, "module app { I16 main() { Int n = 5; ret n.value; } }")
+    imports = "import stdlib::types::int::{Int};"
+    assert _run(tmp_path, f"module app {{ {imports} I16 main() {{ Int n = 5; ret n.GetValue(); }} }}") == 5
+    error = _error(tmp_path, f"module app {{ {imports} I16 main() {{ Int n = 5; ret n.value; }} }}")
     assert "field 'value' of class Int is private to module 'stdlib::types::int'" in error.message
 
 
@@ -246,7 +247,7 @@ def test_subclass_in_the_same_module_overrides_a_private_method(tmp_path):
     module app {
         class Base { I16 Internal() { ret 3; } }
         class Sub : Base { I16 Internal() { ret 9; } }
-        I16 main() { Base b = Init<Sub>(); ret b.Internal(); }
+        I16 main() { Sub s = Init<Sub>(); Ref<Base> b = s.Reference(); ret b.Internal(); }
     }
     """) == 9
 
@@ -277,7 +278,7 @@ def test_method_implementing_a_visible_skeleton_is_public(tmp_path):
     source = """
     module app {
         import pkg::lib::{Shape, Sq};
-        I16 main() { Sq q = Init<Sq>(); Shape s = q; ret q.Area() + s.Area(); }
+        I16 main() { Sq q = Init<Sq>(); Ref<Shape> s = q.Reference(); ret q.Area() + s.Area(); }
     }
     """
     assert _run(tmp_path, source) == 18
@@ -313,7 +314,7 @@ def _check_tags(tmp_path, body: str) -> None:
 
 @pytest.mark.parametrize("body", [
     "class C { [[get, set, visible]] I16 x; }",
-    "[[static, visible]] Bool flag = Init<Bool>(val: 1);",
+    "class C { [[static, visible]] I16 flag = 1; }",
     "[[visible]] I16 g = 1;",
     "[[visible]] I16 F() { ret 1; }",
     "class C { [[visible]] I16 M() { ret 1; } }",

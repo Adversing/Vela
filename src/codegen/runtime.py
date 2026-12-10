@@ -10,7 +10,6 @@ def emit_runtime(
     include_vdispatch: bool = True,
     include_malloc: bool = True,
     include_free: bool = True,
-    protect_statics: bool = False,
 ) -> list[str]:
     """Return assembly lines for the Vela runtime library."""
     symbols = symbols if symbols is not None else CpuSymbols()
@@ -23,7 +22,7 @@ def emit_runtime(
     if include_malloc:
         sections.append(_emit_malloc(symbols))
     if include_free:
-        sections.append(_emit_free(symbols, protect_statics=protect_statics))
+        sections.append(_emit_free(symbols))
 
     for idx, sec in enumerate(sections):
         lines.extend(sec)
@@ -77,8 +76,11 @@ def _emit_malloc(symbols: CpuSymbols) -> list[str]:
         "    SUB SP, SP, V2",
         "    SAVEM R7, [SP]",
         "",
-        "    // R0 = requested size, add 4 for header",
+        "    // R0 = requested size, add 4 for header; a size that wraps (a",
+        "    // negative I16 such as -4) cannot be allocated",
         "    ADD R4, R0, V4",
+        "    CMP R4, R0",
+        f"    BCC {symbols.local('__malloc', 'fail')}",
         "    // R5 = pointer to current free block header",
         f"    MOV R12, ={symbols.data('__free_list_head')}",
         "    MOVM R5, [R12]",
@@ -112,8 +114,10 @@ def _emit_malloc(symbols: CpuSymbols) -> list[str]:
         "    MOV R5, V512",
         "",
         f"{symbols.local('__malloc', 'ext_check')}:",
-        "    // Stack-heap collision: R5 + R4 must be < SP",
+        "    // Stack-heap collision: R5 + R4 must be < SP, without wrapping",
         "    ADD R7, R5, R4",
+        "    CMP R7, R5",
+        f"    BCC {symbols.local('__malloc', 'fail')}",
         "    CMP R7, SP",
         f"    BCS {symbols.local('__malloc', 'fail')}",
         "    // Write block header",
@@ -202,7 +206,7 @@ def _emit_malloc(symbols: CpuSymbols) -> list[str]:
     ]
 
 
-def _emit_free(symbols: CpuSymbols, *, protect_statics: bool = False) -> list[str]:
+def _emit_free(symbols: CpuSymbols) -> list[str]:
     """Free-list deallocator with address-sorted insertion and coalescing.
 
     Input: R0 = pointer to usable memory (as returned by __malloc)
@@ -211,15 +215,6 @@ def _emit_free(symbols: CpuSymbols, *, protect_statics: bool = False) -> list[st
         f"{symbols.runtime('__free')}:",
         "    CMP R0, V0",
         f"    BEQ {symbols.local('__free', 'null')}",
-        *([
-            f"    MOV R12, ={symbols.data('__static_region_begin')}",
-            "    CMP R0, R12",
-            f"    BCC {symbols.local('__free', 'heap')}",
-            f"    MOV R12, ={symbols.data('__static_region_end')}",
-            "    CMP R0, R12",
-            f"    BCC {symbols.local('__free', 'null')}",
-            f"{symbols.local('__free', 'heap')}:",
-        ] if protect_statics else []),
         "    // Prologue",
         "    SUB SP, SP, V2",
         "    SAVEM R14, [SP]",

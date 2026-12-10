@@ -127,31 +127,34 @@ is responsible for association and presentation.
 ### Identifiers
 
 Identifiers begin with a letter or `_` and continue with letters, digits, or
-`_`. Keywords and built-in names listed below are reserved in the positions
-where the grammar recognizes them. The name `this` is reserved and invalid;
-use `self` for the current object inside class methods. The literal spelling
-`null` is additionally accepted as a module name and as a path segment, so
-the public `stdlib::types::null` module remains reachable
-(`import stdlib::types::{null};`, `stdlib::types::null::NULL`). Alone, `null`
-is always the literal.
+`_`. Keywords are reserved. The name `this` is reserved and invalid; use
+`self` for the current object inside class methods. `Self` is a reserved type
+name (section 12): no declaration may be named `Self`. `null` is always the
+literal: it is not a name, a path segment or a type. The type of a generic
+pointer is written `Ptr<U0>`.
 
 ### Keywords
 
 ```text
-alias class else for if import module OnAlloc OnFree ret skeleton type while ASM
+alias class else for if import module OnAlloc OnFree primitive ret skeleton type while ASM
+true false null
 ```
 
-### Primitive Type Names
+`true`, `false` and `null` are literals: they cannot name a declaration.
+
+### Prelude Names
 
 ```text
-U0 U8 I8 U16 I16 F16 Ptr
+U0 U8 I8 U16 I16 F16 B8 Ptr Ref Init Cast SizeOf Free Malloc Print
 ```
 
-### Built-In Function Names
-
-```text
-Malloc Free Init SizeOf Cast Print
-```
+These are ordinary identifiers declared by the prelude module
+`stdlib::core::prelude` (section 3): every module sees them without an
+import. A declaration or an import with the same name shadows a prelude name
+in its lexical scope, and the full path still reaches it. In a module that
+declares `class Print {}`, `Print(1)` is an error ("'Print' is a class, not a
+function") while `stdlib::core::prelude::Print(1)` calls the prelude
+function.
 
 ### Literals
 
@@ -163,13 +166,8 @@ Malloc Free Init SizeOf Cast Print
 | `3.14`, `1.`, `1.e2`, `1.0e-2` | `F16` | Binary16 value in the backend; digits may use single `_` separators. |
 | `'A'`, `'\n'` | `U8` | Character code shall fit in 0..255. |
 | `"text"` | `Ptr<U8>` | Emitted as zero-terminated data; raw newlines are not allowed, use `\n`. |
-| `true`, `false` | `Bool` | Shared static objects declared in `stdlib/types/bool.vl`. |
-| `null` | `Ptr<U0>` | Assignable to any pointer type. |
-
-The truth spellings `true` and `false` are source-backed identifiers, included
-here for reference rather than scalar literal tokens. They follow ordinary
-scope resolution. Compiler-generated comparison and logical results always use
-the canonical declarations, even if a local declaration shadows either name.
+| `true`, `false` | `B8` | The truth values `1` and `0` (section 5). |
+| `null` | `Ptr<U0>` | Assignable to any `Ptr` type; never to an object or a `Ref`. |
 
 Integer literals shall fit in the 16-bit range accepted by the compiler.
 Negative integer literals are parsed as unary `-` applied to a positive
@@ -202,8 +200,7 @@ path:
     identifier (:: identifier)*
 ```
 
-A path segment may also be `null`, the name of the `stdlib::types::null`
-module. `pkg::{*}` and `pkg::*` are equivalent.
+`pkg::{*}` and `pkg::*` are equivalent.
 
 ### Modules as Namespaces
 
@@ -217,9 +214,14 @@ qualified name `a::b::Name` may appear wherever a name may appear: calls
 (`geo::Area()`), globals (`geo::count`), types (`geo::Point p`,
 `Ptr<geo::Point>`, `alias P <- geo::Point;`, a class parent
 `class C : geo::Base`), `Init<geo::Point>`, `Cast<geo::Point>` and
-`SizeOf(geo::Point)`. `geo.Area()` is an error that suggests `geo::Area()`.
-`Point::x` and `Point::Method()` are errors: classes are not namespaces and
-there are no static methods.
+`SizeOf<geo::Point>()`. `geo.Area()` is an error that suggests `geo::Area()`.
+
+After a class, `::` reaches its static members and those of its ancestors
+(section 12): `Counter::GetInstance()`, `geo::Point::Origin()`,
+`Counter::created`, `Array<I16>::Empty()`. An instance member reached with
+`::` is an error: `Point::x` gives
+`'x' is an instance field of Point; use an object, as in c.x`, and an instance
+method gives the analogous message.
 
 Within one module, a nested module shall not have the name of a class, `type`,
 alias, function or global of that module. Declarations with the same name in
@@ -277,6 +279,25 @@ for a cycle between declarations: an alias that names itself through other
 aliases, or a class or `type` that is its own ancestor. The error names the
 declarations of the cycle and does not depend on the order of the imports or on
 the module from which the cycle is reached.
+
+Two different elements imported under the same name are an error, for example
+`'Area' is imported from two different modules: pkg::geo and pkg::other`.
+
+### Import Warnings
+
+The compiler and the language server report the same warnings, with the same
+text and on the same line:
+
+| Case | Warning |
+| --- | --- |
+| the same element bound twice in one module (`{Abs, Abs}`, a repeated import, a module imported twice) | `duplicate import of 'Abs' (already imported at line 3)` |
+| a prelude name imported explicitly | `redundant import of 'Ptr': it is in the prelude` |
+| an imported element never used | `unused import 'Abs'` |
+| a `*` that brings no used name, including when every used name is already imported explicitly or declared | `unused import 'stdlib::math::*'` |
+
+A `*` that brings at least one used name is not reported. The standard
+library, the examples and the code blocks of this document compile without
+warnings.
 
 ### Visibility
 
@@ -344,14 +365,43 @@ module app {
 
 ### Prelude
 
-`true`, `false`, `Bool`, `Int`, `Char`, `Float`, `String`, `Array`, `Matrix`,
-`NULL` and `Storeable` are available in every module without import and
-without prefix. The module declaring one of them is loaded only when one of its
-names is used, so a program that uses none of them generates no code for them.
-A declaration or import with the same name takes precedence over the prelude.
-Comparisons and logical operators always produce the canonical
-`stdlib::types::bool::Bool`, even where a local class named `Bool` exists.
-`math` and the rest of the standard library are not in the prelude.
+The prelude is one source module, `stdlib/core/prelude.vl`
+(`stdlib::core::prelude`). Its `[[visible]]` names are available in every
+module without import and without prefix. It contains only:
+
+- the primitive types `U0 U8 I8 U16 I16 F16 B8`;
+- `Ptr<T>` and `Ref<T : Storeable>` (section 10);
+- the functions `Init`, `Cast`, `SizeOf`, `Free`, `Malloc` and `Print`
+  (section 11).
+
+Everything else needs an import: `Int`, `Char`, `Float`, `String`, `Array`,
+`Matrix`, `Bool`, `Storeable` and the rest of the standard library.
+Without the import such a name is an unknown type, and the error suggests the
+import, as in `import stdlib::types::int::{Int};`.
+
+The prelude is always loaded, and only the functions a program calls generate
+code. A declaration or an import with the same name shadows a prelude name
+(section 2).
+
+Two declaration forms are reserved to the prelude:
+
+```text
+[[visible]] primitive I16;
+[[visible]] primitive Ptr<T>;
+[[intrinsic, visible]] I16 SizeOf<T>();
+```
+
+- `primitive Name<parameters>?;` declares a type whose representation the
+  compiler provides. Elsewhere it is an error:
+  `primitive declarations are reserved to stdlib::core::prelude`.
+- `[[intrinsic]]` on a function without a body (`;` instead of the block)
+  declares a function the compiler implements. A function without a body and
+  without `[[intrinsic]]` is an error: `function 'F' has no body`.
+
+The compiler binds the representation and the lowering of each declaration
+through its full key, such as `stdlib::core::prelude::I16`. A prelude that
+lacks one of these declarations, or declares an unknown `primitive` or
+`[[intrinsic]]`, is an error on the line of the declaration.
 
 ### Example
 
@@ -385,15 +435,16 @@ import pkg::{
 
 ```text
 type-name:
-    U0
-    U8
-    I8
-    U16
-    I16
-    F16
-    identifier
-    Ptr < type-name >
+    qualified-name type-arguments?
+    Self
+
+type-arguments:
+    < type-name (, type-name)* >
 ```
+
+`U0`, `U8`, `I8`, `U16`, `I16`, `F16`, `B8`, `Ptr` and `Ref` are names of the
+prelude (section 3), not keywords. Nested arguments close with adjacent
+brackets: `Array<Ptr<I16>>` and `Ptr<Ptr<Array<P>>>` read as expected.
 
 ### Primitive Types
 
@@ -405,33 +456,52 @@ type-name:
 | `U16` | unsigned 16-bit integer | 2 bytes |
 | `I16` | signed 16-bit integer | 2 bytes |
 | `F16` | binary16 floating point | 2 bytes |
-
-### Constraints
+| `B8` | truth value, `0` or `1` (section 5) | 1 byte |
+| `Ptr<T>` | address of `T` values; indexable; may be `null` | 2 bytes |
+| `Ref<T>` | reference to an object of `T`; never `null` | 2 bytes |
 
 `U0` shall only appear as a function return type or inside a pointer type such
-as `Ptr<U0>`. It shall not be used as the type of a variable, parameter, or
-field.
+as `Ptr<U0>`, the generic pointer. It shall not be the type of a variable,
+parameter, or field.
 
-Pointer types are 2 bytes wide. `Ptr<U0>` is the generic pointer type.
+### Objects by Value
 
-When an identifier names a class or a `type`, its type denotes a pointer to an
-object of that class, or of a class that implements that `type`. The following
-declarations both store object references:
+A variable of a class type holds the object itself: its vtable pointer and its
+fields. A local lives in the frame, a global in static memory, and a field
+inside the object that contains it, in line. `SizeOf<Point>()` is the size of
+the object, vtable included; `GetSize()` reads the same size from the vtable.
 
-```vl
-Box a = Init<Box>();
-Ptr<Box> b = Init<Box>();
-```
+- A class that contains itself by value, directly or through other classes,
+  is an error: `class Node contains itself; use Ptr<Node>`.
+- A `type` has no size: it is used only as `Ref<Shape>` or `Ptr<Shape>`.
+  `Shape s;`, or a field, parameter or return of type `Shape`, give
+  `a type has no size; use Ref<Shape> or Ptr<Shape>`.
+- `null` is a pointer value: `Point p = null;` is an error.
+- A method call passes the address of the object, so `self` always refers to
+  the caller's object. On a value the compiler knows the exact class and calls
+  the method directly, without the vtable.
 
-A parameter declared `Box p` receives that object reference. Passing an
-argument does not copy the object or automatically transfer ownership. The
-editor displays the declared `Box` spelling; `Ptr<Box>` remains visible when
-the declaration explicitly uses it.
+| Spelling | Meaning |
+| --- | --- |
+| `Point` | the object, by value |
+| `Ptr<T>` | the address of `T` values, primitives or objects; indexable; may be `null` |
+| `Ref<T>` | a reference to an object of class or `type` `T`; never `null` |
+| `Ptr<U0>` | the generic pointer |
 
-Each additional explicit pointer layer is distinct. `Ptr<Ptr<Box>>` points to
-a slot containing a `Box` reference, such as the address of a class-typed
-global. It cannot accept a `Box` reference directly. Aliases preserve this
-distinction: after `alias P <- Ptr<Box>;`, `Ptr<P>` has two pointer levels.
+On a `Ptr<Point>` or a `Ref<Point>`, `.field` and `.Method()` reach the object
+pointed to, like `->` in C, and a call through them is virtual. `p[i]` is the
+`i`-th object, with stride `SizeOf<Point>()`. Indexing a `Ptr<Base>` that
+points to `Derived` objects with `p[i]`, `i != 0`, is undefined, as in C++.
+
+`*` and `&` apply only to values that are not objects: primitives, `Ptr` and
+`Ref` (section 10). `t.Pointer()` and `t.Reference()` give the address of an
+object (section 12).
+
+A `Ref<T>` may be a local variable, which needs an initializer
+(`a Ref<P> variable needs an initializer`), a parameter or a return type. It
+cannot be a field (`a field cannot have type Ref<P>; use Ptr<P>`), a global,
+or a type argument, `Ptr<Ref<P>>` included
+(`Ref<P> cannot be a type argument; use Ptr<P>`).
 
 ### Type Compatibility
 
@@ -445,148 +515,115 @@ comparisons use these compatibility rules:
 - `U16` does not implicitly convert to `I16`;
 - signed integer values do not implicitly convert to unsigned types;
 - `F16` does not implicitly convert to or from integer or pointer types;
-- a reference to a class converts implicitly to a reference to any of its
-  ancestor classes, to the `type` it or an ancestor extends, and to the types
-  that `type` extends (upcast);
-- the conversion from an ancestor to a descendant (downcast), and between
-  unrelated classes, requires `Cast`;
-- covariance applies only at the object-reference level: `Derived` and
-  `Ptr<Derived>` convert to `Base`, but `Ptr<Ptr<Derived>>` does not convert
-  to `Ptr<Ptr<Base>>`;
-- `Ptr<U0>` converts implicitly to and from pointers to non-object types
-  (`Ptr<I16> p = Malloc(4);`), and an object reference converts implicitly to
-  `Ptr<U0>`; a `Ptr<U0>` value becomes an object reference only through
-  `Cast`;
-- the `null` literal is compatible with any pointer type and object
-  reference;
-- Bool is not implicitly compatible with integer types.
+- `B8` does not implicitly convert to or from any other type;
+- `Ref<Derived>` converts to `Ref<Base>` and `Ptr<Derived>` to `Ptr<Base>`
+  (upcast), also to the `type` a class or an ancestor extends; this is how
+  polymorphism is written;
+- `Ref<T>` converts to `Ptr<T>`;
+- `Ptr<U0>` converts to and from `Ptr<X>` for every `X`, objects included
+  (`Ptr<P> slots = Malloc(n);`), and `Ptr<X>` and `Ref<X>` convert to
+  `Ptr<U0>`;
+- the `null` literal converts to every `Ptr` type;
+- objects convert only between the same class: there is no slicing and no
+  class conversion between values. `Base b = d;` with `d` a `Derived` is
+  `cannot initialise Base from Derived: objects are copied only between the same class; use d.Reference() or d.Pointer()`;
+- a value that is not an object becomes an object by autoboxing (section 10).
+
+The downcast from `Ptr<Base>` to `Ptr<Derived>`, or from `Ref<Base>` to
+`Ref<Derived>`, needs `Cast` and is not checked. A `Ptr<T>` or a `Ptr<U0>`
+becomes a `Ref<T>` with `Cast` or with `p.Reference()`.
 
 ```vl
-class Base {}
-class Derived : Base {}
+module app {
+    class Base {
+        I16 Who() { ret 1; }
+    }
 
-U0 Use(Base b) {}
+    class Derived : Base {
+        I16 Who() { ret 2; }
+    }
 
-I16 main() {
-    Derived d = Init<Derived>();
-    Base b = d;                  // upcast
-    Use(d);                      // upcast
-    Derived back = Cast<Derived>(b);
-    Ptr<U0> raw = d;
-    Base again = Cast<Base>(raw);
-    Free(d);
-    ret 0;
+    I16 Use(Ref<Base> b) { ret b.Who(); }
+
+    I16 main() {
+        Derived d = Init<Derived>();
+        Ptr<Base> p = d.Pointer();             // upcast
+        Ptr<Derived> back = Cast<Ptr<Derived>>(p);
+        Ptr<U0> raw = p;
+        ret Use(d.Reference()) + back.Who() + Cast<Ptr<Base>>(raw).Who();
+    }
 }
 ```
 
 ### Casts
 
-`Cast<T>(expr)` performs an explicit cast. Casts between `F16` and non-float
-types are rejected by the backend.
-
-```vl
-U16 raw = 40000;
-I16 bits = Cast<I16>(raw);
-Ptr<I16> words = Cast<Ptr<I16>>(Malloc(8));
-```
-
-## 5. Bool Values
-
-### Semantics
-
-`true` and `false` name the canonical `Bool` objects declared with `[[static]]`
-in `stdlib/types/bool.vl`. Their source initializers supply payloads `1` and `0`.
-They are real objects with the normal class header and methods, not integer
-literals or heap allocations. The resolver loads their canonical module when
-boolean syntax needs it; using the `Bool` type name still follows normal import
-visibility rules.
-
-Comparisons, `!`, `&&`, and `||` also produce canonical `Bool` object references.
-Conditions read a `Bool` object's payload: zero is false and any nonzero value is
-true. `&&` and `||` retain short-circuit evaluation. Raw CPU predicate bits are
-an internal implementation detail, not a second source-visible Bool type.
-
-Declarations, arguments, assignments, fields, and returns can use these objects
-directly, without allocating a wrapper:
+`Cast<T>(expr)` performs an explicit conversion between primitives and
+pointers. Casts between `F16` and non-float types are rejected by the backend.
+`Cast<I16>(b)` of a `B8` is `0` or `1`; `Cast<B8>(x)` is an error
+(`cannot cast I16 to B8`) that suggests the comparison `x != 0`.
 
 ```vl
 module app {
-    import stdlib::types::{bool};
-
-    Bool Invert(Bool value) { ret !value; }
-    I16 Read(Bool value) { ret value.ToInt(); }
-
     I16 main() {
-        Bool argument = true;
-        argument = Invert(argument);
-        I16 result = Read(2 < 3);
-        Free(argument); // Safe no-op; static truth objects do not need Free.
+        U16 raw = 40000;
+        I16 bits = Cast<I16>(raw);
+        Ptr<I16> words = Cast<Ptr<I16>>(Malloc(8));
+        words[0] = bits;
+        I16 result = words[0];
+        Free(words);
         ret result;
     }
 }
 ```
 
-Canonical truth objects are shared, read-only, and valid for the program
-lifetime. A local holding one may be rebound, but the static bindings cannot be
-reassigned or addressed as writable slots. Direct static-root writes are
-rejected. Writes through aliases, fields, returned references, or casts trap at
-runtime before changing any static object byte. Re-entering `OnAlloc` on an
-initialized static object therefore traps as well. Inline `ASM` remains an
-explicit unsafe escape hatch.
+## 5. B8 and Bool
 
-`Free` on a static object or an address inside it is a safe no-op: it calls
-neither a destructor nor the allocator. This also holds through aliases and
-pointer casts. In contrast, an explicit `Init<Bool>(val: 7)` creates an
-independent mutable heap object, which its owner must release with `Free`.
-Outside `stdlib/types/bool.vl`, the compiler warns about every explicit
-`Init<Bool>`: write `Bool flag = true;`, `false`, or a comparison instead.
-`Normalize()` returns a shared canonical result without changing that heap
-object. `Bool.Equals` and `Bool.Xor` retain raw-payload comparison semantics;
-different nonzero payloads are both truthy but compare unequal.
+### Semantics
+
+`B8` is the primitive truth type. It is one byte wide and holds `0` or `1`.
+`true` and `false` are its literals, and comparisons, `!`, `&&` and `||`
+produce `B8` values. `&&` and `||` evaluate their right operand only when it
+decides the result. `B8` has no arithmetic and converts to no other type;
+`==` and `!=` compare two `B8` values.
+
+`Bool`, from `stdlib/types/bool.vl`, is the box class of `B8`, as `Int` is the
+box of `I16`. It is an ordinary copyable class with the field
+`[[get, visible]] B8 value;` and the constructor `OnAlloc(B8 val)`, so a `B8`
+becomes a `Bool` by autoboxing. Its methods `Not`, `IsTrue`, `IsFalse`, `And`,
+`Or`, `Xor`, `Nand`, `Nor`, `Implies`, `Equals` and `ToInt` return `B8` or
+`I16`. Using `B8`, `true`, `false` or a comparison needs no import; `Bool`
+needs `import stdlib::types::bool::{Bool};`.
+
+Standard-library predicates (`IsEven`, `IsEmpty`, the predicates of `Char`,
+`Float`, `String`, `Array` and the others) return `B8`, so a predicate call is
+a condition as it is.
 
 ### Constraints
 
-Conditions in `if`, `while`, and `for` shall have the canonical `Bool` class
-type.
-
-Integer values are not conditions by themselves.
+The condition of `if`, `while` and `for` shall be a `B8`:
+`condition must be B8, got I16` for an integer, with the hint `x != 0`. A
+`Bool` object is not a condition either: read its value with `GetValue()`.
 
 ### Example
 
 ```vl
-I16 main() {
-    I16 x = 10;
-
-    if (x != 0) {
-        Print(x);
-    }
-
-    ret x;
-}
-```
-
-Standard-library predicates and logical combinators return shared static
-`Bool` objects. No result allocation or cleanup is required, including when a
-predicate call appears directly in a condition:
-
-```vl
 module app {
-    import stdlib::types::{int, bool};
+    import stdlib::types::bool::{Bool};
+    import stdlib::types::int::{Int};
+
+    B8 IsSmall(I16 v) { ret v < 10; }
 
     I16 main() {
         Int n = 0;
-        if (n.IsZero()) {
-            Print(1);
+        B8 small = IsSmall(3) && n.IsZero();
+        Bool boxed = small;
+        if (boxed.GetValue() && !boxed.Not()) {
+            ret 1;
         }
-        Free(n);
         ret 0;
     }
 }
 ```
-
-Logical combinators such as `And` and `Equals` borrow their `Bool` operands and
-do not free them. The wrapped `I8` payload remains available explicitly through
-`GetValue()`; predicate APIs still return `Bool`, not `I8`.
 
 ## 6. Declarations
 
@@ -600,16 +637,20 @@ alias identifier <- type-name ;
 
 #### Example
 
-```vl
+```text
 alias Word <- I16;
+alias Numbers <- Array<I16>;
 Word count = 3;
 ```
 
 Module-level aliases may refer to later type or alias declarations in the
-same module. Alias cycles are errors. Imported fields and callable signatures
-resolve their types in the declaring module; private dependency names do not
-become visible to callers merely because a signature uses them. A public
-(`[[visible]]`) signature may use private types of its module.
+same module. Alias cycles are errors. An alias may name an instance of a
+generic class, but an alias cannot itself be generic. Imported fields and
+callable signatures resolve their types in the declaring module; private
+dependency names do not become visible to callers merely because a signature
+uses them. A public (`[[visible]]`) signature may use private types of its
+module. Diagnostics keep the spelling the source used: a value declared
+`Numbers` is shown as `Numbers`.
 
 ### Variable Declarations
 
@@ -623,41 +664,49 @@ variable-declaration:
 
 #### Constraints
 
-Ordinary global initializers shall be static scalar initializers:
+A global of a primitive type is initialized with a static value:
 
-- integer or character literal for integer types;
-- float literal for `F16`;
-- `null` for pointer types.
+- an integer or character literal for integer types;
+- a float literal for `F16`;
+- `true` or `false` for `B8`;
+- `null` for `Ptr` types, the only initializer a `Ptr` global accepts.
+
+A global of a class type is an object. It is initialized with
+`Init<Type>(...)` and static arguments (literals, string literals, `null`),
+or with a static value that autoboxes (section 10), as in `Int limit = 5;` or
+`String url = "mongodb://db";`, which mean `Init<Type>(value)`. A string
+literal is a static argument and stands for its address in the data. A global
+cannot have type `Ref<T>`.
 
 Dynamic initialization shall be performed inside a function.
 
-A module-level `[[static]]` object declaration is the explicit exception. Its
-initializer must be `Init<ConcreteClass>(...)` with supported static arguments:
-
-```vl
-[[static]] Bool true = Init<Bool>(val: 1);
-[[static]] Bool false = Init<Bool>(val: 0);
-```
-
-These canonical declarations belong to `stdlib/types/bool.vl`. Static storage
-contains a complete object, including its vtable pointer. Startup initializes
-each object once through its source `OnAlloc`, after its dependencies are
-ready. Only the object currently being initialized may be written; subsequent
-constructors cannot overwrite an already initialized static object. Static
-bindings and initialized object bytes are read-only for the program lifetime.
+`[[static]]` is not allowed on module globals, which are already static
+(`tag 'static' is not allowed on global 'value'`); it marks static class
+members (section 12).
 
 #### Semantics
 
-Local variables without an initializer are initialized to zero. A local
-variable shall not duplicate another name in the same scope.
+Local variables without an initializer start at zero; an object local starts
+in its zero state (section 12). A local variable shall not duplicate another
+name in the same scope.
+
+The object globals are built at startup, before `main`, with their
+constructors: the globals of a module imported by another first, and those of
+one module in declaration order. They are writable and are never destroyed.
 
 #### Example
 
 ```vl
 module globals {
+    import stdlib::types::int::{Int};
+
     I16 counter = 0;
     U8 letter = 'A';
+    B8 ready = true;
     Ptr<I16> ptr = null;
+    Int limit = 5;
+
+    I16 main() { ret limit.GetValue() + counter; }
 }
 ```
 
@@ -667,13 +716,30 @@ module globals {
 
 ```text
 function-definition:
-    type-name identifier ( parameter-list? ) block
+    type-name identifier generic-parameters? ( parameter-list? ) block
+
+generic-parameters:
+    < generic-parameter (, generic-parameter)* >
+
+generic-parameter:
+    identifier
+    identifier : qualified-name
 
 parameter-list:
     parameter (, parameter)*
 
 parameter:
     type-name identifier
+
+call:
+    qualified-name type-arguments? ( argument-list? )
+
+argument-list:
+    argument (, argument)*
+
+argument:
+    expression
+    identifier : expression
 ```
 
 ### Constraints
@@ -682,7 +748,53 @@ Parameter names shall be unique within one function. Parameters shall not have
 type `U0`.
 
 A non-`U0` function shall return a compatible value on all paths recognized by
-the checker.
+the checker. A `while (true)` loop that leaves only through `ret` counts as a
+return; any other condition does not.
+
+### Arguments
+
+One rule covers every call: functions, methods, the multi-dispatch call
+`{a, b}.M(...)`, `Init`, the parent initializer `: Base(...)` and the prelude
+functions. The arguments are all positional, all named (`name: expression`),
+or positional followed by named ones. Every parameter receives exactly one
+argument: there are no default values. The arguments are evaluated in source
+order, not in parameter order.
+
+| Case | Error |
+| --- | --- |
+| a positional argument after a named one | `positional argument after a named argument` |
+| a parameter given twice | `parameter 'a' of F is given more than once` |
+| a name no parameter has | `F has no parameter named 'c'` |
+| a missing argument | `Init<Point> expects 2 arguments, got 1 (missing 'y0')` |
+
+```vl
+module app {
+    I16 Diff(I16 a, I16 b) { ret a - b; }
+
+    I16 main() {
+        ret Diff(b: 1, a: 9) * 10 + Diff(5, b: 3);
+    }
+}
+```
+
+### Generic Functions
+
+A module function may declare type parameters, as in
+`T Pick<T>(B8 first, T a, T b)`. Its body is checked once, with the parameters
+opaque (section 12, Generic Classes). A call gives the type arguments
+explicitly, `Pick<I16>(false, 1, 2)`, or lets the compiler infer them:
+
+- explicit type arguments bind the first parameters, and the others are
+  inferred from the arguments of the call, never from the expected result;
+- an integer literal adapts to the type inferred from the other arguments, and
+  is `I16` otherwise;
+- when two arguments give different types and one converts implicitly to the
+  other, the target wins; otherwise the call is
+  `cannot infer type argument T of Pick: got I16 and P`, and the hint suggests
+  writing the type arguments;
+- an argument of type `Ref<P>` contributes `Ptr<P>`.
+
+A call may name the function with a path: `util::Pick<I16>(...)`.
 
 ### Semantics
 
@@ -690,16 +802,33 @@ Function names are visible throughout the module after the compiler registers
 top-level declarations. A function can refer to a global variable or class type
 declared later in the same module.
 
+An object parameter receives its own copy, or the moved temporary; changing it
+does not change the caller's object, and the parameter is destroyed when the
+function returns (section 10). `Ref<T>` and `Ptr<T>` parameters share the
+caller's object.
+
 ### Example
 
 ```vl
-I16 add(I16 a, I16 b) {
-    ret a + b;
-}
+module app {
+    I16 add(I16 a, I16 b) {
+        ret a + b;
+    }
 
-U0 printSum(I16 a, I16 b) {
-    Print(add(a, b));
-    ret;
+    T Pick<T>(B8 first, T a, T b) {
+        if (first) { ret a; }
+        ret b;
+    }
+
+    U0 printSum(I16 a, I16 b) {
+        Print(add(a, b));
+        ret;
+    }
+
+    I16 main() {
+        printSum(1, 2);
+        ret Pick(true, 40, 0) + Pick<I16>(false, 0, 2);
+    }
 }
 ```
 
@@ -716,10 +845,12 @@ statement:
     if ( expression ) block else? block?
     while ( expression ) block
     for ( for-init expression ; expression ) block
-    Free ( expression ) ;
-    Print ( expression ) ;
     asm-block
 ```
+
+`Free(p)` and `Print(v)` are calls of prelude functions (section 11), so they
+are expression statements and may appear wherever a call may, for example as
+the increment of a `for`.
 
 ### Expression Statements
 
@@ -731,7 +862,7 @@ compiler warns when that value is lost:
 - an expression with no call, `Init`, `Malloc`, or `++`/`--` anywhere inside it,
   such as `x + 1;` or `x;`, reports `statement has no effect`.
 
-```vl
+```text
 mario.GetNome();          // warning: the String result is discarded
 String nome = mario.GetNome();
 mario.Saluta();           // U0 method: no warning
@@ -740,13 +871,14 @@ mario.Saluta();           // U0 method: no warning
 ### Return
 
 `ret;` is valid in `U0` functions. `ret expression;` returns a value from a
-non-`U0` function.
+non-`U0` function. `ret` of an object local or by-value parameter moves it to
+the caller without copying it and without destroying it.
 
 ### Selection
 
-The condition of `if` shall be an object of the canonical `Bool` class.
+The condition of `if` shall be a `B8` (section 5).
 
-```vl
+```text
 if (x > 0) {
     Print(x);
 } else {
@@ -756,10 +888,9 @@ if (x > 0) {
 
 ### Iteration
 
-The conditions of `while` and `for` shall be objects of the canonical `Bool`
-class.
+The conditions of `while` and `for` shall be `B8` values.
 
-```vl
+```text
 while (i < 10) {
     i++;
 }
@@ -775,6 +906,15 @@ after the body closes. A variable declared by a `for` initializer is visible
 in the loop condition, increment expression, and body, but not after the loop.
 An inner scope may shadow a name from an enclosing scope.
 
+### Destruction at the End of a Scope
+
+An object local is destroyed when its scope ends, also on an early `ret`, in
+reverse declaration order; a local moved out with `ret` is not. A by-value
+parameter is destroyed when its function returns, and a temporary at the end
+of its statement: `I16 n = Make().Get();` destroys the result of `Make()`
+after reading it. Objects of copyable classes need no destruction and generate
+no code for it (section 12).
+
 ### Assignment
 
 An assignment target shall be a variable, field, dereference, or indexed
@@ -783,6 +923,10 @@ element. The supported assignment operators are:
 ```text
 = += -= *= /=
 ```
+
+Assigning to an object place (`t = ...`, `p.f = ...`, `p[i] = ...`) first
+destroys the object there, then copies or moves the new one in. For a class
+that is not copyable the assigned value shall be a temporary.
 
 ## 9. Expressions
 
@@ -805,28 +949,43 @@ From lowest to highest:
 
 Operands of `+`, `-`, `*`, `/`, and `%` shall be numeric. `%` shall only be
 used with integer operands. Mixed integer and `F16` arithmetic is rejected.
+`B8` has no arithmetic.
 
 ### Logical Operators
 
-Operands of `&&`, `||`, and `!` shall be objects of the canonical `Bool` class.
-Their results are shared static `Bool` references. `&&` and `||` preserve
-short-circuit evaluation.
+Operands of `&&`, `||`, and `!` shall be `B8` values, and so are their results.
+`&&` and `||` evaluate the right operand only when it decides the result.
 
 ### Comparisons
 
-Ordered comparisons are defined for integer values and for `F16` values.
-Equality is also defined for compatible pointer values.
+Ordered comparisons are defined for integer values and for `F16` values. Every
+comparison produces a `B8`.
 
-For `Bool` operands, `==` and `!=` compare the wrapped `I8` payloads, not object
-identity. Distinct nonzero payloads compare unequal even though both are truthy.
-Every comparison produces a shared canonical `Bool` object reference.
+`==` and `!=` follow one rule, without exceptions:
+
+- for primitives, `B8` included, they compare the values;
+- for `Ptr` and `Ref` they compare the addresses.
+
+Between objects by value, or between an object and a primitive (`Int == I16`),
+`==` is an error:
+`cannot compare Pt objects with ==; use Equals, or a.Pointer() == b.Pointer() for identity`.
+
+### Reading `<`
+
+Inside an expression, `Name<` opens a type-argument list only when a list of
+types closed by `>` and followed by `(` can be read; otherwise `<` is a
+comparison, as in C#:
+
+- `F<I16>(3)` is a generic call;
+- `a < b && c > (d)` is a comparison;
+- `a < b > (c)` is a generic call: this is the rule.
 
 ### Postfix Update
 
 `x++` and `x--` require an assignable integer target. The expression evaluates
 to the old value and writes back the updated value.
 
-## 10. Pointers
+## 10. Pointers, References, Copy and Move
 
 ### Syntax
 
@@ -843,153 +1002,223 @@ index-expression:
 
 ### Constraints
 
-The operand of `*` shall be a pointer to a concrete type. `Ptr<U0>` shall be
-cast before dereference.
+`*` and `&` apply only to values that are not objects: primitives, `Ptr` and
+`Ref`.
 
-The operand of `&` shall be addressable by the backend. Addressable forms are
-globals, fields, dereferences, and indexed elements. Locals and parameters are
-not addressable.
-
-The object operand of `[]` shall be a pointer. The index shall be an integer.
+- The operand of `*` shall be a pointer to a concrete type. `Ptr<U0>` shall be
+  cast before dereference. `*p` with `p` a `Ptr<Point>` is
+  `cannot dereference a pointer to an object with *; use p.x or p[0]`.
+- The operand of `&` shall be addressable: a global, a field, a dereference or
+  an indexed element of a primitive or pointer type. Locals and parameters are
+  not addressable. `&t` with `t` an object is
+  `cannot take the address of an object with &; use t.Pointer()`.
+- The object operand of `[]` shall be a pointer, and the index an integer.
 
 ### Semantics
 
-Pointer indexing scales by the pointed type size. `Ptr<U8>` indexes bytes.
-`Ptr<I16>` indexes 16-bit elements.
+Pointer indexing scales by the size of the pointed type: 1 byte for `U8`,
+`I8` and `B8`, 2 bytes for the other primitives and the pointers, and
+`SizeOf<T>()` for objects. `Ptr<U8>` indexes bytes, `Ptr<I16>` 16-bit
+elements, and `Ptr<Point>` whole `Point` objects.
 
-#### Object Copy
+`x.Pointer()` and `x.Reference()` give the address of the object `x` as a
+`Ptr` or a `Ref` (section 12). `p.Reference()` on a `Ptr<T>` is the safe way
+from a pointer to a reference. On a primitive, `x.Pointer()` is the error
+"primitive type 'I16' has no methods", which suggests `&x`.
 
-Dereferencing an object reference (`*x` where `x` is a `Box`) denotes the
-object itself. Such an expression is valid only as a method receiver and on
-either side of the copy assignment:
+### Copy
+
+A class is copyable when neither it nor an ancestor declares `OnFree`, and all
+its object fields are copyable. Copying an object from a place (a variable, a
+field, an element) copies all its bytes, vtable included. It happens on
+initialization, assignment, by-value arguments and `ret`, and only between
+objects of the same class.
+
+Copying an object that is not copyable is
+`cannot copy Res: it has OnFree; share it with r.Reference() or r.Pointer()`,
+with the actual variable name.
+
+### Move
+
+A move transfers the bytes without destroying the source and without a
+logical copy. These values move:
+
+- the result of a call or of `Init`, that is every temporary;
+- `ret` of a local variable or of a by-value parameter.
+
+An object that is not copyable can only move: `Res r = Make();`,
+`Use(Init<Res>(1));` and `ret r;` are valid.
+
+`Malloc` memory is not initialized. An object that is not copyable needs a
+valid destination, so it is built on the heap with `Init<Ptr<T>>`, not by
+assigning into `Malloc` memory.
+
+### Dangling Pointers
+
+A **local address** is a `Ptr` or `Ref` that points into the memory of a
+local variable or of a by-value parameter of the current function, fields and
+elements included. It comes from `&` on part of that memory, from a method of
+that object that returns `Ptr<Self>` or `Ref<Self>` (such as `Pointer()` and
+`Reference()`), or from another local variable that already holds a local
+address, also indexed or with arithmetic. `self` is not a local address: it
+points to the caller's object.
+
+It is a compile-time error when a local address:
+
+- is returned with `ret`:
+  `returns the address of local 'x', which is destroyed when F returns`;
+- is stored outside the local variables, into a global, a field or pointed
+  memory: `stores the address of local 'x', which is destroyed when F returns`;
+- is passed to `Free`:
+  `frees the address of local 'x', which is destroyed when F returns`.
+
+Passing a local address as an argument is allowed. The limits of this check
+are listed in section 17.
+
+### Autoboxing
+
+A value of type `S` becomes an object of class `C` when the effective
+`OnAlloc` of `C` has exactly one parameter and `S` is compatible with it. It
+applies wherever an object is initialized: declarations (globals and static
+fields included), assignments, by-value arguments, where the temporary moves
+into the parameter, and `ret`. It does not apply to operators.
 
 ```vl
-class Box { I16 a; }
+module app {
+    import stdlib::types::int::{Int};
 
-I16 main() {
-    Box x = Init<Box>();
-    Box y = Init<Box>();
-    x.a = 5;
-    *y = *x;      // copies every field; y.a == 5
-    Free(x);
-    Free(y);
-    ret 0;
+    Int Make(I16 v) { ret v; }
+    I16 Read(Int n) { ret n.GetValue(); }
+
+    I16 main() {
+        Int a = 5;
+        Int b = a;      // a copy: b is independent of a
+        b = 6;
+        Int m = Make(7);
+        ret a.GetValue() * 1000 + b.GetValue() * 100 + m.GetValue() * 10 + Read(8);
+    }
 }
 ```
 
-`*y = *x;` copies every field byte, from offset 2 to the class size, of the
-object `x` refers to into the object `y` refers to. The vtable pointer is not
-copied. Both references shall have the same static class; references to
-different classes are rejected even when one inherits from the other (no
-slicing), and references to a `type` are rejected because a `type` has no
-fields. The size is that of the static class: the dynamic classes of the
-objects are not checked at run time, as with `Cast`. The copy is ordinary
-field loads and stores, so writing into a static object through an alias
-traps like any other write; naming a static object directly as the
-destination (`*true = *h;`) is a compile-time error.
-
-An object expression used anywhere else (argument, initializer, `ret`,
-operand) is an error: objects are used by reference.
+A primitive has no methods. `n.Abs()` on an `I16` is
+"primitive type 'I16' has no methods", which suggests the box class with its
+full path, `use stdlib::types::int::Int`; for `B8` the box class is
+`stdlib::types::bool::Bool`.
 
 ### Example
 
 ```vl
-I16 global = 7;
+module app {
+    I16 global = 7;
 
-I16 main() {
-    Ptr<I16> p = &global;
-    p[0] = p[0] + 1;
-    ret *p;
+    I16 main() {
+        Ptr<I16> p = &global;
+        p[0] = p[0] + 1;
+        ret *p;
+    }
 }
 ```
 
-## 11. Built-In Operations
+## 11. Prelude Functions
 
-### Malloc
+The prelude declares the functions every module sees:
 
-#### Synopsis
-
-```vl
-Ptr<U0> Malloc(integer-size)
+```text
+[[intrinsic, visible]] T Init<T : Storeable>(...);
+[[intrinsic, visible]] T Cast<T, S>(S value);
+[[intrinsic, visible]] I16 SizeOf<T>();
+[[intrinsic, visible]] U0 Free<T>(Ptr<T> pointer);
+[[intrinsic, visible]] U0 Print<T>(T value);
+[[visible]] Ptr<U0> Malloc(I16 size) { /* ASM: BL __malloc */ }
 ```
 
-#### Constraints
-
-The size expression shall have integer type. A literal size shall be
-non-negative.
-
-#### Semantics
-
-`Malloc` returns uninitialized memory: its bytes keep whatever the heap block
-held before. Only `Init<T>` zeroes object fields.
-
-### Free
-
-#### Synopsis
-
-```vl
-Free(pointer-expression);
-```
-
-#### Semantics
-
-`Free(null)` has no effect. Freeing static object storage, including aliases
-and interior addresses, also has no effect and skips both `OnFree` and raw
-deallocation. For any other object reference (a class or `type` reference),
-`Free` calls the `OnFree` stored in the object's vtable, so the dynamic class
-decides which hook runs, and then releases the memory. `OnFree` hooks never
-deallocate. `Free` on `Ptr<U0>` or on a pointer to a primitive type is a raw
-deallocation without hooks.
+They are ordinary calls: the arguments follow section 7, and `Free` and
+`Print` are `U0` expressions.
 
 ### Init
 
-#### Syntax
+`Init<T>(...)` builds an object. `...`, allowed only in an `[[intrinsic]]`
+declaration, stands for the parameters of the effective `OnAlloc` of the
+class (section 12).
 
-```text
-Init < class-name > ( named-argument-list? )
+- `Init<Point>(...)` builds an object by value. In
+  `Point p = Init<Point>(...)` the object is built directly in `p`; elsewhere
+  it is a temporary.
+- `Init<Ptr<Point>>(...)` allocates the object on the heap, builds it and
+  returns a `Ptr<Point>`.
+- Any other type argument is
+  `Init creates objects of a class; 'I16' is not a class`, with the actual
+  type: `Init<I16>`, `Init<Ptr<I16>>`, `Init<Shape>` and `Init<Ref<P>>` are
+  errors.
 
-named-argument:
-    identifier : expression
-```
-
-#### Constraints
-
-The argument names and order shall match the parameters of the class's
-effective `OnAlloc` (see §12). If that `OnAlloc` has no parameters, the
-argument list shall be empty.
-
-#### Semantics
-
-`Init<T>(...)` allocates the object, writes its vtable pointer, sets every
-field byte (offset 2 up to the class size) to zero, evaluates the arguments,
-and then runs the `OnAlloc` chain of `T`. Static objects and implicitly
-converted values (`Int n = 5;`) are built by the same sequence; only the
-storage differs.
-
-#### Example
+`Init` writes the vtable of the object and of the objects it contains, sets
+every field to zero, evaluates the arguments, and then runs the `OnAlloc`
+chain of `T`.
 
 ```vl
-class Point {
-    I16 x;
-    I16 y;
-    OnAlloc(I16 x0, I16 y0) { x = x0; y = y0; }
-}
+module app {
+    class Point {
+        I16 x;
+        I16 y;
+        OnAlloc(I16 x0, I16 y0) { x = x0; y = y0; }
+    }
 
-Point p = Init<Point>(x0: 3, y0: 4);
-Free(p);
+    I16 main() {
+        Point p = Init<Point>(3, y0: 4);
+        Ptr<Point> h = Init<Ptr<Point>>(y0: 1, x0: 2);
+        I16 r = p.x * 10 + h.x;
+        Free(h);
+        ret r;
+    }
+}
 ```
+
+### Cast
+
+`Cast<T>(x)` converts `x` to `T`; the source type is inferred from the
+argument. It converts between primitives and pointers (section 4), and
+between `Ptr` and `Ref` of related classes. It does not apply between object
+values.
 
 ### SizeOf
 
-```vl
-I16 s = SizeOf(Ptr<I16>);
-```
+`SizeOf<T>()` returns the size of `T` in bytes as an `I16`; for a class it is
+the object size, vtable included. The former spelling is an error:
+`SizeOf takes no arguments; write SizeOf<P>()`.
 
-`SizeOf(T)` returns the size of `T` in bytes as `U16`.
+### Free
+
+`Free(p)` accepts only pointers. When `p` points to a class or a `type`, it
+destroys the object through its vtable, so the dynamic class decides which
+destruction runs, and then releases the memory; otherwise it only releases
+it. `Free<U0>(p)` always releases without destroying: it frees `Malloc`
+blocks that hold copyable objects. `Free(null)` has no effect. `Free` of an
+object value is
+`Free releases heap memory through a pointer; 't' is destroyed at the end of its scope`.
+
+### Malloc
+
+`Malloc` is an ordinary Vela function whose body calls the runtime allocator
+`__malloc` in inline assembly. It returns uninitialized memory: its bytes keep
+whatever the heap block held before. A size that does not fit the heap,
+including a negative one, returns `null`.
 
 ### Print
 
-`Print(value);` accepts one expression and lowers to the runtime syscall.
+`Print(x)` records a value for whoever runs the program:
+
+- a primitive, `Ptr` or `Ref` value is recorded as its 16-bit representation
+  with syscall 1: `0` or `1` for a `B8`, the address for a pointer;
+- a `String` records its text with syscall 2, whose parameter is the address
+  of the zero-terminated text; so does a string literal, `Print("Vela")`, which
+  is the address of its text.
+
+Any object that converts itself to text prints through that method:
+`Print(p.Describe())` with `Describe` returning a `String`. Printing any other
+object is
+`Print cannot print a P object; pass a String, for example from a method that returns one`,
+even when its class has methods that return a `String`: the compiler never
+chooses a conversion by itself. Printing a `U0` expression is a type error.
 
 ## 12. Classes
 
@@ -997,10 +1226,10 @@ I16 s = SizeOf(Ptr<I16>);
 
 ```text
 class-declaration:
-    class identifier class-parent? { class-member* }
+    class identifier generic-parameters? class-parent? { class-member* }
 
 class-parent:
-    : qualified-name
+    : qualified-name type-arguments?
 
 class-member:
     field-declaration
@@ -1010,14 +1239,16 @@ class-member:
     OnFree ( ) block
 
 parent-initializer:
-    : qualified-name ( named-argument-list? )
+    : qualified-name type-arguments? ( argument-list? )
 ```
 
 ### Constraints
 
 Class field names shall be unique across inherited and local fields. Method
 names shall be unique within a class. An override shall keep the same return
-type and parameter types as the inherited method.
+type and parameter types as the inherited method; a method whose return type
+contains `Self` is overridden, or implements a skeleton, only with the same
+return type.
 
 A class shall not explicitly extend `Storeable`. `Storeable` is the root of
 every class: a class without a parent class, including a class whose parent is
@@ -1025,49 +1256,65 @@ a `type`, has `Storeable` as its parent class and inherits its methods.
 
 The root is the entity `stdlib::core::storeable::Storeable`, not the name. A
 module may declare its own `Storeable` (class, `type`, alias, function, global
-or nested module), which hides the prelude name in its scope like any other
+or nested module), which hides an imported name in its scope like any other
 declaration. The root of every class, that `Storeable` included, stays
 `stdlib::core::storeable::Storeable`; where the local `Storeable` is a class,
 `class X : Storeable` extends it.
 
 ### Semantics
 
-Class values are object references. Inside methods and `OnAlloc` or `OnFree`,
-field names may be used directly. The name `self` refers to the current object.
-Class fields, method parameters, and local variables cannot be named `self`.
+A variable of a class type holds the object (section 4). Inside methods and
+`OnAlloc` or `OnFree`, field names may be used directly. Methods are called
+through an object: `self.Get()` or `p.Get()`. Class fields, method
+parameters, and local variables cannot be named `self`.
 
-A reference to a class may hold an object of that class or of any descendant
-(see Type Compatibility). A method call through the reference runs the method
-of the object's own class, found through its vtable.
+A `Ptr` or a `Ref` to a class may point to an object of that class or of any
+descendant (section 4). A method call through it runs the method of the
+object's own class, found through its vtable. A call on a value knows the
+exact class and is direct.
 
-`OnFree` is called by `Free` for class pointers.
+#### `self` and `Self`
 
-#### Destruction
+`self` has type `Ref<Self>`: a reference to the caller's object.
+`Ref<Self>` converts implicitly to a `Ref` of the containing class and of its
+ancestors.
 
-A class without `OnFree` uses the effective `OnFree` of its parent class; an
-empty `OnFree {}` is an `OnFree` like any other. After the body of every
-`OnFree`, the effective `OnFree` of the parent class runs, up to the root
-`Storeable`: the most derived hook runs first, then its ancestors, the reverse
-of the `OnAlloc` order. The parent's hook runs on every exit path, including
-an early `ret;`. The compiler generates this chain; there is no syntax to call
-it by hand.
+`Self` may appear only in the return type of a method or of a `skeleton`, also
+nested (`Ptr<Self>`, `Ref<Self>`); elsewhere it is
+`Self can only appear in the return type of a method`. In a call `x.M()`,
+`Self` is the static class of the object reached: for `t`, for `p` of type
+`Ptr<Type>` or for `r` of type `Ref<Type>`, it is `Type`. `Storeable`
+declares the two methods every object has:
+
+```text
+[[visible]] Ptr<Self> Pointer() { ret self; }
+[[visible]] Ref<Self> Reference() { ret self; }
+```
+
+#### Zero State
+
+An object local without an initializer, and the object fields of a newly
+built object, start in the zero state: every field is zero and the vtables
+are written, those of the contained objects included. An `OnFree` shall accept
+the zero state; those of the standard library do, as `Free(null)` does
+nothing.
 
 #### Construction
 
 The effective `OnAlloc` of a class is the one it declares; a class without
 `OnAlloc` uses the effective `OnAlloc` of its parent class, up to the root
-`Storeable`, whose `OnAlloc() {}` does nothing. `Init<T>(...)` and implicit
-conversions check their arguments against the effective `OnAlloc` of `T`.
+`Storeable`, whose `OnAlloc() {}` does nothing. `Init<T>(...)` and autoboxing
+check their arguments against the effective `OnAlloc` of `T`.
 
 Before the body of an `OnAlloc` runs, the effective `OnAlloc` of the parent
 class runs, recursively, so constructors execute from the root to the most
 derived class. A `type` parent has no `OnAlloc` and does not take part in the
 chain. When the parent's effective `OnAlloc` has parameters, the child passes
 them with a parent initializer between its parameter list and its body. The
-initializer arguments are named like `Init` arguments, may use the child's
+initializer arguments follow the rules of section 7, may use the child's
 parameters, and are evaluated before the parent's `OnAlloc` runs:
 
-```vela
+```text
 class Base {
     I16 a;
     OnAlloc(I16 v) { a = v; }
@@ -1075,36 +1322,166 @@ class Base {
 
 class Derived : Base {
     I16 b;
-    OnAlloc(I16 v, I16 w) : Base(v: v * 2) {
+    OnAlloc(I16 v, I16 w) : Base(v * 2) {
         b = w;
     }
 }
 ```
 
-`Init<Derived>(v: 3, w: 1)` produces `a == 6` and `b == 1`.
+`Init<Derived>(3, w: 1)` produces `a == 6` and `b == 1`.
 
 The initializer shall name the direct parent class. It is required when the
 parent's effective `OnAlloc` has parameters, optional (`: Base()`) when it has
 none, and an error in a class without an explicit parent or whose parent is a
-`type`. Its arguments follow the rules for `Init` arguments.
+`type`.
 
-A primitive value initializes a class reference (`Int n = 5;`) only when the
-class's effective `OnAlloc` has exactly one parameter compatible with the
-value; the value becomes that argument.
+#### Destruction
+
+`OnFree` is the destructor. The compiler generates, for every class, a
+destruction routine and stores it in the class's vtable: the `OnFree` chain
+and the object fields. At each level of the chain, after its `OnFree`, the
+object fields of that level are destroyed in reverse declaration order, then
+the parent follows: the C++ order, container, field, parent. A class without
+`OnFree` uses the chain of its parent; the parent's step runs on every exit
+path, including an early `ret;`. There is no syntax to call it by hand.
+
+Who destroys an object: the end of its scope for a local, the end of the call
+for a by-value parameter, the end of the statement for a temporary
+(section 8), its container for a field, and `Free` for a heap object, which
+destroys the dynamic class through the vtable. Objects of copyable classes need
+no destruction and generate no destruction calls. Object globals and static
+fields are never destroyed.
+
+#### Static Members
+
+`[[static]]` is allowed only on the fields and methods of a class; elsewhere
+the tag table reports it (section 14). It combines with the other tags, as in
+`[[visible, static]]`.
+
+- A **static field** is unique for the class, and for each instance of a
+  generic class. It lives in static memory, outside the object layout: it does
+  not count in `SizeOf`, is not copied and is not destroyed, so a class may
+  have a static field of its own type. It accepts the initializers of a module
+  global and is built at startup with the globals. Inside the class it is used
+  by name; outside, with the path `Counter::created`.
+- A **static method** has no receiver and is not virtual: it takes no vtable
+  slot. It is called with the path `Counter::GetInstance()`, and by name inside
+  the class. In a static method `self` is
+  `'self' is not available in a static method`, and so is an instance field or
+  method named without an object. `Self` is not allowed in static members.
+- After `Class::`, the static members of the class and of its ancestors are
+  found. A static member reached with `.` from an object is
+  `GetInstance is static; call it as Counter::GetInstance()`.
+- A static member is not overridden and does not implement a skeleton; a
+  derived class that declares a member with the name of an ancestor's static
+  member is an error. The address of a static field is not a local address
+  (section 10).
+
+```vl
+module app {
+    class Counter {
+        I16 value;
+        [[static]] I16 created = 0;
+        [[static]] Counter instance = Init<Counter>();
+
+        OnAlloc() { created++; }
+
+        [[visible, static]] Ref<Counter> GetInstance() { ret instance.Reference(); }
+        [[visible]] I16 Next() { value++; ret value; }
+    }
+
+    I16 main() {
+        I16 a = Counter::GetInstance().Next();
+        I16 b = Counter::GetInstance().Next();
+        ret Counter::created * 100 + b * 10 + a;
+    }
+}
+```
+
+#### Generic Classes
+
+A class may declare type parameters, `class Pair<A, B>`, each optionally with
+a bound, `class Shelf<T : Shape>`, where the bound is a class or a `type`.
+Its body, like that of a generic function, is checked once, with the type
+parameters opaque, as in C# and Rust.
+
+- On a value of an unbounded `T` the body may declare, assign, pass and return
+  it, compare two `T` values with `==` and `!=`, use `Ptr<T>` and `[]`, and
+  use `SizeOf<T>()`, `Cast` and `Print`. A member access is
+  `T has no members; add a bound such as <T : Shape>`.
+- A bound `T : B` is satisfied by a class that derives from `B` (or `B`
+  itself if it is a class) and by `Ptr<X>` with `X` deriving from or equal to
+  `B`. In the body `.` reaches the members of `B` in both cases, virtually for
+  pointers: `Shelf<Square>` holds objects, `Shelf<Ptr<Shape>>` pointers to
+  different shapes.
+- `Init<T>` on a type parameter is
+  `Init needs a concrete class; 'T' is a type parameter`.
+- A type argument may be any type except `U0` (allowed only as `Ptr<U0>`),
+  `Ref<...>`, and the name of a `type`, which is written `Ptr<Shape>`. A
+  wrong number of arguments is `Holder expects 1 type argument, got 2`.
+- Copying a `T` is allowed in the body. Instantiating with a `T` that is not
+  copyable, when the generic code copies it, is an error:
+  `Array<Res> cannot be instantiated: Array.Get copies a T and Res is not copyable; use Array<Ptr<Res>>`.
+- `Ref<T>` is allowed in the body for any `T`. An instance whose `T` is not a
+  class or a `type` is an error, because `Ref` refers only to objects:
+  `Box<I16> cannot be instantiated: 'I16' does not satisfy the bound Storeable of T in Ref`.
+  Use `Ptr<T>` where `T` may be a primitive, as `Array<T>.At` does.
+
+Some errors exist only at instantiation, and are reported where the type is
+instantiated, naming the instance: an unsatisfied bound
+(`'I16' does not satisfy the bound Shape of T in Holder`), a `Ref` or `type`
+argument, a `Ref<T>` whose `T` is not an object, a `T` that is not copyable,
+the `Cast` rule between `F16` and non-float types, the ASM binding and the
+`Print` of an object, and the depth.
+Every other error shows in the generic body.
+
+Every distinct instance (`Array<I16>`, `Array<P>`) gets its own class, with
+its own layout, vtable and methods, and its own functions. Instances are shared
+by key across modules, and only those reachable from `main` are emitted. The
+key uses full paths, `stdlib::types::array::Array<app::P>`; messages and the
+editor show `Array<P>`. Instances are invariant: `Ptr<Array<Derived>>` does
+not convert to `Ptr<Array<Base>>`. A generic class may extend a class, a
+`type` or an instance (`class Stack<T> : Array<T>`), and a plain class may
+extend an instance (`class Numbers : Array<I16>`). A chain of nested
+instantiations deeper than 32 levels is
+`generic instantiation nested more than 32 levels: ...`, with the chain.
+
+```vl
+module app {
+    class Pair<A, B> {
+        A left;
+        B right;
+        OnAlloc(A l, B r) { left = l; right = r; }
+        B Right() { ret right; }
+    }
+
+    I16 main() {
+        Pair<U8, I16> pair = Init<Pair<U8, I16>>(3, 40);
+        ret Cast<I16>(pair.left) + pair.Right() - 1;
+    }
+}
+```
 
 ### Example
 
 ```vl
-class Counter {
-    [[get, set]] I16 value;
+module app {
+    class Counter {
+        [[get, set]] I16 value;
 
-    OnAlloc(I16 initial) {
-        value = initial;
+        OnAlloc(I16 initial) {
+            value = initial;
+        }
+
+        I16 Inc() {
+            value++;
+            ret value;
+        }
     }
 
-    I16 Inc() {
-        value++;
-        ret value;
+    I16 main() {
+        Counter c = Init<Counter>(41);
+        ret c.Inc();
     }
 }
 ```
@@ -1133,33 +1510,43 @@ signature.
 A `type` may extend another `type` (`type B : A`) and inherits its skeleton
 methods: a class that extends `B` shall implement those of `A` and of `B`. A
 `type` parent shall be a `type`, and a cycle of `type` parents is an error.
+A `type` cannot be generic.
 
-The name of a `type`, used as a type, denotes a reference, exactly like a class
-name: it accepts `null`, `==` and `!=`, and `Free`, which runs the `OnFree` of
-the object's own class. On a reference to a `type` you can call its skeleton
-methods, those inherited from the types it extends, and the methods of
-`Storeable`. A reference to a class converts implicitly to a reference to the
-`type` it, or one of its ancestors, extends. A `type` reference has no fields.
+A `type` has no size and no fields: it is used only behind a pointer, as
+`Ptr<Shape>` or `Ref<Shape>`. `Shape s;`, or a field, parameter or return of
+type `Shape`, is `a type has no size; use Ref<Shape> or Ptr<Shape>`. Through
+such a pointer you can call the skeleton methods, those inherited from the
+types it extends, and the methods of `Storeable`; `Free` of a `Ptr<Shape>`
+destroys the object's own class. `Ptr<Square>` and `Ref<Square>` convert
+implicitly to `Ptr<Shape>` and `Ref<Shape>` when `Square`, or one of its
+ancestors, extends `Shape`.
 
 Every class that implements a `type`, directly or through an ancestor class,
 puts each skeleton method in the same vtable slot, so a call through the
-`type` reference reaches the implementation of the object's class.
+`type` pointer reaches the implementation of the object's class.
 
 ### Example
 
 ```vl
-type Shape {
-    skeleton I16 Area();
-}
+module app {
+    type Shape {
+        skeleton I16 Area();
+    }
 
-class Square : Shape {
-    I16 side;
-    OnAlloc(I16 s) { side = s; }
-    I16 Area() { ret side * side; }
-}
+    class Square : Shape {
+        I16 side;
+        OnAlloc(I16 s) { side = s; }
+        I16 Area() { ret side * side; }
+    }
 
-I16 TwiceArea(Shape s) {
-    ret s.Area() * 2;
+    I16 TwiceArea(Ref<Shape> s) {
+        ret s.Area() * 2;
+    }
+
+    I16 main() {
+        Square sq = Init<Square>(3);
+        ret TwiceArea(sq.Reference());
+    }
 }
 ```
 
@@ -1176,8 +1563,8 @@ tag-list:
 ```
 
 A tag list may precede a field, a global, a function, a method, a class, a
-`type`, an alias, a module, `OnAlloc`, `OnFree`, a skeleton method, and a
-binding of an `ASM(...)` block.
+`type`, an alias, a module, `OnAlloc`, `OnFree`, a skeleton method, a prelude
+declaration, and a binding of an `ASM(...)` block.
 
 ### Constraints
 
@@ -1185,11 +1572,15 @@ Each position accepts only these tags:
 
 | Position | Accepted tags |
 |---|---|
-| field | `get`, `set`, `visible` |
-| global | `static`, `visible` |
-| function, method, class, `type`, alias, nested module | `visible` |
+| field | `get`, `set`, `static`, `visible` |
+| method | `static`, `visible` |
+| function in `stdlib::core::prelude` | `intrinsic`, `visible` |
+| global, function, class, `type`, alias, nested module, `primitive` | `visible` |
 | `ASM(...)` binding | `in`, `out` |
 | `OnAlloc`, `OnFree`, skeleton method, top-level module | none |
+
+So `[[static]]` on a module global, a `type`, `OnAlloc` or a skeleton is an
+error of this table, for example `tag 'static' is not allowed on global 'value'`.
 
 Any other tag is an error, with a suggestion when it looks like a misspelling
 (`[[gett]]`: "did you mean 'get'?"). A tag repeated in one list is an error
@@ -1198,8 +1589,8 @@ that names it.
 ### Semantics
 
 `visible` makes the declaration accessible from every module (see Visibility
-in §3). `static` places a global object in static storage (see Static
-Objects).
+in §3). `static` makes a class field or method a static member (§12).
+`intrinsic` marks a prelude function that the compiler implements (§3).
 
 For a field named `value`, `[[get]]` generates `GetValue()`, and `[[set]]`
 generates `SetValue(T value)`. A collision with an explicitly declared method
@@ -1224,8 +1615,8 @@ generated accessors and not to the field:
 
 ### Constraints
 
-Every target shall be an object reference (to a class or a `type`). The
-targets shall have a common ancestor other than `Storeable`, a class or a
+Every target shall be an object: a value, a `Ptr` or a `Ref` to a class, or
+a `Ptr` or a `Ref` to a `type`. The targets shall have a common ancestor other than `Storeable`, a class or a
 `type`, possibly one of the targets themselves, in which the method is
 available, declared or inherited. The nearest such ancestor is used. So
 `{base, derived}.M()` and `{circle, square}.Draw()`, where `Circle` and
@@ -1244,23 +1635,26 @@ common ancestor, so each target runs the method of its own class. The
 expression type is `U0`.
 
 ```vl
-type Drawable {
-    skeleton U0 Draw();
-}
+module app {
+    type Drawable {
+        skeleton U0 Draw();
+    }
 
-class Circle : Drawable {
-    U0 Draw() { Print(1); }
-}
+    class Circle : Drawable {
+        U0 Draw() { Print(1); }
+    }
 
-class Square : Drawable {
-    U0 Draw() { Print(2); }
-}
+    class Square : Drawable {
+        U0 Draw() { Print(2); }
+    }
 
-I16 main() {
-    Circle c = Init<Circle>();
-    Square s = Init<Square>();
-    {c, s}.Draw();
-    ret 0;
+    I16 main() {
+        Circle c = Init<Circle>();
+        Ptr<Square> s = Init<Ptr<Square>>();
+        {c, s}.Draw();
+        Free(s);
+        ret 0;
+    }
 }
 ```
 
@@ -1279,8 +1673,17 @@ asm-binding:
 ### Constraints
 
 Binding registers shall be `R0` through `R9`. Binding variables shall name
-visible variables or parameters. Bindings appear only in the parenthesized
-list: tag syntax such as `[[in]]` inside the raw body is an error.
+visible variables or parameters. A binding holds a value of up to 16 bits: a
+primitive, a `Ptr` or a `Ref`. Binding an object is
+`cannot bind a P object to register R0`; bind one of its fields, or a `Ptr`
+to it. Bindings appear only in the parenthesized list: tag syntax such as
+`[[in]]` inside the raw body is an error.
+
+A function whose block contains a `BL` is not a leaf: it saves the link
+register, and the values it keeps across the block live in callee-saved
+registers. A block without labels, jumps other than a `BL` to a named
+routine, or writes to `PC` runs straight through and may be inlined into its callers; a block with a label is never
+copied.
 
 The raw body follows DE1 syntax. Its comments use `//` and `/* ... */`, never
 `#`. The optional `#` prefix is accepted for shift amounts in shift
@@ -1312,15 +1715,19 @@ normalization to current CPU syntax.
 ### Example
 
 ```vl
-I16 absAsm(I16 x) {
-    I16 out = 0;
-    ASM(
-        [[in]] R0 = x;
-        [[out]] R0 = out;
-    ) {
-        ABS R0, R0
+module app {
+    I16 absAsm(I16 x) {
+        I16 out = 0;
+        ASM(
+            [[in]] R0 = x;
+            [[out]] R0 = out;
+        ) {
+            ABS R0, R0
+        }
+        ret out;
     }
-    ret out;
+
+    I16 main() { ret absAsm(-42); }
 }
 ```
 
@@ -1329,8 +1736,24 @@ I16 absAsm(I16 x) {
 - Declarations whose names begin with `__` are reserved.
 - Imports cannot rename (`as`) or re-export, and paths cannot start with
   `self::`, `super::` or `crate::`.
-- Memory management is manual.
+- Heap memory is managed by hand with `Init<Ptr<T>>`, `Malloc` and `Free`;
+  objects in variables are destroyed automatically.
 - Pointer indexing has no bounds checks.
 - Primitive values do not have fields or methods.
-- The exposed generic forms are `Ptr<T>`, `Init<T>`, `SizeOf(T)`, and
-  `Cast<T>(expr)`.
+- Classes and module functions may be generic; methods with their own type
+  parameters, generic `type` declarations and generic aliases are not
+  supported. An alias may name an instance.
+- Instances are invariant: `Ptr<Array<Derived>>` does not convert to
+  `Ptr<Array<Base>>`.
+- `Init<T>` on a type parameter is an error: take the object as a parameter,
+  or build it where the class is known.
+- Generic instantiation nests at most 32 levels.
+- A `Ref<T>` is only a local variable with an initializer, a parameter or a
+  return type: never a field, a global or a type argument.
+- The dangling-pointer check (§10) does not follow an address through
+  function calls (except the methods that return `Ptr<Self>` or `Ref<Self>`),
+  `Cast`, `Ptr<U0>` or inline assembly.
+- `Malloc` memory is not initialized, so an object that is not copyable
+  cannot be assigned into it; build such objects with `Init<Ptr<T>>`.
+- Indexing with `p[i]`, `i != 0`, a `Ptr<Base>` that points to `Derived`
+  objects is undefined.

@@ -9,6 +9,7 @@ import pytest
 from src import main as compiler
 from src.codegen.asm_emitter import AsmEmitter
 from src.errors import SemanticError
+from src.ir.builder import GLOBALS_INIT
 from src.ir.instructions import IROp
 from src.main import compile_source
 from tests.cpu_helpers import run_program
@@ -192,7 +193,7 @@ def test_initializer_requires_explicit_class_parent(declaration):
 
 @pytest.mark.parametrize("initializer, message", [
     ("Base()", "Base expects 1 argument, got 0"),
-    ("Base(w: 1)", "argument 1 of Base is named 'w', expected 'v'"),
+    ("Base(w: 1)", "Base has no parameter named 'w'"),
     ("Base(v: 1.5)", "argument 'v' of Base expects I16, got F16"),
 ])
 def test_initializer_arguments_are_checked_like_init(initializer, message):
@@ -243,7 +244,7 @@ def test_autobox_uses_inherited_onalloc():
 def test_static_object_field_not_written_by_onalloc_is_zero():
     source = _app("""
     class Point { I16 x; I16 y; OnAlloc(I16 a) { x = a; } }
-    [[static]] Point origin = Init<Point>(a: 3);
+    Point origin = Init<Point>(a: 3);
     I16 main() {
         ret origin.x * 10 + origin.y;
     }
@@ -257,8 +258,7 @@ def test_static_object_field_not_written_by_onalloc_is_zero():
 
     with patch.object(compiler, "AsmEmitter", CapturingEmitter):
         assembly = compile_source(source, "construction.vl", project_root=ROOT)
-    static_init = next(body for name, body in captured.items() if name.startswith("__static_init_"))
-    zero_stores = [instr for instr in static_init if instr.op in (IROp.STORE_16, IROp.STORE_8)]
+    zero_stores = [instr for instr in captured[GLOBALS_INIT] if instr.op in (IROp.STORE_16, IROp.STORE_8)]
     assert len(zero_stores) >= 3  # vtable word plus both fields
     assert run_program(assembly, max_cycles=100_000, timeout=30)["registers"]["R0"]["dec"] == 30
 
@@ -278,11 +278,9 @@ def test_implicit_primitive_conversion_requires_single_parameter():
 
 def test_int_autoboxing_still_accepted():
     assert _r0(_app("""
-    import stdlib::types::{int};
+    import stdlib::types::int::{Int};
     I16 main() {
         Int n = 5;
-        I16 value = n.GetValue();
-        Free(n);
-        ret value;
+        ret n.GetValue();
     }
     """)) == 5

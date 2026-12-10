@@ -272,6 +272,44 @@ def test_escape_analysis_does_not_scalarise_across_inline_asm():
     assert result == instrs
 
 
+def test_escape_analysis_keeps_object_whose_field_address_enters_inline_asm():
+    instrs = [
+        IRInstr(op=IROp.CONST, dest="size", imm=4),
+        IRInstr(op=IROp.PARAM, src1="size", imm=0),
+        IRInstr(op=IROp.CALL, dest="obj", label="__malloc", arg_count=1),
+        IRInstr(op=IROp.CONST, dest="offset", imm=2),
+        IRInstr(op=IROp.ADD, dest="field", src1="obj", src2="offset"),
+        IRInstr(op=IROp.CONST, dest="five", imm=5),
+        IRInstr(op=IROp.STORE_16, src1="five", src2="field"),
+        IRInstr(op=IROp.MOV, dest="R0", src1="field"),
+        IRInstr(op=IROp.ASM_INLINE, asm_lines=["MOV R1, V42", "SAVEM R1, [R0]"]),
+        IRInstr(op=IROp.LOAD_16, dest="value", src1="field"),
+        IRInstr(op=IROp.RET, src1="value"),
+    ]
+
+    assert escape_analyze(instrs) == instrs
+
+
+def test_escape_analysis_does_not_alias_a_field_through_an_inline_asm_output():
+    instrs = [
+        IRInstr(op=IROp.CONST, dest="size", imm=4),
+        IRInstr(op=IROp.PARAM, src1="size", imm=0),
+        IRInstr(op=IROp.CALL, dest="obj", label="__malloc", arg_count=1),
+        IRInstr(op=IROp.CONST, dest="offset", imm=2),
+        IRInstr(op=IROp.ADD, dest="field", src1="obj", src2="offset"),
+        IRInstr(op=IROp.MOV, dest="pointer", src1="field"),
+        IRInstr(op=IROp.CONST, dest="five", imm=5),
+        IRInstr(op=IROp.STORE_16, src1="five", src2="pointer"),
+        IRInstr(op=IROp.MOV, dest="R0", src1="field"),
+        IRInstr(op=IROp.ASM_INLINE, asm_lines=["MOV R0, V64"]),
+        IRInstr(op=IROp.MOV, dest="pointer", src1="R0"),
+        IRInstr(op=IROp.LOAD_16, dest="value", src1="pointer"),
+        IRInstr(op=IROp.RET, src1="value"),
+    ]
+
+    assert escape_analyze(instrs) == instrs
+
+
 def test_escape_analysis_keeps_object_passed_to_remaining_vcall():
     instrs = [
         IRInstr(op=IROp.CONST, dest="size", imm=4),
@@ -289,3 +327,61 @@ def test_escape_analysis_keeps_object_passed_to_remaining_vcall():
     result = escape_analyze(instrs)
 
     assert result == instrs
+
+
+def test_constant_fold_indexing_by_zero_is_the_base_address():
+    result = constant_fold([
+        IRInstr(op=IROp.CONST, dest="zero", imm=0),
+        IRInstr(op=IROp.PTR_ADD, dest="first", src1="base", src2="zero", type_size=2),
+        IRInstr(op=IROp.CONST, dest="one", imm=1),
+        IRInstr(op=IROp.PTR_ADD, dest="second", src1="base", src2="one", type_size=2),
+    ])
+    assert result[1] == IRInstr(op=IROp.MOV, dest="first", src1="base")
+    assert result[3].op == IROp.PTR_ADD
+
+
+def test_dead_code_keeps_argument_registers_read_by_an_inline_asm_call():
+    # `BL` reads the argument registers; `BIC` is an ordinary three-operand instruction.
+    assert _asm_read_regs("BL __free") == {"R0", "R1", "R2", "R3"}
+    assert _asm_read_regs("BLEQ target") == {"R0", "R1", "R2", "R3"}
+    assert _asm_read_regs("B done") == set()
+    assert _asm_read_regs("BIC R1, R2, R3") == {"R2", "R3"}
+    result = eliminate_dead_code([
+        IRInstr(op=IROp.MOV, dest="R0", src1="pointer"),
+        IRInstr(op=IROp.ASM_INLINE, asm_lines=["BL __free"]),
+    ])
+    assert result[0] == IRInstr(op=IROp.MOV, dest="R0", src1="pointer")
+
+
+def test_dead_code_drops_an_assignment_overwritten_before_any_read():
+    result = eliminate_dead_code([
+        IRInstr(op=IROp.CONST, dest="value", imm=1),
+        IRInstr(op=IROp.CONST, dest="value", imm=2),
+        IRInstr(op=IROp.RET, src1="value"),
+    ])
+    assert result == [IRInstr(op=IROp.CONST, dest="value", imm=2), IRInstr(op=IROp.RET, src1="value")]
+    # A label is a join point: another path may read the first value.
+    joined = [
+        IRInstr(op=IROp.CONST, dest="value", imm=1),
+        IRInstr(op=IROp.LABEL, label="join"),
+        IRInstr(op=IROp.CONST, dest="value", imm=2),
+        IRInstr(op=IROp.RET, src1="value"),
+    ]
+    assert eliminate_dead_code(joined) == joined
+
+
+def test_dead_code_drops_a_jump_to_the_next_label():
+    result = eliminate_dead_code([
+        IRInstr(op=IROp.BRANCH, label="next"),
+        IRInstr(op=IROp.LABEL, label="next"),
+        IRInstr(op=IROp.RET),
+    ])
+    assert [instr.op for instr in result] == [IROp.LABEL, IROp.RET]
+
+
+def test_constant_fold_turns_a_copied_integer_into_an_immediate():
+    result = constant_fold([
+        IRInstr(op=IROp.CONST, dest="source", imm=5),
+        IRInstr(op=IROp.MOV, dest="copy", src1="source"),
+    ])
+    assert result[1] == IRInstr(op=IROp.CONST, dest="copy", imm=5)

@@ -41,8 +41,46 @@ completed: name lookup, visibility and imports need the declarations; a class
 layout needs its parents', laid out in the same step; a call needs the callee's
 signature. Imports can therefore form any cycle. A file first reached from a
 function body is brought to the signature phase before the body uses it.
-Static objects are initialized module by module, the modules loaded later
-(the dependencies) first.
+
+### The Prelude
+
+`stdlib/core/prelude.vl` is loaded for every program, before the user's
+files, as an ordinary module. Its `[[visible]]` names form the prelude scope
+that every module sees without an import (`language.md` §3). The compiler
+knows no name of its own: it holds two tables indexed by full path,
+
+- the primitives, `stdlib::core::prelude::U0` to `B8`, `Ptr` and `Ref`, each
+  with its size and representation;
+- the intrinsics, `stdlib::core::prelude::Init`, `Cast`, `SizeOf`, `Free` and
+  `Print`, each with its check and its lowering;
+
+plus the root class `stdlib::core::storeable::Storeable` and, for `Print`, the
+field `ptr` of `stdlib::types::string::String`. A call is lowered as an
+intrinsic when its callee's key is in the table and the declaration carries
+`[[intrinsic]]`; a local declaration with the same name is an ordinary
+declaration. Before checking any program the compiler validates the prelude
+against the tables: a missing declaration, a `primitive` it does not know and
+an `[[intrinsic]]` it does not implement are errors on the line of the
+prelude. `Malloc` is plain Vela; it reaches the allocator through an inline
+`BL __malloc`.
+
+### Generic Instances
+
+A generic class or function is checked once, then instantiated for each
+distinct list of type arguments a reachable program uses (monomorphization).
+Each instance is identified by its key with full paths and becomes its own
+class or function:
+
+| Entity | Identity |
+| --- | --- |
+| class instance | `app::Box<U8>`, `stdlib::types::array::Array<app::P>` |
+| method of an instance | `app::Box<U8>.Get` |
+| vtable of an instance | `__vtable_app::Box<U8>` |
+| function instance | `app::Pick<I16>` |
+
+Identities map to numbered labels like every other name (§3), so the `<`, `>`,
+`,` and `::` of a key never reach the assembler. Instances are shared by key
+across modules, and only those reachable from `main` are emitted.
 
 `codegen/cpu_target.py` defines the target symbol namespace and lowers inline
 assembly source spellings. The emitter, data layout and runtime share one
@@ -99,8 +137,7 @@ its `#` comments.
 ```text
 space:
     runtime variables
-    static initialization control words and object storage, if needed
-    user globals
+    user globals and static fields, objects included
     vtables
     string literals
     integer constant pool
@@ -109,8 +146,7 @@ space:
 main:
     optional heap setup
     optional vtable setup
-    optional reference-global bindings
-    optional static object construction, one object at a time
+    optional BL to the object-globals initializer
     BL _vela_f0
     B _vela_end
 
@@ -127,26 +163,31 @@ _vela_end:
 
 Runtime helpers are emitted only if referenced. For example, a program that
 does not call `Print` does not include `__syscall`, and a program that does not
-allocate does not include `__malloc`.
+allocate does not include `__malloc`. Functions, methods and destruction
+routines that `main` cannot reach are not emitted, and a vtable is emitted only
+when some object of its class is built.
 
-Static objects occupy the data image, not heap blocks. Startup binds ordinary
-globals that reference them, then constructs each object once before Vela
-`main`, with write permission restricted to that object. Construction is the
-same sequence as for heap objects (see Object Construction). Reading a static
-truth value or selecting a predicate result does not allocate heap storage.
+An object global, or a static field, occupies its object size in the data
+image. Startup calls the generated function `__init_globals`, which builds
+them with their constructors: the globals of a module that another imports
+first, and those of one module in declaration order. They are ordinary
+writable memory; there is no write protection and no destruction. A program
+without object globals has no `__init_globals`.
 
 Internal compiler entities are identified by full path: a function or
 global `mod::sub::Name`, a method `mod::Class.Method`, construction and
-destruction hooks `mod::Class.OnAlloc` and `mod::Class.OnFree`, a vtable
-`__vtable_mod::Class`, a static object's constructor `__static_init_mod::name`,
-and the entry function `main`. Runtime helpers keep their `__malloc`-style
-names. These identities are injective: equal names in different modules, a
-function `P_M` and a method `P.M`, or `A.B_C` and `A_B.C` never collide.
-Emitted symbols use separate numbered function, data, runtime, control-label
-and inline-label families. User names
-are mapped too, so register-like or Unicode Vela identifiers remain usable
-without colliding with CPU operands. Only the boot entry is named `main`;
-calls to the Vela `main` function target its body, `_vela_f0`.
+destruction hooks `mod::Class.OnAlloc` and `mod::Class.OnFree`, the generated
+destruction routine `mod::Class.__destroy`, a vtable `__vtable_mod::Class`,
+the instances of §1, the object-globals initializer `__init_globals`, and the
+entry function `main`. Runtime helpers keep their `__malloc`-style names.
+These identities are injective: equal names in different modules, a function
+`P_M` and a method `P.M`, or `A.B_C` and `A_B.C` never collide. Emitted
+symbols use separate numbered function (`_vela_f<n>`), data (`_vela_d<n>`),
+runtime (`_vela_r<n>`), control-label (`_vela_l<n>`) and inline-label
+families. User names are mapped too, so register-like or Unicode Vela
+identifiers remain usable without colliding with CPU operands. Only the boot
+entry is named `main`; calls to the Vela `main` function target its body,
+`_vela_f0`.
 
 The CPU assembler supplies the bootstrap and final halt word. `_vela_end`
 points to that halt word, and heap storage starts four bytes after it.
@@ -170,21 +211,41 @@ points to that halt word, and heap storage starts four bytes after it.
 Arguments after the fourth are passed on the stack. The caller removes those
 stack arguments after the call.
 
+### Objects by Value
+
+Every object-typed value is handled as the address of its object.
+
+- A method receives the address of its object, `self`, as its first argument.
+- A **by-value object argument** is a temporary that the caller fills, by a
+  copy or by moving a call result into it, and passes by address. The callee
+  owns it: it destroys the parameter when it returns, unless it moves it out
+  with `ret`.
+- A **by-value object result** is written into a destination the caller
+  provides. Its address is a hidden argument, the first one, or the second
+  after `self` for a method. The callee builds or copies its result there and
+  returns the same address in `R0`. `Point p = Make();` passes the address of
+  `p` itself; any other use passes a temporary that the caller destroys at the
+  end of the statement.
+- `Ptr` and `Ref` arguments and results are 16-bit addresses, like primitives.
+
 ### Function Frame
 
-Non-leaf functions and functions that need spills or callee-saved registers use
-a frame with this logical sequence:
+Non-leaf functions and functions that need spills, callee-saved registers or
+frame objects use a frame with this logical sequence:
 
 ```text
 push R14
 push R11
 set R11 = SP
 push used callee-saved registers
-reserve spill slots
+reserve spill slots and frame objects
 ```
 
-Leaf functions with no spills and no callee-saved register use may omit the
-frame.
+Object locals and temporaries live in the frame at fixed offsets from `R11`.
+Leaf functions with no spills, no frame objects and no callee-saved register
+use may omit the frame. A function whose inline assembly contains `BL` is not
+a leaf, and the values it keeps across that block are given callee-saved
+registers.
 
 ## 5. Data Representation
 
@@ -192,15 +253,17 @@ frame.
 
 | Vela type | Storage |
 | --- | --- |
-| `U8`, `I8`, Bool payloads | 1 byte |
+| `U8`, `I8` | 1 byte |
+| `B8` | 1 byte, `0` or `1` |
 | `U16`, `I16`, `F16` | 2 bytes |
-| `Ptr<T>` | 2 bytes |
+| `Ptr<T>`, `Ref<T>` | 2 bytes, an address |
 
 Multi-byte scalar values are stored little-endian in CPU memory.
 
-A source-visible `Bool` value is a 2-byte object reference, not its 1-byte
-payload. Comparisons and logical operators select the canonical static object
-reference; raw CPU predicate bits are used only internally for control flow.
+A `B8` is always `0` or `1`: comparisons materialize it from the CPU flags,
+and a condition branches on it directly without a materialized value when the
+test is a comparison. `!` is `1 - b`. Widening a `B8` with `Cast` gives `0`
+or `1`.
 
 ### Strings
 
@@ -217,64 +280,71 @@ offset 2: first field
 offset n: following fields
 ```
 
-Inherited fields are laid out before fields declared by a child class.
+Inherited fields are laid out before fields declared by a child class. An
+object field is stored in line: its whole object, vtable pointer included, at
+its offset. Static fields are not part of the layout.
 
 ### Object Construction
 
-`Init<T>`, implicit conversions such as `Int n = 5;`, and `[[static]]`
-objects share one construction sequence:
+`Init<T>`, autoboxing (`Int n = 5;`) and object globals share one
+construction sequence:
 
-1. obtain the storage: `__malloc(class size)` or the static object's data
-   label;
-2. store the vtable pointer at offset 0;
-3. store zero into every field, one ordinary store per field;
+1. obtain the storage: the destination (a frame slot, a global, a field) or,
+   for `Init<Ptr<T>>`, `__malloc(class size)`;
+2. store the vtable pointer at offset 0, and at the offset of every object
+   field, recursively;
+3. store zero into every other field, one ordinary store per field;
 4. evaluate the arguments and call the class's effective `OnAlloc`.
 
 Each `OnAlloc` body first evaluates its parent initializer arguments and calls
 the parent's effective `OnAlloc`. Calls to an `OnAlloc` chain that does
-nothing (empty bodies up to `Storeable`) are omitted. Because the zeroing
-stores are plain field stores, a local object that does not escape is still
-replaced by scalar registers.
+nothing (empty bodies up to `Storeable`) are omitted. Because the stores are
+plain field stores, a heap object that does not escape is replaced by scalar
+registers (§10); an object in the frame keeps its slot.
 
-### Static Objects
+A copy moves the object's bytes from the source to the destination, vtable
+included. A move is the same byte transfer from a temporary, after which the
+temporary is not destroyed; a call result built directly in its destination
+is not moved at all.
 
-Module-level `[[static]]` object declarations reserve complete object storage
-outside the heap. The canonical `true` and `false` declarations live in
-`stdlib/types/bool.vl`; each `Bool` has a 2-byte vtable pointer and a 1-byte `I8`
-payload. Their source `Init<Bool>` arguments and `OnAlloc` hook initialize those
-objects once at startup, after the required bindings and vtables are ready.
-There is no heap allocation when an expression selects a truth object.
+### Destruction
 
-Static bindings and initialized object bytes are read-only. The initialization
-guard permits writes only within the object currently being constructed, not
-within earlier static objects. Ordinary generated writes through aliases or
-casts, including overlapping word stores and header writes, trap before
-corrupting static storage. The static-write trap terminates the program with
-`R0 = 65535` (`0xffff`); it leaves the protected bytes unchanged. Inline assembly
-remains explicitly unsafe.
+For every class whose objects need destruction (it or an ancestor declares
+`OnFree`, or an object field needs destruction) the compiler generates the
+routine `Class.__destroy(self)`: the class's own `OnFree` body, then the
+destruction of the object fields the class declares, in reverse declaration
+order, then the parent's destruction. An early `ret;` inside `OnFree` jumps to
+the field and parent steps. The routine of a copyable class is not generated:
+destroying such an object costs nothing.
+
+The compiler calls it directly when it knows the class: at the end of a scope
+for locals, at the end of the statement for temporaries, at the return of a
+function for its by-value parameters, and before an assignment overwrites an
+object. `Free` calls it through the vtable, so the dynamic class decides.
 
 ### Vtable Layout
 
 ```text
 offset 0: class size, 2 bytes
-offset 2: OnFree pointer, 2 bytes
+offset 2: destruction routine pointer, 2 bytes
 offset 4: method slot 0
 offset 6: method slot 1
 ...
 ```
 
-The OnFree word holds the class's effective `OnFree`: its own, else the
-nearest ancestor's. The same value drives `Free` and the `OnFree` chain.
+The destruction word holds `Class.__destroy`. For a class that needs no
+destruction it holds a shared routine that only returns, written only when the
+program calls a destruction through a vtable.
 
 Method slots are ordered from the root down: first the slots of `Storeable`,
 then those of each ancestor down to the class itself, where a `type` parent
 contributes the skeleton methods of its whole `type` chain, root `type`
 first. A method that overrides an inherited one keeps the inherited slot; a
-new method takes the next free slot. A `type` therefore has one layout,
-`Storeable`'s slots followed by its skeleton slots, shared by every class that
-implements it directly or through an ancestor class, and a call through a
-`type` reference uses the slot from that layout. Types have no vtable of their
-own in the image.
+new method takes the next free slot. Static methods take no slot. A `type`
+therefore has one layout, `Storeable`'s slots followed by its skeleton slots,
+shared by every class that implements it directly or through an ancestor
+class, and a call through a `type` pointer uses the slot from that layout.
+Types have no vtable of their own in the image.
 
 ### Virtual Calls
 
@@ -282,22 +352,28 @@ A virtual call loads the object's vtable pointer, reads the selected method
 slot, places the target address in `R12`, and branches through the runtime
 helper identified internally as `__vdispatch`.
 
-When devirtualization proves the concrete class, the call may be emitted as a
-direct `CALL` instead. Because every class of the program is known, a call is
-also direct when all classes below the receiver's static class or `type`
-share one implementation of the slot.
+A call on an object value knows the class and is always direct. A call through
+a `Ptr` or a `Ref` is direct when devirtualization proves the concrete class,
+or when every class below the pointer's static class or `type` shares one
+implementation of the slot.
 
 ## 7. Heap Runtime
 
 ### Allocation
 
-`Malloc(size)` lowers to `__malloc(size)`. Each heap block has a 4-byte header:
+`Malloc(size)` is the prelude function whose inline assembly calls
+`__malloc(size)` with the size in `R0` and receives the block address, or `0`,
+in `R0`. Each heap block has a 4-byte header:
 
 ```text
 offset 0: block_size, including header
 offset 2: next_free
 offset 4: user data
 ```
+
+`__malloc` returns `0` (`null`) when the request cannot be satisfied: when the
+size plus the header wraps around 16 bits, as for a negative `I16` such as
+`-4`, or when the block would reach the stack.
 
 ### Free List
 
@@ -306,21 +382,11 @@ free blocks. `__free` reinserts blocks and coalesces adjacent free blocks.
 
 ### Object Free
 
-For static storage, `Free(p)` is a safe no-op, including aliases and interior
-addresses; it skips both `OnFree` and allocator deallocation. The raw `__free`
-path also protects static storage. Static truth results therefore need no
-cleanup. An explicit `Init<Bool>(val: ...)` remains an ordinary owned, mutable
-heap object. Outside `stdlib/types/bool.vl` the type checker reports a warning
-for it (not an error), pointing programs to `true` and `false`.
-
-For a heap object referenced through a class or `type` reference, `Free(p)`
-reads the `OnFree` pointer at offset 2 of the object's vtable, calls it, and
-then calls `__free`. `OnFree` hooks never deallocate; `Storeable`'s `OnFree`
-is empty. Each `OnFree` body ends, on every exit path, with a call to the
-parent class's effective `OnFree`; calls to a chain that does nothing are
-omitted. `Free` on `Ptr<U0>` or primitive pointers calls `__free` directly.
-
-`Free(null)` returns without doing work.
+`Free(p)` with `p` a `Ptr` to a class or a `type` tests `p` for `null`, calls
+the destruction word at offset 2 of the object's vtable, and then calls
+`__free`. When the object's class is known to need no destruction, only
+`__free` is called. `Free` on `Ptr<U0>`, on a pointer to a primitive, or as
+`Free<U0>(p)`, calls `__free` directly; `__free` itself returns on `null`.
 
 ## 8. Runtime Syscall
 
@@ -334,15 +400,33 @@ BL <emitted symbol for __syscall>
 
 ### Description
 
-`Print(value)` uses syscall id `1`. The runtime stores the parameter and id in
-runtime variables that the CPU runner can inspect.
+`Print(value)` stores the parameter and the id in the runtime variables
+`__syscall_param` and `__syscall_id`, which the CPU runner inspects. The
+runtime routine is the same for every id.
+
+| Id | Printed value | Parameter |
+| --- | --- | --- |
+| 1 | a primitive, `Ptr` or `Ref` | its 16-bit representation: `0` or `1` for a `B8`, the address for a pointer |
+| 2 | a `String` or a string literal | the address of its zero-terminated text: the field `ptr` of the `String`, or the literal's label |
+
+For syscall 2 whoever runs the program reads the text in memory at that
+address.
 
 ## 9. Inline Assembly Boundary
 
 ### Semantics
 
 Inline assembly blocks are emitted into the instruction stream after input
-bindings and before output bindings.
+bindings and before output bindings. A binding moves one value of up to 16
+bits: a primitive, a `Ptr` or a `Ref`; an object cannot be bound.
+
+A function whose inline blocks run straight through may be inlined into its
+callers. A block runs straight through when it has no labels and no jumps,
+calls only named symbols with `BL`, and does not touch the frame of its
+function: no `PUSH` or `POP`, and no `SP`, `LR`, `R13`, `R14` or `R11`. A label
+in the block keeps the function out of line. An object whose address, or the
+address of one of its fields, is bound to a register is never split into
+scalars, because the block may read or write it.
 
 Inline assembly uses `//` and non-nested `/* ... */` comments. The only valid
 code use of `#` is the optional shift-amount prefix described above; it never
@@ -382,13 +466,18 @@ not renamed.
 
 The register allocator reserves physical registers that inline assembly uses.
 If an inline assembly block mentions callee-saved registers, the function frame
-preserves them.
+preserves them. A block with `BL` reads the argument registers `R0` to `R3`
+and clobbers the caller-saved ones, so values live across it get callee-saved
+registers and the function saves `R14`.
 
 ### Optimizer Effects
 
 Inline assembly is a conservative boundary. Constant propagation and strength
-reduction forget facts about physical registers across it. Escape analysis does
-not scalarize functions containing inline assembly.
+reduction forget facts about physical registers across it. A block is
+straight-line when it has no label, no jump other than a `BL` to a named
+routine, and no write to `PC`; escape
+analysis does not scalarize a function containing any other block, and the
+inliner copies only straight-line blocks.
 
 ## 10. Optimization Passes
 
@@ -407,8 +496,9 @@ removes arithmetic identities such as addition by zero.
 
 ### Devirtualization
 
-The devirtualizer recognizes objects allocated by `__malloc` and initialized
-with a known vtable. A virtual call can become a direct call only when the
+A call on an object value is direct from the start. The devirtualizer
+recognizes heap objects allocated by `__malloc` and initialized with a known
+vtable. A virtual call can become a direct call only when the
 receiver's class is known on every reachable incoming path. Conflicting class
 facts at branches or loops keep the virtual call. Calls and memory writes that
 can change a vtable invalidate those facts.
@@ -419,13 +509,16 @@ The inliner can inline functions that:
 
 - have at most 32 IR instructions;
 - are not directly recursive;
-- do not contain inline assembly;
+- contain only straight-line inline assembly;
 - are not runtime allocation helpers.
+
+So `Malloc`, whose body is one `BL __malloc`, is inlined into its callers.
 
 ### Escape Analysis and SROA
 
-Escape analysis identifies heap allocations whose pointer value and derived
-field addresses do not escape the current function. Proven local objects can
+Escape analysis identifies heap allocations (`Init<Ptr<T>>`, `Malloc`) whose
+pointer value and derived field addresses do not escape the current
+function. Proven local objects can
 be replaced with scalar virtual registers for their fields. The pass must
 account for aliases, control-flow joins, field widths and object lifetimes
 before removing allocation, vtable store and free operations. Constructor
@@ -434,9 +527,14 @@ justify removing a call.
 
 ### Dead Code Elimination
 
-Dead code elimination removes assignments whose results are never read. It
-also drops instructions after unconditional return or branch until the next
-label.
+Dead code elimination removes assignments whose results are never read,
+including those overwritten before any read; the argument registers that a
+`BL` in inline assembly reads count as read. It also drops instructions after
+an unconditional return or branch until the next label, and a jump to the
+label that follows it.
+
+Constant folding also turns indexing by a known zero into the base address,
+and a copy of a known integer into an immediate.
 
 ### Assembly Peephole
 
@@ -476,10 +574,17 @@ The semantic checker rejects:
 - method calls on primitive values;
 - field access on primitive values;
 - `U0` variables, parameters, and fields;
-- non-Bool conditions;
-- address-of applied to locals or parameters;
+- conditions that are not `B8`;
+- address-of applied to locals, parameters or objects, and `*` on a pointer
+  to an object;
+- copies of objects that are not copyable, and copies between classes;
+- a local address returned, stored outside the locals, or freed;
+- `==` between objects;
 - integer and `F16` mixed arithmetic;
-- casts between `F16` and non-float types.
+- casts between `F16` and non-float types, and casts to `B8`.
+
+Generic code is checked once; the errors that depend on the type arguments are
+reported where the instance is named (`language.md` §12).
 
 ## 12. Running Output
 

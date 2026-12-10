@@ -65,10 +65,19 @@ def constant_fold(instrs: list[IRInstr]) -> list[IRInstr]:
                         )
                     continue
 
+        # Indexing by a known zero is the base address itself.
+        if instr.op == IROp.PTR_ADD and instr.src2 is not None and known.get(instr.src2) == 0:
+            instr = IRInstr(op=IROp.MOV, dest=instr.dest, src1=instr.src1)
+
         # MOV propagation or invalidation
         if instr.op == IROp.MOV and instr.dest:
             if instr.src1 in known:
-                known[instr.dest] = known[instr.src1]
+                value = known[instr.src1]
+                known[instr.dest] = value
+                if isinstance(value, int):
+                    # A copied integer is an immediate; the copied register may then die.
+                    result.append(IRInstr(op=IROp.CONST, dest=instr.dest, imm=value))
+                    continue
             elif instr.dest in known:
                 del known[instr.dest]
         # invalidate dest for other writes

@@ -8,7 +8,7 @@ import pytest
 
 from src.lexer.lexer import Lexer
 from src.main import compile_source
-from src.parser.ast_nodes import AliasDecl, ClassDecl, FunctionDecl, TypeDecl, VarDecl
+from src.parser.ast_nodes import AliasDecl, ClassDecl, FunctionDecl, PrimitiveDecl, TypeDecl, VarDecl
 from src.parser.parser import Parser
 
 
@@ -21,16 +21,21 @@ GROUPS = {
         "stdlib/types/int.vl",
         "stdlib/types/float.vl",
         "stdlib/types/bool.vl",
-        "stdlib/types/null.vl",
     ),
-    "core_math": ("stdlib/core/storeable.vl", "stdlib/math.vl"),
+    "core_math": ("stdlib/core/prelude.vl", "stdlib/core/storeable.vl", "stdlib/math.vl"),
 }
 
 EXPECTED_DECLARATIONS = {
+    "stdlib/core/prelude.vl": (
+        "module:prelude", "primitive:U0", "primitive:U8", "primitive:I8",
+        "primitive:U16", "primitive:I16", "primitive:F16", "primitive:B8",
+        "primitive:Ptr", "primitive:Ref", "function:Init", "function:Cast",
+        "function:SizeOf", "function:Free", "function:Print", "function:Malloc",
+    ),
     "stdlib/core/storeable.vl": (
         "module:storeable", "class:Storeable", "method:Storeable.OnAlloc",
-        "method:Storeable.OnFree", "method:Storeable.GetSize",
-        "method:Storeable.Pointer", "method:Storeable.Reference",
+        "method:Storeable.GetSize", "method:Storeable.Pointer",
+        "method:Storeable.Reference",
     ),
     "stdlib/math.vl": (
         "module:math", "function:Abs", "function:Min", "function:Max",
@@ -41,23 +46,22 @@ EXPECTED_DECLARATIONS = {
     "stdlib/types/array.vl": (
         "module:array", "class:Array", "field:Array.data", "field:Array.length",
         "field:Array.capacity", "method:Array.OnAlloc", "method:Array.OnFree",
-        "method:Array.Get", "method:Array.Capacity", "method:Array.Remaining",
+        "method:Array.Get", "method:Array.At", "method:Array.Capacity", "method:Array.Remaining",
         "method:Array.Set", "method:Array.Push", "method:Array.TryPush",
         "method:Array.Pop", "method:Array.TryPop", "method:Array.IsEmpty",
         "method:Array.IsFull", "method:Array.First", "method:Array.Last",
         "method:Array.Contains", "method:Array.Count", "method:Array.IndexOf",
         "method:Array.LastIndexOf", "method:Array.Fill", "method:Array.Clear",
         "method:Array.Swap", "method:Array.Reverse", "method:Array.Insert",
-        "method:Array.RemoveAt", "method:Array.Min", "method:Array.Max",
-        "method:Array.Sum",
+        "method:Array.RemoveAt", "function:Min", "function:Max",
+        "function:Sum",
     ),
     "stdlib/types/bool.vl": (
         "module:bool", "class:Bool", "field:Bool.value", "method:Bool.OnAlloc",
         "method:Bool.Not", "method:Bool.IsTrue", "method:Bool.IsFalse",
-        "method:Bool.Normalize", "method:Bool.And", "method:Bool.Or",
+        "method:Bool.And", "method:Bool.Or",
         "method:Bool.Xor", "method:Bool.Nand", "method:Bool.Nor",
         "method:Bool.Implies", "method:Bool.ToInt", "method:Bool.Equals",
-        "global:true", "global:false",
     ),
     "stdlib/types/char.vl": (
         "module:char", "class:Char", "field:Char.value", "method:Char.OnAlloc",
@@ -96,7 +100,6 @@ EXPECTED_DECLARATIONS = {
         "method:Matrix.MulWith", "method:Matrix.Trace",
         "method:Matrix.AddScalar", "method:Matrix.Scale",
     ),
-    "stdlib/types/null.vl": ("module:null", "alias:NULL"),
     "stdlib/types/string.vl": (
         "module:string", "class:String", "field:String.ptr", "field:String.len",
         "method:String.OnAlloc", "method:String.IsEmpty", "method:String.CharAt",
@@ -171,6 +174,8 @@ def _declarations(relative_path: str) -> tuple[str, list[Declaration]]:
                 add(f"global:{declaration.name}", declaration)
             elif isinstance(declaration, AliasDecl):
                 add(f"alias:{declaration.name}", declaration)
+            elif isinstance(declaration, PrimitiveDecl):
+                add(f"primitive:{declaration.name}", declaration)
     return source, declarations
 
 
@@ -341,4 +346,4 @@ def test_inventory_all_standard_library_declarations(relative_path: str):
 
 
 def test_inventory_declared_total_is_measured():
-    assert sum(map(len, EXPECTED_DECLARATIONS.values())) == 176
+    assert sum(map(len, EXPECTED_DECLARATIONS.values())) == 187

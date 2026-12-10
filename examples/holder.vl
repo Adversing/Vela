@@ -1,45 +1,41 @@
 module check_class_parameters {
-    alias NodeAlias <- Node;
+    alias NodeAlias <- Ptr<Node>;
 
     class Holder {
         [[get]] NodeAlias item;
 
-        OnAlloc(Node p) { item = p; }
-        Node Echo(Node p) { ret p; }
+        OnAlloc(Ptr<Node> p) { item = p; }
+        Ptr<Node> Echo(Ptr<Node> p) { ret p; }
     }
 
     class Node {
-        [[get]] Node next;
+        [[get]] Ptr<Node> next;
         [[get]] I16 value;
 
-        OnAlloc(Node tail, I16 n) {
+        OnAlloc(Ptr<Node> tail, I16 n) {
             next = tail;
             value = n;
         }
 
-        U0 Add(Node p) { p.value += 1; }
+        U0 Add(Ref<Node> p) { p.value += 1; }
         I16 Value() { ret value; }
     }
 
-    Node Identity(Node p) { ret p; }
-    Ptr<Node> Explicit(Ptr<Node> p) { ret p; }
+    Ptr<Node> Identity(Ptr<Node> p) { ret p; }
+    Ref<Node> Explicit(Ref<Node> p) { ret p; }
     U0 NeedsDouble(Ptr<Ptr<Node>> p) {}
 
     I16 main() {
         Node a = Init<Node>(tail: null, n: 20);
-        Node b = Init<Node>(tail: a, n: 30);
-        Holder holder = Init<Holder>(p: b);
+        Node b = Init<Node>(tail: a.Pointer(), n: 30);
+        Holder holder = Init<Holder>(p: b.Pointer());
 
-        Node same = holder.Echo(b.GetNext());
-        b.Add(same);
-        Ptr<Node> ptr = Explicit(Identity(same));
+        Ptr<Node> same = holder.Echo(b.GetNext());
+        b.Add(same.Reference());
+        Ref<Node> ref = Explicit(Identity(same).Reference());
 
-        I16 result = Identity(holder.GetItem().GetNext()).Value() + ptr.Value();
+        I16 result = Identity(holder.GetItem().GetNext()).Value() + ref.Value();
         Print(result);
-
-        Free(holder);
-        Free(b);
-        Free(a);
         ret result;
     }
 }

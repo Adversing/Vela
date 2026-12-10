@@ -33,6 +33,7 @@ def _run_on_cpu(source: str, tmp_path: Path) -> dict[str, Any]:
         ("linked_list.vl", 30),
         ("polymorphism.vl", 0),
         ("boxed_values.vl", 143),
+        ("generics.vl", 39),
     ],
 )
 def test_examples_run_with_cpu_runner(example: str, expected: int, tmp_path: Path) -> None:
@@ -65,14 +66,12 @@ def test_examples_run_with_cpu_runner(example: str, expected: int, tmp_path: Pat
         (
             """
             module test {
-                import stdlib::types::{array};
+                import stdlib::types::array::{Array, Sum};
                 I16 main() {
-                    Array a = Init<Array>(cap: 4);
+                    Array<I16> a = Init<Array<I16>>(cap: 4);
                     a.Push(11);
                     a.Push(22);
-                    I16 result = a.Sum();
-                    Free(a);
-                    ret result;
+                    ret Sum(a.Reference());
                 }
             }
             """,
@@ -81,12 +80,10 @@ def test_examples_run_with_cpu_runner(example: str, expected: int, tmp_path: Pat
         (
             """
             module test {
-                import stdlib::types::{string};
+                import stdlib::types::string::{String};
                 I16 main() {
-                    Ptr<U8> text = "AZ";
-                    String s = Init<String>(p: text, length: 2);
+                    String s = Init<String>(value: "AZ");
                     U8 result = s.CharAt(1);
-                    Free(s);
                     ret result;
                 }
             }
@@ -96,14 +93,12 @@ def test_examples_run_with_cpu_runner(example: str, expected: int, tmp_path: Pat
         (
             """
             module test {
-                import stdlib::types::{matrix};
+                import stdlib::types::matrix::{Matrix};
                 I16 main() {
                     Matrix m = Init<Matrix>(r: 2, c: 2);
                     m.Set(0, 0, 5);
                     m.Set(1, 1, 7);
-                    I16 result = m.Trace();
-                    Free(m);
-                    ret result;
+                    ret m.Trace();
                 }
             }
             """,
@@ -118,7 +113,7 @@ def test_examples_run_with_cpu_runner(example: str, expected: int, tmp_path: Pat
                     OnFree { destroyed = 9; }
                 }
                 I16 main() {
-                    Ptr<Foo> f = Init<Foo>();
+                    Ptr<Foo> f = Init<Ptr<Foo>>();
                     Free(f);
                     ret destroyed;
                 }
@@ -134,10 +129,10 @@ def test_examples_run_with_cpu_runner(example: str, expected: int, tmp_path: Pat
                     OnAlloc(I16 v) { value = v; }
                 }
                 I16 main() {
-                    Ptr<Foo> a = Init<Foo>(v: 11);
+                    Ptr<Foo> a = Init<Ptr<Foo>>(v: 11);
                     I16 pa = Cast<I16>(a);
                     Free(a);
-                    Ptr<Foo> b = Init<Foo>(v: 22);
+                    Ptr<Foo> b = Init<Ptr<Foo>>(v: 22);
                     I16 pb = Cast<I16>(b);
                     Free(b);
                     if (pa == pb) { ret 1; }
@@ -156,10 +151,10 @@ def test_examples_run_with_cpu_runner(example: str, expected: int, tmp_path: Pat
                     OnFree { destroyed = 9; }
                 }
                 I16 main() {
-                    Ptr<Foo> a = Init<Foo>();
+                    Ptr<Foo> a = Init<Ptr<Foo>>();
                     I16 pa = Cast<I16>(a);
                     Free(a);
-                    Ptr<Foo> b = Init<Foo>();
+                    Ptr<Foo> b = Init<Ptr<Foo>>();
                     I16 pb = Cast<I16>(b);
                     Free(b);
                     if (destroyed == 9) {
@@ -213,6 +208,29 @@ def test_feature_programs_run_with_cpu_runner(source: str, expected: int, tmp_pa
     assert snapshot["registers"]["R0"]["dec"] == expected, snapshot
 
 
+def test_inline_asm_write_through_a_field_pointer_reaches_the_object(tmp_path: Path) -> None:
+    # The field address bound to R0 makes the object escape: it is not split into scalars.
+    snapshot = _run_on_cpu("""
+        module app {
+            class Box { I16 a; OnAlloc(I16 x) { a = x; } }
+            I16 main() {
+                Ptr<Box> p = Init<Ptr<Box>>(x: 5);
+                Ptr<I16> q = &p.a;
+                ASM(
+                    [[in]] R0 = q;
+                ) {
+                    MOV R1, V42
+                    SAVEM R1, [R0]
+                }
+                I16 r = p.a;
+                Free(p);
+                ret r;
+            }
+        }
+    """, tmp_path)
+    assert snapshot["registers"]["R0"]["dec"] == 42, snapshot
+
+
 def test_inherited_virtual_methods_run_with_cpu_runner(tmp_path: Path) -> None:
     source = """
         module test {
@@ -225,12 +243,15 @@ def test_inherited_virtual_methods_run_with_cpu_runner(tmp_path: Path) -> None:
                 I16 Score() { ret 51; }
             }
             I16 readScore(Ptr<Base> item) {
-                ASM() { ADD R12, R12, V0 }
+                ASM() {
+                    keep:
+                    ADD R12, R12, V0
+                }
                 ret item.Score();
             }
             I16 main() {
-                Ptr<Base> base = Init<Base>();
-                Ptr<Child> child = Init<Child>();
+                Ptr<Base> base = Init<Ptr<Base>>();
+                Ptr<Child> child = Init<Ptr<Child>>();
                 I16 baseScore = readScore(base);
                 I16 childScore = readScore(Cast<Ptr<Base>>(child));
                 I16 result = baseScore + childScore;
@@ -243,7 +264,7 @@ def test_inherited_virtual_methods_run_with_cpu_runner(tmp_path: Path) -> None:
         }
     """
     asm = compile_source(source, str(tmp_path / "virtual.vl"), project_root=ROOT)
-    # The ASM no-op keeps readScore out of the inliner, so its unknown receiver
+    # The labelled ASM no-op keeps readScore out of the inliner, so its unknown receiver
     # must use the vtable. A constant/direct-call-only result is insufficient.
     dispatch = CpuSymbols().runtime("__vdispatch")
     assert re.search(rf"\bBL {re.escape(dispatch)}\b", asm), asm

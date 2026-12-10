@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from src.parser.ast_nodes import (
-    ClassDecl, FunctionDecl, NamedType, ParamDecl, ReturnStmt,
+    ClassDecl, FunctionDecl, ParamDecl, ReturnStmt,
     FieldAccessExpr, IdentifierExpr, VarDecl, Assignment,
 )
 from src.errors import VelaError
@@ -76,7 +76,7 @@ def _make_setter(fld: VarDecl, name: str) -> FunctionDecl:
     assert fld.type_expr is not None
     return FunctionDecl(
         tags=_accessor_tags(fld),
-        return_type=NamedType(name="U0"),
+        return_type=None,
         name=name,
         params=[ParamDecl(type_expr=fld.type_expr, name="value")],
         body=[

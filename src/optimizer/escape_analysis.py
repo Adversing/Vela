@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 
+from src.codegen.cpu_target import asm_is_linear
 from src.ir.instructions import IROp, IRInstr
 
 
@@ -11,7 +12,7 @@ def escape_analyze(instrs: list[IRInstr]) -> list[IRInstr]:
     Returns a new instruction list with non-escaping allocations
     replaced by scalar registers and the enclosing malloc/free removed.
     """
-    if any(instr.op == IROp.ASM_INLINE for instr in instrs):
+    if any(instr.op == IROp.ASM_INLINE and not asm_is_linear(instr.asm_lines) for instr in instrs):
         return instrs
 
     instrs = _coalesce_alternative_allocations(instrs)
@@ -239,6 +240,10 @@ def _coalesce_alternative_allocations(instrs: list[IRInstr]) -> list[IRInstr]:
         result.extend(insertion.get(index, []))
     return result
 
+def _is_physical(register: str | None) -> bool:
+    return bool(register) and register[0] == "R" and register[1:].isdigit()
+
+
 def _find_allocations(instrs: list[IRInstr]) -> dict[str, int]:
     """Return a dict of  allocating_register -> index_in_instrs  for
     every CALL __malloc in the stream.
@@ -263,9 +268,13 @@ def _find_non_escaping(
     # allocations on its two predecessor paths. Last-write-wins aliases would
     # scalarise one arm and leave an undefined pointer at the merge. Compute
     # all possible roots first; only singleton aliases admit this scalar pass.
+    # Inline assembly reads and writes physical registers the IR cannot follow:
+    # a move through one is never an alias. A pointer moved into one escapes,
+    # and a value moved out of one is unknown.
     users: dict[str, set[str]] = defaultdict(set)
     for instr in instrs:
-        if instr.op == IROp.MOV and instr.dest and instr.src1:
+        if (instr.op == IROp.MOV and instr.dest and instr.src1
+                and not _is_physical(instr.dest) and not _is_physical(instr.src1)):
             users[instr.src1].add(instr.dest)
     possible: dict[str, set[str]] = defaultdict(set)
     pending = deque((root, root) for root in allocs)
@@ -342,7 +351,7 @@ def _find_non_escaping(
             if not roots:
                 continue
             allowed = (
-                instr.op == IROp.MOV and source == instr.src1
+                instr.op == IROp.MOV and source == instr.src1 and not _is_physical(instr.dest)
                 or instr.op in {IROp.LOAD_8, IROp.LOAD_16} and source == instr.src1
                 or instr.op in {IROp.STORE_8, IROp.STORE_16}
                 and source == instr.src2 and instr.src1 not in field_roots
@@ -388,6 +397,12 @@ def _find_non_escaping(
         # allocation observable.  SROA only understands object field accesses,
         # not raw pointer identity/arithmetic.
         if instr.op == IROp.RET and instr.src1:
+            root = _root(instr.src1)
+            if root:
+                escaping.add(root)
+                non_param_escaping.add(root)
+
+        if instr.op == IROp.MOV and _is_physical(instr.dest) and instr.src1:
             root = _root(instr.src1)
             if root:
                 escaping.add(root)

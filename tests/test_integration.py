@@ -54,7 +54,10 @@ def test_imports_with_same_declared_module_name_from_different_files_compile(tmp
         module util {
             [[visible]] I16 a() {
                 I16 out = 1;
-                ASM([[out]] R0 = out;) { MOV R0, V1 }
+                ASM([[out]] R0 = out;) {
+                    utilA:
+                    MOV R0, V1
+                }
                 ret out;
             }
         }
@@ -66,7 +69,10 @@ def test_imports_with_same_declared_module_name_from_different_files_compile(tmp
         module util {
             [[visible]] I16 b() {
                 I16 out = 2;
-                ASM([[out]] R0 = out;) { MOV R0, V2 }
+                ASM([[out]] R0 = out;) {
+                    utilB:
+                    MOV R0, V2
+                }
                 ret out;
             }
         }
@@ -164,13 +170,13 @@ def test_local_storeable_name_does_not_replace_the_implicit_root(tmp_path):
         module test {
             I16 Storeable() { ret 3; }
             class A { OnAlloc() {} }
-            I16 main() { A a = Init<A>(); I16 size = a.GetSize(); Free(a); ret Storeable() + size; }
+            I16 main() { A a = Init<A>(); I16 size = a.GetSize(); ret Storeable() * 10 + size; }
         }
         """,
         str(tmp_path / "main.vl"),
         project_root=tmp_path,
     )
-    assert f"{asm.symbols.function('stdlib::core::storeable::Storeable.GetSize')}:" in asm
+    assert run_program(asm)["registers"]["R0"]["dec"] == 32
 
 
 def test_imported_functions_with_same_flat_label_are_rejected(tmp_path):
@@ -186,7 +192,7 @@ def test_imported_functions_with_same_flat_label_are_rejected(tmp_path):
     )
 
     # Rule 6: two explicit imports of different entities with one name.
-    with pytest.raises(SemanticError, match="'math' is imported more than once"):
+    with pytest.raises(SemanticError) as error:
         compile_source(
             """
             module test {
@@ -198,6 +204,8 @@ def test_imported_functions_with_same_flat_label_are_rejected(tmp_path):
             str(tmp_path / "main.vl"),
             project_root=tmp_path,
         )
+    assert error.value.message == "'math' is imported from two different modules: pkg_a and pkg_b"
+    assert error.value.location is not None and error.value.location.line == 4
 
 
 def test_local_declaration_and_imported_module_element_with_one_name_coexist(tmp_path):
@@ -379,6 +387,7 @@ class TestFunctionCalls:
                 I16 keep(I16 n) {
                     I16 out = n;
                     ASM([[in]] R0 = n; [[out]] R0 = out;) {
+                        keepBody:
                         ADD R0, R0, V0
                     }
                     ret out;
@@ -396,6 +405,7 @@ class TestFunctionCalls:
                 I16 keep(I16 n) {
                     I16 out = n;
                     ASM([[in]] R0 = n; [[out]] R0 = out;) {
+                        keepBody:
                         ADD R0, R0, V0
                     }
                     ret out;
@@ -413,6 +423,7 @@ class TestFunctionCalls:
                 I16 double(I16 n) {
                     I16 out = n + n;
                     ASM([[in]] R0 = out; [[out]] R0 = out;) {
+                        doubleBody:
                         ADD R0, R0, V0
                     }
                     ret out;
@@ -504,7 +515,7 @@ class TestClassAllocation:
                 OnFree {}
             }
             I16 main() {
-                Ptr<Foo> f = Init<Foo>(v: 1);
+                Ptr<Foo> f = Init<Ptr<Foo>>(v: 1);
                 Free(f);
                 ret 0;
             }
@@ -531,19 +542,25 @@ class TestClassAllocation:
         assert f"BL {asm.symbols.runtime('__malloc')}\n" in asm
         assert "SAVEM" in asm
 
-    def test_on_free_label(self):
+    def test_destroy_routine_fills_the_vtable_slot(self):
         asm = compile(self.BASIC_CLASS)
-        # Foo's own empty OnFree fills its vtable slot; no hook deallocates,
-        # Free releases the memory after the hook.
-        target = asm.symbols.function("test::Foo.OnFree")
+        # Foo's empty OnFree is folded into its destroy routine, whose address
+        # the vtable holds; the routine does not deallocate, Free does after it.
+        target = asm.symbols.function("test::Foo.__destroy")
         assert f"{target}:" in asm
-        on_free_body = asm.split(f"{target}:", 1)[1].split("\n\n", 1)[0]
-        assert f"BL {asm.symbols.runtime('__free')}\n" not in on_free_body
+        assert f"ORR R1, R1, V({target} & 15)" in asm
+        destroy_body = asm.split(f"{target}:", 1)[1].split("\n\n", 1)[0]
+        assert f"BL {asm.symbols.runtime('__free')}\n" not in destroy_body
         assert f"BL {asm.symbols.runtime('__free')}\n" in asm
 
     def test_bundled_storeable_resolves_outside_project_root(self, tmp_path):
-        asm = compile_with_symbols(self.BASIC_CLASS, str(tmp_path / "program.vl"))
-        assert f"{asm.symbols.function('stdlib::core::storeable::Storeable.OnFree')}:" in asm
+        source = self.BASIC_CLASS.replace(
+            "Free(f);\n                ret 0;",
+            "I16 size = f.GetSize();\n                Free(f);\n                ret size;",
+        )
+        assert source != self.BASIC_CLASS
+        assembly = compile_source(source, str(tmp_path / "program.vl"))
+        assert run_program(assembly)["registers"]["R0"]["dec"] == 4
 
     def test_field_stored_by_offset(self):
         asm = compile(self.BASIC_CLASS)
@@ -575,16 +592,18 @@ class TestAsmSections:
         }
     """
 
-    # Program that uses malloc/free (class allocation)
+    # Program that uses malloc/free (class allocation). The pointer goes
+    # through a global, so escape analysis cannot replace the heap object.
     ALLOC_PROGRAM = """
         module test {
             class Foo {
                 I16 val;
                 OnAlloc(I16 v) { val = v; }
             }
+            Ptr<Foo> kept = null;
             I16 main() {
-                Ptr<Foo> f = Init<Foo>(v: 1);
-                Free(f);
+                kept = Init<Ptr<Foo>>(v: 1);
+                Free(kept);
                 ret 0;
             }
         }
@@ -668,7 +687,7 @@ class TestAsmSections:
                     OnFree {}
                 }
                 I16 main() {
-                    Ptr<Foo> f = Init<Foo>(v: 1);
+                    Ptr<Foo> f = Init<Ptr<Foo>>(v: 1);
                     Free(f);
                     ret 0;
                 }
@@ -732,7 +751,7 @@ class TestPointers:
                     OnFree {}
                 }
                 I16 main() {
-                    Ptr<Node> n = Init<Node>(val: 42);
+                    Ptr<Node> n = Init<Ptr<Node>>(val: 42);
                     Free(n);
                     ret 0;
                 }
@@ -750,12 +769,18 @@ class TestMultipleFunctions:
             module test {
                 I16 foo() {
                     I16 out = 1;
-                    ASM([[out]] R0 = out;) { MOV R0, V1 }
+                    ASM([[out]] R0 = out;) {
+                        fooBody:
+                        MOV R0, V1
+                    }
                     ret out;
                 }
                 I16 bar() {
                     I16 out = 2;
-                    ASM([[out]] R0 = out;) { MOV R0, V2 }
+                    ASM([[out]] R0 = out;) {
+                        barBody:
+                        MOV R0, V2
+                    }
                     ret out;
                 }
                 I16 main() {
@@ -874,8 +899,8 @@ class TestExamplePrograms:
                     }
                 }
                 I16 main() {
-                    Ptr<Node> head = Init<Node>(val: 10);
-                    Ptr<Node> second = Init<Node>(val: 20);
+                    Ptr<Node> head = Init<Ptr<Node>>(val: 10);
+                    Ptr<Node> second = Init<Ptr<Node>>(val: 20);
                     I16 sum = 10 + 20;
                     Print(sum);
                     Free(second);
@@ -885,8 +910,8 @@ class TestExamplePrograms:
             }
         """)
         assert f"{asm.symbols.function('linked_list::Node.OnAlloc')}:" not in asm
-        # Node's empty OnFree is a real OnFree and fills its vtable slot
-        assert f"{asm.symbols.function('linked_list::Node.OnFree')}:" in asm
+        # Node's empty OnFree folds into the destroy routine that fills its vtable slot
+        assert f"{asm.symbols.function('linked_list::Node.__destroy')}:" in asm
         assert f"{asm.symbols.function('linked_list::Node.getValue')}:" not in asm
         assert f"{asm.symbols.runtime('__malloc')}:" in asm
         assert f"{asm.symbols.runtime('__free')}:" in asm
@@ -905,7 +930,7 @@ class TestNoBareFieldNames:
                     OnFree {}
                 }
                 I16 main() {
-                    Ptr<Point> p = Init<Point>(a: 1, b: 2);
+                    Ptr<Point> p = Init<Ptr<Point>>(a: 1, b: 2);
                     Free(p);
                     ret 0;
                 }
@@ -961,13 +986,13 @@ class TestCompletedRuntimeFeatures:
             module test {
                 import stdlib::math::*;
                 I16 main() {
-                    ret Abs(5);
+                    ret Abs(-5);
                 }
             }
         """)
-        target = asm.symbols.function("stdlib::math::Abs")
-        assert f"{target}:" in asm
-        assert f"BL {target}\n" in asm
+        # Abs is a linear ASM body, inlined at the call site.
+        assert "ABS " in asm
+        assert run_program(asm)["registers"]["R0"]["dec"] == 5
 
     def test_cast_expression_compiles_as_noop(self):
         asm = compile("""
@@ -1064,7 +1089,7 @@ class TestCompletedRuntimeFeatures:
                     }
                 }
                 I16 main() {
-                    Ptr<Foo> f = Init<Foo>();
+                    Ptr<Foo> f = Init<Ptr<Foo>>();
                     Free(f);
                     ret destroyed;
                 }
@@ -1085,7 +1110,7 @@ class TestCompletedRuntimeFeatures:
                     I16 value;
                 }
                 I16 main() {
-                    Ptr<Plain> p = Init<Plain>();
+                    Ptr<Plain> p = Init<Ptr<Plain>>();
                     ASM([[in]] R0 = p;) {
                         SAVEM R0, [sink]
                     }
@@ -1117,7 +1142,7 @@ class TestCompletedRuntimeFeatures:
                     }
                 }
                 I16 main() {
-                    Ptr<Child> c = Init<Child>(f: 3, v: 4);
+                    Ptr<Child> c = Init<Ptr<Child>>(f: 3, v: 4);
                     I16 result = c.Sum();
                     Free(c);
                     ret result;
@@ -1183,7 +1208,7 @@ class TestCompletedRuntimeFeatures:
                     OnAlloc() { x = 1; }
                 }
                 I16 main() {
-                    Ptr<A> a = Init<A>();
+                    Ptr<A> a = Init<Ptr<A>>();
                     a.x++;
                     Ptr<U8> p = &g;
                     p[0]++;
@@ -1208,7 +1233,7 @@ class TestCompletedRuntimeFeatures:
                 }
                 I16 main() {
                     Ptr<I16> gp = &g;
-                    Ptr<Box> b = Init<Box>(v: 5);
+                    Ptr<Box> b = Init<Ptr<Box>>(v: 5);
                     Ptr<I16> fp = b.ValuePtr();
                     Ptr<I16> ip = &gp[0];
                     I16 result = *gp + *fp + *ip;
@@ -1341,7 +1366,7 @@ class TestCompletedRuntimeFeatures:
                     OnAlloc() { value = 1; }
                 }
                 I16 main() {
-                    Box box = Init<Box>();
+                    Ptr<Box> box = Init<Ptr<Box>>();
                     ASM([[in]] R0 = box;) {
                         SAVEM R0, [sink]
                     }

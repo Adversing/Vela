@@ -3,11 +3,9 @@
 
 Provides `Matrix`, an owned, heap-backed, row-major matrix of `I16` values.
 
-`Matrix` belongs to the prelude: every module uses it without an import.
+Import it with `import stdlib::types::matrix::{Matrix};`.
 */
 module matrix {
-    import stdlib::types::{bool};
-
     /*@docs
     # Matrix
 
@@ -15,21 +13,21 @@ module matrix {
     not change the dimensions established at construction, and element-wise
     operations mutate the owned buffer in place unless documented otherwise.
 
-    Accessors do not perform bounds checks. Release an instance with `Free`
-    when it is no longer needed.
+    Accessors do not perform bounds checks. A `Matrix` releases its buffer
+    when it is destroyed, at the end of its variable's scope, so it is not
+    copyable: share it with `Reference()` or `Pointer()`.
 
     ```vela
     module example {
-        import stdlib::types::{matrix};
+        import stdlib::types::matrix::{Matrix};
 
         I16 main() {
-            Matrix values = Init<Matrix>(r: 2, c: 2);
+            Matrix values = Init<Matrix>(2, 2);
             values.Fill(0);
             values.Set(0, 0, 5);
             values.Set(1, 1, 7);
-            I16 diagonal = values.Trace();
-            Free(values);
-            ret diagonal;
+            Matrix squared = values.MulWith(values.Reference());
+            ret squared.Trace();
         }
     }
     ```
@@ -65,26 +63,24 @@ module matrix {
         - `r`: non-negative row count.
         - `c`: non-negative column count.
 
-        The products `r * c` and `r * c * 2` must be representable as `I16`.
-        This method allocates storage but does not initialize the elements; call
-        `Fill` when an initial value is required.
+        The products `r * c` and `r * c * SizeOf<I16>()` must be representable
+        as `I16`. This method allocates storage but does not initialize the
+        elements; call `Fill` when an initial value is required.
         */
         OnAlloc(I16 r, I16 c) {
             rows = r;
             cols = c;
-            I16 total = r * c;
-            I16 bytes = total * 2;
-            data = Cast<Ptr<I16>>(Malloc(bytes));
+            data = Malloc(r * c * SizeOf<I16>());
         }
 
         /*@docs
         Releases the row-major backing storage owned by the matrix.
 
-        `Free(matrixValue)` invokes this lifecycle method before releasing the
-        object itself.
+        Runs when the matrix is destroyed. A matrix in its zero state owns no
+        storage.
         */
         OnFree {
-            Free(data);
+            Free<U0>(data);
         }
 
         /*@docs
@@ -126,16 +122,10 @@ module matrix {
         }
 
         /*@docs
-        Returns a shared static `Bool` with payload `1` when `rows == cols`,
-        or payload `0` otherwise.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` when `rows == cols`, otherwise `false`.
         */
-        [[visible]] Bool IsSquare() {
-            if (rows == cols) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 IsSquare() {
+            ret rows == cols;
         }
 
         /*@docs
@@ -171,35 +161,26 @@ module matrix {
         }
 
         /*@docs
-        Multiplies this matrix by a row-major matrix stored at `otherData`.
+        Multiplies this matrix by `other` and returns the product.
 
-        - `otherData`: address of the right-hand `I16` buffer, encoded as
-          `I16`. The buffer must contain at least `cols * otherCols` elements.
-        - `otherRows`: declared row count of the right-hand matrix. It must equal
-          `cols`; the current implementation does not validate or otherwise use
-          this argument.
-        - `otherCols`: non-negative column count of the right-hand matrix.
+        - `other`: the right-hand matrix, read through a reference; it may be
+          this matrix itself. Its row count must equal `cols`.
 
-        Returns the address of a newly allocated row-major `I16` buffer, encoded
-        as `I16`, with dimensions `rows` by `otherCols`. The returned buffer is
-        not a `Matrix` object; cast it to `Ptr<I16>` and release it with `Free`
-        when finished.
-
-        Neither dimension compatibility nor buffer bounds are checked.
+        Returns a new `rows` by `other.GetCols()` matrix, moved to the caller,
+        which owns its storage. Dimension compatibility is not checked.
         Allocation sizes, offsets, and index calculations must be representable
         as `I16`. Element products and accumulation use wrapping `I16`
         arithmetic and do not report overflow. The calculation runs in software
         because the DE1 `MMUL` accelerator accepts assembler-known `U8`
         matrices, not this dynamic `I16` layout.
         */
-        [[visible]] I16 MulWith(I16 otherData, I16 otherRows, I16 otherCols) {
-            Ptr<I16> other = Cast<Ptr<I16>>(otherData);
+        [[visible]] Matrix MulWith(Ref<Matrix> other) {
             I16 rC = rows;
-            I16 cC = otherCols;
+            I16 cC = other.cols;
             I16 kMax = cols;
-            I16 totalC = rC * cC;
-            I16 bytesC = totalC * 2;
-            Ptr<I16> result = Cast<Ptr<I16>>(Malloc(bytesC));
+            Matrix product = Init<Matrix>(rC, cC);
+            Ptr<I16> result = product.data;
+            Ptr<I16> right = other.data;
             I16 i = 0;
             while (i < rC) {
                 I16 j = 0;
@@ -212,7 +193,7 @@ module matrix {
                         I16 aVal = data[aIdx];
                         I16 bOff = k * cC;
                         I16 bIdx = bOff + j;
-                        I16 bVal = other[bIdx];
+                        I16 bVal = right[bIdx];
                         I16 prod = aVal * bVal;
                         acc = acc + prod;
                         k = k + 1;
@@ -224,7 +205,7 @@ module matrix {
                 }
                 i = i + 1;
             }
-            ret Cast<I16>(result);
+            ret product;
         }
 
         /*@docs

@@ -9,6 +9,8 @@ from src.codegen.cpu_target import (
     CpuSymbols, RUNTIME_DATA, asm_control_flow,
     bind_inline_asm, code_pointer, strip_source_comments,
 )
+from src.ir.builder import GLOBALS_INIT
+from src.semantic.inheritance import DESTROY_SLOT
 from src.semantic.type_checker import TypeChecker
 from src.optimizer.peephole import peephole_optimize
 from src.errors import CodeGenError
@@ -47,11 +49,26 @@ class AsmEmitter:
             for instrs in func_ir.values()
             for instr in instrs
         ) or runtime_usage["uses_vdispatch"]
+        self._calls_destroy = any(
+            instr.op == IROp.VCALL and instr.imm == DESTROY_SLOT
+            for instrs in func_ir.values()
+            for instr in instrs
+        )
+
+        # An object reaches its vtable only through the header its construction writes.
+        written = {
+            instr.label[len("__vtable_"):]
+            for instrs in func_ir.values()
+            for instr in instrs
+            if instr.op == IROp.LOAD_GLOBAL_ADDR and instr.label and instr.label.startswith("__vtable_")
+        }
+        self._vtables = [name for name in self._tc.vtables if name in written]
 
         self._scan_pools(func_ir)
         self._layout.configure_runtime_usage(
             uses_heap=(runtime_usage["uses_malloc"] or runtime_usage["uses_free"]),
             uses_syscall=runtime_usage["uses_syscall"],
+            vtables=self._vtables,
         )
 
         data_lines = self._layout.build()
@@ -70,7 +87,8 @@ class AsmEmitter:
 
         if vtable_init:
             self._output.extend(vtable_init)
-        self._output.extend(self._build_static_init())
+        if GLOBALS_INIT in func_ir:
+            self._output.append(f"    BL {self.symbols.function(GLOBALS_INIT)}")
 
         # call entry function via BL so that R14 (LR) is set correctly.
         # Without this, R14 = 0 at boot and main's MOV PC, R14 would
@@ -98,16 +116,11 @@ class AsmEmitter:
                 include_vdispatch=runtime_usage["uses_vdispatch"],
                 include_malloc=runtime_usage["uses_malloc"],
                 include_free=runtime_usage["uses_free"],
-                protect_statics=bool(self._tc.static_objects),
             )
         )
-
-        if self._tc.static_objects:
-            self._output.extend([
-                f"{self.symbols.runtime('__static_write_trap')}:",
-                "    MOV R0, =65535",
-                f"    B {self.symbols.end()}",
-            ])
+        if self._uses_trivial_destroy:
+            # The destroy slot of a class whose objects need no destruction.
+            self._output.extend([f"{self.symbols.runtime('__destroy_trivial')}:", "    MOV PC, R14"])
         self._output.append("")
         self._output.append(f"{self.symbols.end()}:")
 
@@ -135,10 +148,7 @@ class AsmEmitter:
         if entry not in func_ir:
             return func_ir
 
-        roots = {entry}
-        roots.update(f"__static_init_{name}" for name in self._tc.static_objects)
-        # Every emitted vtable stores its OnFree pointer.
-        roots.update(vt.on_free.mangled_name for vt in self._tc.vtables.values() if vt.on_free)
+        roots = {entry, GLOBALS_INIT}
 
         reachable: set[str] = set()
         stack = list(roots)
@@ -154,6 +164,12 @@ class AsmEmitter:
                     has_vcall = True
                 if instr.op == IROp.CALL and instr.label in func_ir:
                     stack.append(instr.label)
+                if (instr.op == IROp.LOAD_GLOBAL_ADDR and instr.label
+                        and instr.label.startswith("__vtable_")):
+                    # A written vtable stores the class's destroy routine.
+                    destroy = self._tc.vtables[instr.label[len("__vtable_"):]].destroy
+                    if destroy:
+                        stack.append(destroy.mangled_name)
                 if instr.op == IROp.ASM_INLINE:
                     targets, dynamic, _ = asm_control_flow(instr.asm_lines)
                     for target in tuple(targets):
@@ -222,10 +238,14 @@ class AsmEmitter:
     def _build_vtable_init(self) -> list[str]:
         """Build code to initialize vtable data with method pointers at startup.
 
-        Vtable layout: [class_size (2B)] [OnFree ptr (2B)] [method_0 (2B)] ...
+        Vtable layout: [class_size (2B)] [destroy routine ptr (2B)] [method_0 (2B)] ...
+        A class whose objects need no destruction gets a routine that returns,
+        written only when a destroy slot is ever called.
         """
         lines: list[str] = []
-        for cls_name, vt in self._tc.vtables.items():
+        self._uses_trivial_destroy = False
+        for cls_name in self._vtables:
+            vt = self._tc.vtables[cls_name]
             vtable_label = self.symbols.data(f"__vtable_{cls_name}")
             # use R0 as base addr, R1 as value scratch
             lines.append(f"    MOV R0, ={vtable_label}")
@@ -233,13 +253,16 @@ class AsmEmitter:
             lines.append(f"    MOV R1, V{vt.class_size}")
             lines.append(f"    SAVEM R1, [R0]")
             lines.append(f"    ADD R0, R0, V2")
-            # slot 1: the effective OnFree pointer
-            if vt.on_free is None:
-                raise CodeGenError(f"class '{cls_name}' has no OnFree; it must derive from Storeable")
-            lines.extend(code_pointer("R1", self.symbols.function(vt.on_free.mangled_name)))
-            lines.append(f"    SAVEM R1, [R0]")
+            # slot 1: the destroy routine
+            if vt.destroy is not None:
+                lines.extend(code_pointer("R1", self.symbols.function(vt.destroy.mangled_name)))
+                lines.append(f"    SAVEM R1, [R0]")
+            elif self._calls_destroy:
+                self._uses_trivial_destroy = True
+                lines.extend(code_pointer("R1", self.symbols.runtime("__destroy_trivial")))
+                lines.append(f"    SAVEM R1, [R0]")
             lines.append(f"    ADD R0, R0, V2")
-            if not getattr(self, "_full_vtables", True):
+            if not self._full_vtables:
                 continue
             # method slots
             for entry in vt.entries:
@@ -248,71 +271,6 @@ class AsmEmitter:
                 if entry != vt.entries[-1]:
                     lines.append(f"    ADD R0, R0, V2")
         return lines
-
-    def _build_static_init(self) -> list[str]:
-        """Initialize source objects without allocating, granting only self writes.
-
-        Each ``__static_init_*`` body is the builder's construction path: it
-        writes the vtable, zeroes the fields and runs the OnAlloc chain.
-        """
-        lines: list[str] = []
-        # Initialize ordinary reference globals before invoking constructors.
-        from src.parser.ast_nodes import IdentifierExpr
-        for name, _, initializer in self._tc.globals:
-            if name not in self._tc.static_objects and isinstance(initializer, IdentifierExpr):
-                lines.extend([
-                    f"    MOV R0, ={self.symbols.data(initializer.key)}",
-                    f"    MOV R1, ={self.symbols.data(name)}",
-                    "    SAVEM R0, [R1]",
-                ])
-        for name, declaration in self._tc.static_objects.items():
-            size = self._tc.vtables[declaration.initializer.class_key].class_size
-            lines.extend([
-                f"    MOV R0, ={self.symbols.data(name)}",
-                f"    MOV R1, ={self.symbols.data('__static_region_begin')}",
-                "    SAVEM R0, [R1]",
-                f"    ADD R0, R0, V{size}",
-                f"    MOV R1, ={self.symbols.data('__static_init_end')}",
-                "    SAVEM R0, [R1]",
-                f"    BL {self.symbols.function('__static_init_' + name)}",
-                "    MOV R0, V0",
-                f"    MOV R1, ={self.symbols.data('__static_region_begin')}",
-                "    SAVEM R0, [R1]",
-                f"    MOV R1, ={self.symbols.data('__static_init_end')}",
-                "    SAVEM R0, [R1]",
-            ])
-        return lines
-
-    def _guard_static_store(self, lines: list[str], source: str, address: str, size: int) -> None:
-        if not self._tc.static_objects:
-            return
-        first, second = [reg for reg in ("R9", "R8", "R7", "R6")
-                         if reg not in {source, address}][:2]
-        allowed = self.symbols.local("static_store", self._next_uid())
-        trap = self.symbols.runtime("__static_write_trap")
-        lines.extend([
-            f"    PUSH {first}", f"    PUSH {second}",
-            f"    MOV {first}, ={self.symbols.data('__static_region_begin')}",
-        ])
-        if size == 2:
-            lines.append(f"    SUB {first}, {first}, V1")
-        lines.extend([
-            f"    CMP {address}, {first}", f"    BCC {allowed}",
-            f"    MOV {first}, ={self.symbols.data('__static_region_end')}",
-            f"    CMP {address}, {first}", f"    BCS {allowed}",
-            f"    MOV {first}, ={self.symbols.data('__static_region_begin')}",
-            f"    MOVM {second}, [{first}]",
-            f"    CMP {second}, V0", f"    BEQ {trap}",
-            f"    CMP {address}, {second}", f"    BCC {trap}",
-            f"    MOV {first}, ={self.symbols.data('__static_init_end')}",
-            f"    MOVM {second}, [{first}]",
-        ])
-        if size == 2:
-            lines.append(f"    SUB {second}, {second}, V1")
-        lines.extend([
-            f"    CMP {address}, {second}", f"    BCS {trap}",
-            f"{allowed}:", f"    POP {second}", f"    POP {first}",
-        ])
 
     def _emit_function(self, name: str, instrs: list[IRInstr]) -> None:
         """Emit a labelled function (label + body)."""
@@ -331,7 +289,14 @@ class AsmEmitter:
             for i in instrs
         )
         uses_stack_args = self._uses_stack_args(instrs)
-        frame_is_leaf = is_leaf and not uses_stack_args
+        # Each FRAME_ADDR owns a slot below the spill area; its offset is where the slot ends.
+        self._frame_slots: dict[int, int] = {}
+        frame_size = 0
+        for instr in instrs:
+            if instr.op == IROp.FRAME_ADDR:
+                frame_size += int(instr.imm) + int(instr.imm) % 2
+                self._frame_slots[id(instr)] = frame_size
+        frame_is_leaf = is_leaf and not uses_stack_args and frame_size == 0
 
         # register allocation (pass is_leaf so allocator can prefer caller-saved)
         allocator = RegisterAllocator()
@@ -343,7 +308,7 @@ class AsmEmitter:
         # prologue
         prologue = emit_prologue(
             allocator.callee_saved_used,
-            allocator.spill_size,
+            allocator.spill_size + frame_size,
             frame_is_leaf,
         )
         self._output.extend(prologue)
@@ -630,6 +595,14 @@ class AsmEmitter:
                 lines.append(f"    MOV {d}, {s}")
             store(instr.dest, d)
 
+        elif op == IROp.FRAME_ADDR:
+            d = dreg(instr.dest)
+            offset = (len(allocator.callee_saved_used) * 2 + allocator.spill_size
+                      + self._frame_slots[id(instr)])
+            lines.append(f"    MOV {d}, R11")
+            lines.append(f"    SUB {d}, {d}, V{offset}")
+            store(instr.dest, d)
+
         elif op == IROp.LOAD_GLOBAL_ADDR:
             d = dreg(instr.dest)
             lines.append(f"    MOV {d}, ={self.symbols.data(instr.label)}")
@@ -652,13 +625,11 @@ class AsmEmitter:
         elif op == IROp.STORE_8:
             s = reg(instr.src1)
             addr = reg(instr.src2, "R10")
-            self._guard_static_store(lines, s, addr, 1)
             lines.append(f"    SAVE {s}, [{addr}]")
 
         elif op == IROp.STORE_16:
             s = reg(instr.src1)
             addr = reg(instr.src2, "R10")
-            self._guard_static_store(lines, s, addr, 2)
             lines.append(f"    SAVEM {s}, [{addr}]")
 
         elif op == IROp.SIGN_EXTEND_8:
@@ -888,7 +859,7 @@ class AsmEmitter:
             # when 2+ PARAM instructions have shuffled arguments into
             # R1/R2/R3 after the obj->R0 move.
             slot = instr.imm if instr.imm is not None else 0
-            # vtable offset: 2 (size) + 2 (OnFree) + slot * 2; ONFREE_SLOT (-1) reads offset 2
+            # vtable offset: 2 (size) + 2 (destroy) + slot * 2; DESTROY_SLOT (-1) reads offset 2
             offset = 4 + int(slot) * 2
             lines.append(f"    MOVM R12, [R0]")
             if offset > 0:
@@ -913,7 +884,7 @@ class AsmEmitter:
             s = reg(instr.src1)
             if s != "R0":
                 lines.append(f"    MOV R0, {s}")
-            lines.append(f"    MOV R1, V1")
+            lines.append(f"    MOV R1, V{instr.imm if instr.imm is not None else 1}")
             lines.append(f"    BL {self.symbols.runtime('__syscall')}")
 
         elif op == IROp.ASM_INLINE:

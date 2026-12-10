@@ -298,6 +298,10 @@ class Lexer:
             self._advance(); self._advance()
             self._emit(TokenKind.DOUBLE_COLON, "::", loc)
             return
+        if ch == "." and self._peek(1) == "." and self._peek(2) == ".":
+            self._advance(); self._advance(); self._advance()
+            self._emit(TokenKind.ELLIPSIS, "...", loc)
+            return
 
         # single-char tokens
         single: dict[str, TokenKind] = {

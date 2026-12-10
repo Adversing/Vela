@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from src.lexer.lexer import Lexer
+from src.errors import SemanticError
 from src.main import compile_source
 from src.parser.ast_nodes import ClassDecl
 from src.parser.parser import Parser
@@ -34,7 +35,7 @@ def _app(body: str) -> str:
 def test_free_runs_child_then_parent_onfree():
     assert _r0(_app(LOGGED + """
     I16 main() {
-        Derived x = Init<Derived>();
+        Ptr<Derived> x = Init<Ptr<Derived>>();
         Free(x);
         ret log;
     }
@@ -44,7 +45,7 @@ def test_free_runs_child_then_parent_onfree():
 def test_free_uses_dynamic_onfree_from_vtable():
     assert _r0(_app(LOGGED + """
     I16 main() {
-        Base x = Cast<Base>(Init<Derived>());
+        Ptr<Base> x = Init<Ptr<Derived>>();
         Free(x);
         ret log;
     }
@@ -58,7 +59,7 @@ def test_three_level_chain_runs_most_derived_first():
     class B : A { OnFree { log = log * 10 + 2; } }
     class C : B { OnFree { log = log * 10 + 3; } }
     I16 main() {
-        C c = Init<C>();
+        Ptr<C> c = Init<Ptr<C>>();
         Free(c);
         ret log;
     }
@@ -81,7 +82,7 @@ def test_early_return_still_runs_parent_onfree(flag, expected):
         }}
     }}
     I16 main() {{
-        B b = Init<B>();
+        Ptr<B> b = Init<Ptr<B>>();
         Free(b);
         ret log;
     }}
@@ -95,7 +96,7 @@ def test_empty_onfree_in_the_middle_keeps_the_chain():
     class B : A { OnFree {} }
     class C : B { OnFree { log = log * 10 + 3; } }
     I16 main() {
-        C c = Init<C>();
+        Ptr<C> c = Init<Ptr<C>>();
         Free(c);
         ret log;
     }
@@ -108,47 +109,72 @@ def test_free_releases_memory_for_every_onfree_shape(on_free):
     I16 log = 0;
     class Cell {{ I16 v; {on_free} }}
     I16 main() {{
-        Cell first = Init<Cell>();
-        I16 before = first.Pointer();
+        Ptr<Cell> first = Init<Ptr<Cell>>();
+        I16 before = Cast<I16>(first);
         Free(first);
-        Cell second = Init<Cell>();
-        I16 after = second.Pointer();
+        Ptr<Cell> second = Init<Ptr<Cell>>();
+        I16 after = Cast<I16>(second);
         Free(second);
         ret before - after;
     }}
     """)) == 0
 
 
-def test_free_of_null_and_static_objects_does_nothing():
+def test_free_of_null_does_nothing():
     assert _r0(_app(LOGGED + """
     I16 main() {
-        Derived none = null;
+        Ptr<Derived> none = null;
         Free(none);
-        Free(true);
-        Bool other = false;
-        Free(other);
-        if (true == other) { ret 99; }
+        Ptr<Base> base = none;
+        Free(base);
         ret log;
     }
     """)) == 0
 
 
+def test_object_values_are_destroyed_at_scope_end_not_freed():
+    source = _app(LOGGED + """
+    I16 main() {
+        Derived local = Init<Derived>();
+        Free(local);
+        ret log;
+    }
+    """)
+    with pytest.raises(SemanticError) as error:
+        compile_source(source, "free_chain.vl", project_root=ROOT)
+    assert error.value.message == (
+        "Free releases heap memory through a pointer; 'local' is destroyed at the end of its scope")
+    assert error.value.location.line == source.splitlines().index("        Free(local);") + 1
+    assert _r0(_app(LOGGED + """
+    I16 Scoped() {
+        Derived local = Init<Derived>();
+        ret log;
+    }
+    I16 main() {
+        I16 during = Scoped();
+        ret during * 100 + log;
+    }
+    """)) == 11
+
+
 def test_free_of_raw_pointer_skips_onfree():
     assert _r0(_app(LOGGED + """
     I16 main() {
-        Derived x = Init<Derived>();
-        Ptr<U0> raw = Cast<Ptr<U0>>(x);
+        Ptr<Derived> x = Init<Ptr<Derived>>();
+        Ptr<U0> raw = x;
         Free(raw);
-        Ptr<I16> words = Cast<Ptr<I16>>(Malloc(4));
+        Ptr<Derived> kept = Init<Ptr<Derived>>();
+        Free<U0>(kept);
+        Ptr<I16> words = Malloc(4);
         Free(words);
         ret log;
     }
     """)) == 0
 
 
-def test_storeable_onfree_does_not_deallocate():
+def test_storeable_declares_no_onfree():
     path = ROOT / "stdlib/core/storeable.vl"
     tokens = Lexer(path.read_text(encoding="utf-8"), str(path)).tokenize()
     module = Parser(tokens, str(path)).parse().modules[0]
     storeable = next(node for node in module.body if isinstance(node, ClassDecl))
-    assert storeable.on_free is not None and storeable.on_free.body == []
+    assert storeable.on_free is None

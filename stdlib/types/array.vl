@@ -1,47 +1,50 @@
 /*@docs
 # Array module
 
-Provides `Array`, a fixed-capacity, heap-backed mutable sequence of `I16`
-values.
+Provides `Array<T>`, a fixed-capacity, heap-backed mutable sequence of `T`
+values, and the `I16` aggregates `Sum`, `Min` and `Max`.
 
-`Array` belongs to the prelude: every module uses it without an import.
+Import it with `import stdlib::types::array::{Array};`.
 */
 module array {
-    import stdlib::types::{bool};
-
     /*@docs
     # Array
 
-    Owns a contiguous buffer of `I16` elements. The capacity is fixed when the
-    object is created; `length` tracks the active prefix of that buffer.
+    Owns a contiguous buffer of `T` elements. The capacity is fixed when the
+    object is created; `length` tracks the active prefix of that buffer. `T`
+    can be any type argument: a primitive, a pointer, or a class whose objects
+    are stored inline, `SizeOf<T>()` bytes apart.
 
     `Array` does not grow automatically. Operations documented as unchecked
     require the caller to satisfy their index, capacity, or non-empty
-    preconditions. Release an instance with `Free` when it is no longer needed.
+    preconditions. An `Array` releases its buffer when it is destroyed, at the
+    end of its variable's scope, so it is not copyable: share it with
+    `Reference()` or `Pointer()`. The buffer is released with `Free<U0>`, so
+    elements are not destroyed: store objects that need destruction through
+    `Ptr`, as in `Array<Ptr<Res>>`.
 
     ```vela
     module example {
-        import stdlib::types::{array};
+        import stdlib::types::array::{Array, Sum};
 
         I16 main() {
-            Array values = Init<Array>(cap: 4);
+            Array<I16> values = Init<Array<I16>>(cap: 4);
             values.Push(11);
             values.Push(22);
-            I16 total = values.Sum();
-            Free(values);
-            ret total;
+            values.Set(0, 33);
+            ret Sum(values.Reference());
         }
     }
     ```
     */
-    [[visible]] class Array {
+    [[visible]] class Array<T> {
         /*@docs
         Pointer to the owned backing storage allocated by `OnAlloc`.
 
         This is an implementation field; element access should normally use the
         collection methods.
         */
-        Ptr<I16> data;
+        Ptr<T> data;
 
         /*@docs
         Number of elements in the active prefix of the array.
@@ -52,7 +55,7 @@ module array {
         [[get, visible]] I16 length;
 
         /*@docs
-        Maximum number of `I16` elements the backing storage can hold.
+        Maximum number of `T` elements the backing storage can hold.
 
         The value is established by `OnAlloc` and does not change afterward.
         */
@@ -62,14 +65,13 @@ module array {
         Creates an empty array with storage for `cap` elements.
 
         - `cap`: maximum number of elements. It must be non-negative, and the
-          byte count `cap * 2` must be representable as `I16`.
+          byte count `cap * SizeOf<T>()` must be representable as `I16`.
 
         The new array has length `0`. The allocated element slots are not
         initialized by this method.
         */
         OnAlloc(I16 cap) {
-            I16 bytes = cap * 2;
-            data = Cast<Ptr<I16>>(Malloc(bytes));
+            data = Malloc(cap * SizeOf<T>());
             length = 0;
             capacity = cap;
         }
@@ -77,22 +79,35 @@ module array {
         /*@docs
         Releases the backing storage owned by the array.
 
-        `Free(arrayValue)` invokes this lifecycle method before releasing the
-        object itself.
+        Runs when the array is destroyed; the elements themselves are not
+        destroyed. An array in its zero state owns no storage.
         */
         OnFree {
-            Free(data);
+            Free<U0>(data);
         }
 
         /*@docs
-        Returns the active element at `index`.
+        Returns a copy of the active element at `index`.
 
         - `index`: zero-based position; it must satisfy `0 <= index < length`.
 
         This method performs no bounds check.
         */
-        [[visible]] I16 Get(I16 index) {
+        [[visible]] T Get(I16 index) {
             ret data[index];
+        }
+
+        /*@docs
+        Returns a pointer to the element at `index`, to change it in place.
+
+        - `index`: zero-based position; it must satisfy `0 <= index < length`.
+
+        Assigning through the pointer changes the stored element: write
+        `values.At(0).x = 9;` for objects and `*values.At(0) = 9;` for
+        primitives. This method performs no bounds check.
+        */
+        [[visible]] Ptr<T> At(I16 index) {
+            ret Cast<Ptr<T>>(Cast<I16>(data) + index * SizeOf<T>());
         }
 
         /*@docs
@@ -110,42 +125,39 @@ module array {
         }
 
         /*@docs
-        Replaces the active element at `index` with `value`.
+        Replaces the active element at `index` with a copy of `value`.
 
         - `index`: zero-based position; it must satisfy `0 <= index < length`.
-        - `value`: replacement `I16` value.
+        - `value`: replacement `T` value.
 
         The array length is unchanged. This method performs no bounds check.
         */
-        [[visible]] U0 Set(I16 index, I16 value) {
+        [[visible]] U0 Set(I16 index, T value) {
             data[index] = value;
         }
 
         /*@docs
-        Appends `value` and increases the array length by one.
+        Appends a copy of `value` and increases the array length by one.
 
-        - `value`: `I16` value to append.
+        - `value`: the `T` value to append.
 
         The caller must ensure `length < capacity`; this method does not check
         for available capacity. Use `TryPush` when the array may be full.
         */
-        [[visible]] U0 Push(I16 value) {
+        [[visible]] U0 Push(T value) {
             data[length] = value;
             length = length + 1;
         }
 
         /*@docs
-        Attempts to append `value` without exceeding the array capacity.
+        Attempts to append a copy of `value` without exceeding the capacity.
 
-        - `value`: `I16` value to append.
+        - `value`: the `T` value to append.
 
-        Returns a shared static `Bool` with payload `1` after appending the
-        value, or payload `0` when `length >= capacity`. A failed attempt leaves
-        the array unchanged.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` after appending the value, or `false` when
+        `length >= capacity`. A failed attempt leaves the array unchanged.
         */
-        [[visible]] Bool TryPush(I16 value) {
+        [[visible]] B8 TryPush(T value) {
             if (length >= capacity) {
                 ret false;
             }
@@ -161,24 +173,21 @@ module array {
         check `length` before decrementing it. Use `TryPop` when emptiness is
         possible.
         */
-        [[visible]] I16 Pop() {
+        [[visible]] T Pop() {
             length = length - 1;
             ret data[length];
         }
 
         /*@docs
-        Attempts to remove the last active element and write it to `dest[0]`.
+        Attempts to remove the last active element and copy it to `dest[0]`.
 
-        - `dest`: destination with space for one `I16` when the array is
+        - `dest`: destination with space for one `T` when the array is
           non-empty.
 
-        Returns the shared static `Bool` object `true` after removing and writing
-        an element. For an empty array, returns `false` without accessing `dest`
-        or changing the array.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` after removing and writing an element. For an empty
+        array, returns `false` without accessing `dest` or changing the array.
         */
-        [[visible]] Bool TryPop(Ptr<I16> dest) {
+        [[visible]] B8 TryPop(Ptr<T> dest) {
             if (length == 0) {
                 ret false;
             }
@@ -188,67 +197,51 @@ module array {
         }
 
         /*@docs
-        Returns a shared static `Bool` with payload `1` when `length == 0`,
-        or payload `0` otherwise.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` when `length == 0`, otherwise `false`.
         */
-        [[visible]] Bool IsEmpty() {
-            if (length == 0) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 IsEmpty() {
+            ret length == 0;
         }
 
         /*@docs
-        Returns a shared static `Bool` with payload `1` when
-        `length >= capacity`, or payload `0` otherwise.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` when `length >= capacity`, otherwise `false`.
         */
-        [[visible]] Bool IsFull() {
-            if (length >= capacity) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 IsFull() {
+            ret length >= capacity;
         }
 
         /*@docs
-        Returns the first active element.
+        Returns a copy of the first active element.
 
         The caller must ensure the array is not empty. This method performs no
         emptiness check.
         */
-        [[visible]] I16 First() {
+        [[visible]] T First() {
             ret data[0];
         }
 
         /*@docs
-        Returns the last active element.
+        Returns a copy of the last active element.
 
         The caller must ensure the array is not empty. This method performs no
         emptiness check.
         */
-        [[visible]] I16 Last() {
-            I16 idx = length - 1;
-            ret data[idx];
+        [[visible]] T Last() {
+            ret data[length - 1];
         }
 
         /*@docs
         Tests whether `value` occurs in the active prefix.
 
-        - `value`: `I16` value to search for.
+        - `value`: the `T` value to search for, compared with `==`; objects
+          compare field by field.
 
-        Returns a shared static `Bool` with payload `1` when a matching
-        element exists, or payload `0` otherwise.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` when a matching element exists, otherwise `false`.
         */
-        [[visible]] Bool Contains(I16 value) {
+        [[visible]] B8 Contains(T value) {
             I16 i = 0;
             while (i < length) {
-                I16 elem = data[i];
-                if (elem == value) {
+                if (data[i] == value) {
                     ret true;
                 }
                 i = i + 1;
@@ -259,16 +252,15 @@ module array {
         /*@docs
         Counts occurrences of `value` in the active prefix.
 
-        - `value`: `I16` value to count.
+        - `value`: the `T` value to count, compared with `==`.
 
         Returns the number of matching elements, or `0` when none match.
         */
-        [[visible]] I16 Count(I16 value) {
+        [[visible]] I16 Count(T value) {
             I16 total = 0;
             I16 i = 0;
             while (i < length) {
-                I16 elem = data[i];
-                if (elem == value) {
+                if (data[i] == value) {
                     total = total + 1;
                 }
                 i = i + 1;
@@ -279,54 +271,48 @@ module array {
         /*@docs
         Finds the first occurrence of `value` in the active prefix.
 
-        - `value`: `I16` value to locate.
+        - `value`: the `T` value to locate, compared with `==`.
 
         Returns its zero-based index, or `-1` when the value is absent.
         */
-        [[visible]] I16 IndexOf(I16 value) {
+        [[visible]] I16 IndexOf(T value) {
             I16 i = 0;
             while (i < length) {
-                I16 elem = data[i];
-                if (elem == value) {
+                if (data[i] == value) {
                     ret i;
                 }
                 i = i + 1;
             }
-            I16 neg = 0 - 1;
-            ret neg;
+            ret -1;
         }
 
         /*@docs
         Finds the last occurrence of `value` in the active prefix.
 
-        - `value`: `I16` value to locate.
+        - `value`: the `T` value to locate, compared with `==`.
 
         Returns its zero-based index, or `-1` when the value is absent or the
         array is empty.
         */
-        [[visible]] I16 LastIndexOf(I16 value) {
-            if (length == 0) {
-                ret 0 - 1;
-            }
+        [[visible]] I16 LastIndexOf(T value) {
             I16 i = length - 1;
             while (i >= 0) {
-                I16 elem = data[i];
-                if (elem == value) {
+                if (data[i] == value) {
                     ret i;
                 }
                 i = i - 1;
             }
-            ret 0 - 1;
+            ret -1;
         }
 
         /*@docs
-        Writes `value` into every slot and makes the array full.
+        Writes a copy of `value` into every slot and makes the array full.
 
-        - `value`: `I16` value assigned to all `capacity` elements.
+        - `value`: the `T` value assigned to all `capacity` elements.
 
         After the call, `length == capacity`.
         */
-        [[visible]] U0 Fill(I16 value) {
+        [[visible]] U0 Fill(T value) {
             I16 i = 0;
             while (i < capacity) {
                 data[i] = value;
@@ -353,9 +339,9 @@ module array {
         This method performs no bounds checks.
         */
         [[visible]] U0 Swap(I16 a, I16 b) {
-            I16 tmp = data[a];
+            T held = data[a];
             data[a] = data[b];
-            data[b] = tmp;
+            data[b] = held;
         }
 
         /*@docs
@@ -367,41 +353,29 @@ module array {
             I16 left = 0;
             I16 right = length - 1;
             while (left < right) {
-                I16 tmp = data[left];
-                data[left] = data[right];
-                data[right] = tmp;
+                self.Swap(left, right);
                 left = left + 1;
                 right = right - 1;
             }
         }
 
         /*@docs
-        Inserts `value` at `index` and shifts later active elements right.
+        Inserts a copy of `value` at `index` and shifts later elements right.
 
         - `index`: insertion position in the inclusive range `0..length`.
-        - `value`: `I16` value to insert.
+        - `value`: the `T` value to insert.
 
-        Returns the shared static `Bool` object `true` on success. Returns
-        `false` without changing the array when `index` is outside `0..length`
-        or no capacity remains.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` on success. Returns `false` without changing the array
+        when `index` is outside `0..length` or no capacity remains.
         */
-        [[visible]] Bool Insert(I16 index, I16 value) {
-            if (index < 0) {
-                ret false;
-            }
-            if (index > length) {
-                ret false;
-            }
-            if (length >= capacity) {
+        [[visible]] B8 Insert(I16 index, T value) {
+            if (index < 0 || index > length || length >= capacity) {
                 ret false;
             }
             I16 i = length;
             while (i > index) {
-                I16 prev = i - 1;
-                data[i] = data[prev];
-                i = prev;
+                data[i] = data[i - 1];
+                i = i - 1;
             }
             data[index] = value;
             length = length + 1;
@@ -413,86 +387,87 @@ module array {
 
         - `index`: zero-based position to remove.
 
-        Returns the shared static `Bool` object `true` on success. Returns
-        `false` without changing the array when `index < 0` or `index >= length`.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` on success. Returns `false` without changing the array
+        when `index < 0` or `index >= length`.
         */
-        [[visible]] Bool RemoveAt(I16 index) {
-            if (index < 0) {
-                ret false;
-            }
-            if (index >= length) {
+        [[visible]] B8 RemoveAt(I16 index) {
+            if (index < 0 || index >= length) {
                 ret false;
             }
             I16 i = index;
             I16 last = length - 1;
             while (i < last) {
-                I16 next = i + 1;
-                data[i] = data[next];
-                i = next;
+                data[i] = data[i + 1];
+                i = i + 1;
             }
             length = last;
             ret true;
         }
+    }
 
-        /*@docs
-        Returns the smallest element in the active prefix.
+    /*@docs
+    Returns the smallest element in the active prefix of `values`.
 
-        Returns `0` when the array is empty.
-        */
-        [[visible]] I16 Min() {
-            if (length == 0) {
-                ret 0;
-            }
-            I16 result = data[0];
-            I16 i = 1;
-            while (i < length) {
-                I16 elem = data[i];
-                if (elem < result) {
-                    result = elem;
-                }
-                i = i + 1;
-            }
-            ret result;
+    - `values`: the array to read; it is neither copied nor changed.
+
+    Returns `0` when the array is empty.
+    */
+    [[visible]] I16 Min(Ref<Array<I16>> values) {
+        I16 count = values.GetLength();
+        if (count == 0) {
+            ret 0;
         }
-
-        /*@docs
-        Returns the largest element in the active prefix.
-
-        Returns `0` when the array is empty.
-        */
-        [[visible]] I16 Max() {
-            if (length == 0) {
-                ret 0;
+        I16 result = values.Get(0);
+        I16 i = 1;
+        while (i < count) {
+            I16 elem = values.Get(i);
+            if (elem < result) {
+                result = elem;
             }
-            I16 result = data[0];
-            I16 i = 1;
-            while (i < length) {
-                I16 elem = data[i];
-                if (elem > result) {
-                    result = elem;
-                }
-                i = i + 1;
-            }
-            ret result;
+            i = i + 1;
         }
+        ret result;
+    }
 
-        /*@docs
-        Returns the `I16` sum of every element in the active prefix.
+    /*@docs
+    Returns the largest element in the active prefix of `values`.
 
-        Returns `0` when the array is empty. Accumulation uses an `I16`
-        accumulator rather than a wider intermediate type.
-        */
-        [[visible]] I16 Sum() {
-            I16 total = 0;
-            I16 i = 0;
-            while (i < length) {
-                I16 elem = data[i];
-                total = total + elem;
-                i = i + 1;
-            }
-            ret total;
+    - `values`: the array to read; it is neither copied nor changed.
+
+    Returns `0` when the array is empty.
+    */
+    [[visible]] I16 Max(Ref<Array<I16>> values) {
+        I16 count = values.GetLength();
+        if (count == 0) {
+            ret 0;
         }
+        I16 result = values.Get(0);
+        I16 i = 1;
+        while (i < count) {
+            I16 elem = values.Get(i);
+            if (elem > result) {
+                result = elem;
+            }
+            i = i + 1;
+        }
+        ret result;
+    }
+
+    /*@docs
+    Returns the `I16` sum of every element in the active prefix of `values`.
+
+    - `values`: the array to read; it is neither copied nor changed.
+
+    Returns `0` when the array is empty. Accumulation uses an `I16`
+    accumulator rather than a wider intermediate type.
+    */
+    [[visible]] I16 Sum(Ref<Array<I16>> values) {
+        I16 total = 0;
+        I16 i = 0;
+        while (i < values.GetLength()) {
+            total = total + values.Get(i);
+            i = i + 1;
+        }
+        ret total;
     }
 }

@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field, replace
 
+from src.codegen.cpu_target import asm_is_linear
 from src.ir.instructions import IROp, IRInstr
 from src.semantic.inheritance import VtableInfo
 
@@ -54,9 +55,9 @@ def devirtualize(
     """
     if not any(instr.op == IROp.VCALL for instr in instrs):
         return instrs
-    # Inline ASM has opaque control flow as well as memory/register effects;
-    # an instruction-only CFG cannot prove which source-level blocks it enters.
-    if any(instr.op == IROp.ASM_INLINE for instr in instrs):
+    # Inline ASM with labels or jumps has opaque control flow; an instruction-only
+    # CFG cannot prove which source-level blocks it enters.
+    if any(instr.op == IROp.ASM_INLINE and not asm_is_linear(instr.asm_lines) for instr in instrs):
         return instrs
 
     blocks, successors, predecessors = _control_flow(instrs)
@@ -174,7 +175,8 @@ def _advance(facts: _Facts, instr: IRInstr, index: int) -> None:
     allocation_size = facts.constants.get(facts.parameters.get(0))
     facts.discard(instr.dest)
 
-    if instr.op in {IROp.CALL, IROp.VCALL, IROp.PRINT_SYSCALL}:
+    # A straight-line ASM block is opaque like a call: it may write any memory and register.
+    if instr.op in {IROp.CALL, IROp.VCALL, IROp.PRINT_SYSCALL, IROp.ASM_INLINE}:
         # A callee can mutate a vtable through passed or previously escaped raw
         # pointers. A method/constructor name is not an effect or purity proof.
         if not (instr.op == IROp.CALL and instr.label == "__malloc"):

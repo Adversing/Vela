@@ -37,7 +37,7 @@ _BORROWED_CHOOSER = """
 I16 choose(I16 flag, Ptr<Box> borrowed, I16 depth) {
     if (depth > 0) { ret choose(flag, borrowed, depth - 1); }
     Ptr<Box> selected = borrowed;
-    if (flag != 0) { selected = Init<Box>(v: 37); }
+    if (flag != 0) { selected = Init<Ptr<Box>>(v: 37); }
     ret selected.value;
 }
 """
@@ -46,7 +46,7 @@ RTL_CASES = [
     (
         "field_pointer_escapes_to_recursive_call",
         _box_program(
-            "Ptr<Box> b = Init<Box>(v: 37); "
+            "Ptr<Box> b = Init<Ptr<Box>>(v: 37); "
             "Ptr<I16> fp = b.ValuePtr(); ret Read(fp, 1);",
             "I16 Read(Ptr<I16> p, I16 depth) { "
             "if (depth > 0) { ret Read(p, depth - 1); } ret *p; }",
@@ -56,7 +56,7 @@ RTL_CASES = [
     (
         "field_pointer_alias_read",
         _box_program(
-            "Ptr<Box> b = Init<Box>(v: 37); "
+            "Ptr<Box> b = Init<Ptr<Box>>(v: 37); "
             "Ptr<I16> fp = b.ValuePtr(); ret *fp;"
         ),
         37,
@@ -64,7 +64,7 @@ RTL_CASES = [
     (
         "field_pointer_alias_write",
         _box_program(
-            "Ptr<Box> b = Init<Box>(v: 37); "
+            "Ptr<Box> b = Init<Ptr<Box>>(v: 37); "
             "Ptr<I16> fp = b.ValuePtr(); *fp = 19; ret b.value;"
         ),
         19,
@@ -72,7 +72,7 @@ RTL_CASES = [
     (
         "borrowed_object_join_false",
         _box_program(
-            "Ptr<Box> b = Init<Box>(v: 11); ret choose(0, b, 1);",
+            "Ptr<Box> b = Init<Ptr<Box>>(v: 11); ret choose(0, b, 1);",
             _BORROWED_CHOOSER,
         ),
         11,
@@ -80,7 +80,7 @@ RTL_CASES = [
     (
         "borrowed_object_join_true",
         _box_program(
-            "Ptr<Box> b = Init<Box>(v: 11); ret choose(1, b, 1);",
+            "Ptr<Box> b = Init<Ptr<Box>>(v: 11); ret choose(1, b, 1);",
             _BORROWED_CHOOSER,
         ),
         37,
@@ -92,7 +92,7 @@ RTL_CASES = [
             I16 i = 0;
             I16 result = 99;
             while (i < 2) {
-                Ptr<Box> current = Init<Box>(v: i);
+                Ptr<Box> current = Init<Ptr<Box>>(v: i);
                 if (i == 0) { previous = current; }
                 else { result = previous.value; }
                 i++;
@@ -106,13 +106,13 @@ RTL_CASES = [
         "module test { class Box { [[visible]] I16 value; "
         "OnAlloc(I16 v) { value = v; "
         + "value = value + 1; " * 20
-        + "} } I16 main() { Ptr<Box> b = Init<Box>(v: 17); ret b.value; } }",
+        + "} } I16 main() { Ptr<Box> b = Init<Ptr<Box>>(v: 17); ret b.value; } }",
         37,
     ),
     (
         "byte_alias_preserves_other_word_byte",
         _box_program(
-            "Ptr<Box> b = Init<Box>(v: 4660); "
+            "Ptr<Box> b = Init<Ptr<Box>>(v: 4660); "
             "Ptr<U8> first = Cast<Ptr<U8>>(b.ValuePtr()); "
             "*first = 255; ret b.value;"
         ),
@@ -130,7 +130,7 @@ RTL_CASES = [
                 Ptr<I16> YPtr() { ret &y; }
             }
             I16 main() {
-                Ptr<Box> b = Init<Box>();
+                Ptr<Box> b = Init<Ptr<Box>>();
                 Ptr<I16> p = b.XPtr();
                 if (flag != 0) { p = b.YPtr(); }
                 ret *p;
@@ -142,7 +142,7 @@ RTL_CASES = [
     (
         "borrowed_field_address_join",
         _box_program(
-            "Ptr<Box> b = Init<Box>(v: 37); Ptr<I16> p = &other; "
+            "Ptr<Box> b = Init<Ptr<Box>>(v: 37); Ptr<I16> p = &other; "
             "if (flag != 0) { p = b.ValuePtr(); } ret *p;",
             "I16 flag = 0; I16 other = 11;",
         ),
@@ -150,13 +150,13 @@ RTL_CASES = [
     ),
     (
         "object_self_assignment",
-        _box_program("Ptr<Box> b = Init<Box>(v: 37); b = b; ret b.value;"),
+        _box_program("Ptr<Box> b = Init<Ptr<Box>>(v: 37); b = b; ret b.value;"),
         37,
     ),
     (
         "field_address_self_assignment",
         _box_program(
-            "Ptr<Box> b = Init<Box>(v: 37); "
+            "Ptr<Box> b = Init<Ptr<Box>>(v: 37); "
             "Ptr<I16> p = b.ValuePtr(); p = p; ret *p;"
         ),
         37,
@@ -194,10 +194,10 @@ def test_devirtualization_keeps_distinct_receiver_types_at_join(
         class Child : Base {{ I16 Value() {{ ret 37; }} }}
         I16 choose(I16 flag, I16 depth) {{
             if (depth > 0) {{ ret choose(flag, depth - 1); }}
-            Base base = Init<Base>();
-            Child child = Init<Child>();
+            Ptr<Base> base = Init<Ptr<Base>>();
+            Ptr<Child> child = Init<Ptr<Child>>();
             Ptr<Base> selected = base;
-            if (flag != 0) {{ selected = Cast<Ptr<Base>>(child); }}
+            if (flag != 0) {{ selected = child; }}
             I16 result = selected.Value();
             Free(child);
             Free(base);
@@ -224,13 +224,13 @@ def test_devirtualization_keeps_distinct_receiver_types_at_join(
         "loop_carried_receiver_changes_class",
         """
         I16 main() {
-            Base base = Init<Base>();
-            Child child = Init<Child>();
+            Ptr<Base> base = Init<Ptr<Base>>();
+            Ptr<Child> child = Init<Ptr<Child>>();
             Ptr<Base> receiver = base;
             I16 total = 0; I16 i = 0;
             while (i < 2) {
                 total += receiver.Value();
-                receiver = Cast<Ptr<Base>>(child);
+                receiver = child;
                 i++;
             }
             Free(child); Free(base);
@@ -249,8 +249,8 @@ def test_devirtualization_keeps_distinct_receiver_types_at_join(
             }
         }
         I16 main() {
-            Base base = Init<Base>();
-            Child child = Init<Child>();
+            Ptr<Base> base = Init<Ptr<Base>>();
+            Ptr<Child> child = Init<Ptr<Child>>();
             setTable(base, child);
             I16 result = base.Value();
             Free(base); Free(child);

@@ -1,31 +1,29 @@
 /*@docs
-Provides the boxed binary16 floating-point type `Float`.
+Provides `Float`, the box class of the binary16 floating-point type `F16`.
 
-`Float` belongs to the prelude: every module uses it without an import.
+Import it with `import stdlib::types::float::{Float};`.
 */
 module float {
-    import stdlib::types::{bool};
-
     /*@docs
     Wraps one `F16` value and provides non-mutating arithmetic, comparison, and
     range helpers.
 
     Operations use the target CPU's binary16 behavior, including rounding and
     its handling of zero, infinities, NaNs, overflow, and underflow.
-    Predicate methods return shared static `Bool` objects. Results live for the
-    program lifetime; no allocation or `Free` is required.
+    Predicate methods return `B8`. An `F16` converts to a `Float` wherever an
+    object is initialized, assigned, passed or returned.
 
     ```vela
     module app {
-        import stdlib::types::{float, bool};
+        import stdlib::types::float::{Float};
 
         I16 main() {
-            Float number = Init<Float>(val: 3.5);
+            Float number = 3.5;
             F16 limited = number.Clamp(0.0, 2.0);
-            Bool aboveLimit = number.GreaterThan(limited);
-            I16 result = aboveLimit.ToInt();
-            Free(number);
-            ret result;
+            if (number.GreaterThan(limited)) {
+                ret 1;
+            }
+            ret 0;
         }
     }
     ```
@@ -50,48 +48,36 @@ module float {
         }
 
         /*@docs
-        Returns a shared static `Bool` that is true when `value > 0.0`,
-        otherwise false.
+        Returns `true` when `value > 0.0`,
+        otherwise `false`.
 
         The comparison follows the target's `F16` comparison semantics and
         does not modify `value`.
-        The shared static result needs no allocation or `Free`.
         */
-        [[visible]] Bool IsPositive() {
-            if (value > 0.0) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 IsPositive() {
+            ret value > 0.0;
         }
 
         /*@docs
-        Returns a shared static `Bool` that is true when `value < 0.0`,
-        otherwise false.
+        Returns `true` when `value < 0.0`,
+        otherwise `false`.
 
         The comparison follows the target's `F16` comparison semantics and
         does not modify `value`.
-        The shared static result needs no allocation or `Free`.
         */
-        [[visible]] Bool IsNegative() {
-            if (value < 0.0) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 IsNegative() {
+            ret value < 0.0;
         }
 
         /*@docs
-        Returns a shared static `Bool` that is true when `value == 0.0`,
-        otherwise false.
+        Returns `true` when `value == 0.0`,
+        otherwise `false`.
 
         The target comparison treats both signed zeros, and binary16
         subnormals that it flushes to zero, as zero. Does not modify `value`.
-        The shared static result needs no allocation or `Free`.
         */
-        [[visible]] Bool IsZero() {
-            if (value == 0.0) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 IsZero() {
+            ret value == 0.0;
         }
 
         /*@docs
@@ -170,77 +156,53 @@ module float {
         Compares the wrapped value with `other` for binary16 equality.
 
         - `other`: the `F16` comparison operand.
-        - Returns: a shared static `Bool` that is true when `value == other`,
-          otherwise false.
+        - Returns: `true` when `value == other`,
+          otherwise `false`.
 
         A comparison involving NaN is not equal.
-        The shared static result needs no allocation or `Free`.
         */
-        [[visible]] Bool Equals(F16 other) {
-            if (value == other) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 Equals(F16 other) {
+            ret value == other;
         }
 
         /*@docs
         Compares the wrapped value with `other` using `value > other`.
 
         - `other`: the `F16` comparison operand.
-        - Returns: the comparison result as a shared static `Bool`.
-
-        The shared static result needs no allocation or `Free`.
+        - Returns: `true` when `value > other`, otherwise `false`.
         */
-        [[visible]] Bool GreaterThan(F16 other) {
-            if (value > other) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 GreaterThan(F16 other) {
+            ret value > other;
         }
 
         /*@docs
         Compares the wrapped value with `other` using `value < other`.
 
         - `other`: the `F16` comparison operand.
-        - Returns: the comparison result as a shared static `Bool`.
-
-        The shared static result needs no allocation or `Free`.
+        - Returns: `true` when `value < other`, otherwise `false`.
         */
-        [[visible]] Bool LessThan(F16 other) {
-            if (value < other) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 LessThan(F16 other) {
+            ret value < other;
         }
 
         /*@docs
         Compares the wrapped value with `other` using `value >= other`.
 
         - `other`: the `F16` comparison operand.
-        - Returns: the comparison result as a shared static `Bool`.
-
-        The shared static result needs no allocation or `Free`.
+        - Returns: `true` when `value >= other`, otherwise `false`.
         */
-        [[visible]] Bool GreaterOrEqual(F16 other) {
-            if (value >= other) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 GreaterOrEqual(F16 other) {
+            ret value >= other;
         }
 
         /*@docs
         Compares the wrapped value with `other` using `value <= other`.
 
         - `other`: the `F16` comparison operand.
-        - Returns: the comparison result as a shared static `Bool`.
-
-        The shared static result needs no allocation or `Free`.
+        - Returns: `true` when `value <= other`, otherwise `false`.
         */
-        [[visible]] Bool LessOrEqual(F16 other) {
-            if (value <= other) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 LessOrEqual(F16 other) {
+            ret value <= other;
         }
 
         /*@docs

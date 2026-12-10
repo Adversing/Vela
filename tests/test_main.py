@@ -1,3 +1,5 @@
+import io
+import sys
 from pathlib import Path
 
 import pytest
@@ -6,6 +8,17 @@ from src import main as compiler
 from src.errors import SemanticError
 from src.main import compile_source, main
 from tests.codegen_helpers import Compilation, compile_with_symbols
+from tests.cpu_helpers import run_program
+
+
+BUNDLED_CORE = Path(__file__).resolve().parents[1] / "stdlib" / "core"
+
+
+def _custom_sdk(root: Path) -> Path:
+    """A configured stdlib root replaces the bundled one, so it carries its own core modules."""
+    for source in BUNDLED_CORE.glob("*.vl"):
+        _write_module(root / "stdlib" / "core" / source.name, source.read_text(encoding="utf-8"))
+    return root
 
 
 def _write_module(path: Path, source: str) -> None:
@@ -15,7 +28,7 @@ def _write_module(path: Path, source: str) -> None:
 
 def test_compile_source_resolves_configured_stdlib_root(tmp_path):
     project_root = tmp_path / "project"
-    stdlib_root = tmp_path / "custom-sdk"
+    stdlib_root = _custom_sdk(tmp_path / "custom-sdk")
     _write_module(
         stdlib_root / "stdlib" / "custom" / "answer.vl",
         "module answer { [[visible]] I16 CustomAnswer() { ret 42; } }",
@@ -44,7 +57,7 @@ def test_compile_source_still_uses_bundled_stdlib_by_default(tmp_path):
         """
         module app {
             import stdlib::math::*;
-            I16 main() { ret Abs(5); }
+            I16 main() { ret Abs(-5); }
         }
         """,
         str(tmp_path / "main.vl"),
@@ -52,12 +65,14 @@ def test_compile_source_still_uses_bundled_stdlib_by_default(tmp_path):
     )
 
     assert "main:" in asm
-    assert f"{asm.symbols.function('stdlib::math::Abs')}:" in asm
+    # Abs is a linear ASM body from the bundled stdlib, inlined at the call site.
+    assert "ABS " in asm
+    assert run_program(asm)["registers"]["R0"]["dec"] == 5
 
 
 def test_cli_forwards_project_and_stdlib_roots(tmp_path, capsys):
     project_root = tmp_path / "project"
-    stdlib_root = tmp_path / "custom-sdk"
+    stdlib_root = _custom_sdk(tmp_path / "custom-sdk")
     input_file = tmp_path / "entry.vl"
     output_file = tmp_path / "entry.de1"
     _write_module(
@@ -94,18 +109,34 @@ def test_cli_prints_warnings_and_still_compiles(tmp_path, capsys):
     input_file = tmp_path / "main.vl"
     output_file = tmp_path / "main.de1"
     input_file.write_text(
-        "module app {\n    import stdlib::types::{bool};\n    I16 main() {\n"
-        "        Bool owned = Init<Bool>(val: 2);\n        Free(owned);\n        ret 0;\n    }\n}\n",
+        "module app {\n    import stdlib::types::bool::{Bool};\n    I16 main() {\n"
+        "        B8 owned = true;\n        ret Cast<I16>(owned);\n    }\n}\n",
         encoding="utf-8",
     )
 
     main([str(input_file), "-o", str(output_file)])
 
     out = capsys.readouterr().out
-    assert "warning: explicit Init<Bool> creates a separate mutable Bool; use true or false" in out
-    assert f" --> {input_file}:4:22" in out
+    assert "warning: unused import 'Bool'" in out
+    assert f" --> {input_file}:2:34" in out
     assert out.rstrip().endswith(f"[velac] Compiled {input_file} -> {output_file}")
     assert output_file.exists()
+
+
+def test_cli_reports_errors_quoting_characters_the_console_cannot_encode(tmp_path, monkeypatch):
+    # The diagnostic quotes the source line; a cp1252 console cannot encode U+0100, which is escaped
+    # instead of crashing the compiler with a UnicodeEncodeError.
+    source = tmp_path / "wide.vl"
+    source.write_text("module app { I16 main() { I16 c = 'Ā'; ret c; } }\n", encoding="utf-8")
+    console = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(console, encoding="cp1252"))
+
+    with pytest.raises(SystemExit) as exit_info:
+        main([str(source), "-o", str(tmp_path / "wide.de1")])
+
+    sys.stdout.flush()
+    assert exit_info.value.code == 1
+    assert "char literal U+0100 is outside the U8 range" in console.getvalue().decode("cp1252")
 
 
 def test_cli_keeps_legacy_input_and_short_output_invocation(tmp_path):
@@ -127,7 +158,10 @@ def test_compilation_metadata_preserves_plain_output_and_pruning():
         module test {
             I16 counter = 7;
             I16 keep(I16 value) {
-                ASM([[in]] R0 = value; [[out]] R0 = value;) { ADD R0, R0, V0 }
+                ASM([[in]] R0 = value; [[out]] R0 = value;) {
+                    keepBody:
+                    ADD R0, R0, V0
+                }
                 ret value;
             }
             I16 unused() { ret 99; }

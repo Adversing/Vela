@@ -1,17 +1,19 @@
 /*@docs
-Defines the implicit root class and default object lifecycle used by Vela.
+Defines the implicit root class of every Vela class.
 
-The compiler loads this module automatically when a parentless class requires
-the `Storeable` base class.
+The compiler loads this module automatically: a parentless class extends
+`Storeable`, and the prelude's `Ref<T : Storeable>` and `Init<T : Storeable>`
+name it as their bound.
 */
 module storeable {
     /*@docs
-    Supplies every parentless class with default initialization, deallocation, and
-    object-introspection behavior.
+    Supplies every parentless class with default initialization and the methods
+    that give the address of an object.
 
     Vela adds `Storeable` as an implicit base; source classes must not extend it
-    explicitly. Its address helpers expose the current object reference as an
-    `I16` bit pattern without allocating or modifying an object.
+    explicitly. It declares no `OnFree`: the destruction chain of a class ends at
+    its root without a hook, so a class without `OnFree` of its own, its
+    ancestors' and its object fields' is copyable.
 
     ```vela
     module example {
@@ -25,9 +27,9 @@ module storeable {
 
         I16 main() {
             Cell cell = Init<Cell>(initial: 7);
-            I16 bytes = cell.GetSize();
-            Free(cell);
-            ret bytes;
+            Ref<Cell> shared = cell.Reference();
+            shared.value = 9;
+            ret cell.value + cell.GetSize();
         }
     }
     ```
@@ -41,22 +43,12 @@ module storeable {
         OnAlloc() {}
 
         /*@docs
-        Ends the `OnFree` chain; this root hook has no side effects.
-
-        `Free` calls the object's `OnFree` through its vtable and then releases
-        the heap allocation itself; no `OnFree` hook deallocates. Classes that do
-        not declare `OnFree` use their parent's. `Free` skips lifecycle hooks
-        entirely for static object storage, including the canonical `true` and
-        `false` objects; freeing those objects is a safe no-op.
-        */
-        OnFree {}
-
-        /*@docs
         Returns the current object's instance size in bytes as an `I16`.
 
-        The size is read from the object's vtable and includes its vtable
-        pointer plus inherited and locally declared fields. It does not include
-        the heap allocator's block header.
+        The size is read from the object's vtable, so through a `Ptr` or `Ref`
+        to an ancestor it is the size of the dynamic class. It includes the
+        vtable pointer plus inherited and locally declared fields, and it equals
+        `SizeOf<T>()` for an object of class `T`.
         */
         [[visible]] I16 GetSize() {
             I16 result = 0;
@@ -71,36 +63,24 @@ module storeable {
         }
 
         /*@docs
-        Returns the current object's raw address encoded as an `I16`.
+        Returns the address of the current object as a `Ptr` to its class.
 
-        The object is not copied or modified. Cast the value explicitly before
-        using it as a pointer.
+        `Self` is the static class of the receiver: `t.Pointer()` with `t` of
+        class `Type` is a `Ptr<Type>`, as are `p.Pointer()` and `r.Pointer()`
+        with `p` a `Ptr<Type>` and `r` a `Ref<Type>`. The object is not copied.
+        The address of a local object must not outlive its function: returning
+        it, storing it outside local variables or freeing it is a compile error.
         */
-        [[visible]] I16 Pointer() {
-            I16 result = 0;
-            ASM(
-                [[in]] R0 = self;
-                [[out]] R0 = result;
-            ) {
-            }
-            ret result;
-        }
+        [[visible]] Ptr<Self> Pointer() { ret self; }
 
         /*@docs
-        Returns the current object reference encoded as an `I16`.
+        Returns a reference to the current object, a `Ref` to its class.
 
-        This method returns the same numeric object address as `Pointer()`. It
-        does not allocate, create, or copy another object, and it does not
-        modify the current instance.
+        A `Ref` is never null. `p.Reference()` with `p` a `Ptr<Type>` is the
+        safe way from a pointer to a reference. The object is not copied, and
+        the same rules as `Pointer()` keep the address of a local object inside
+        its function.
         */
-        [[visible]] I16 Reference() {
-            I16 result = 0;
-            ASM(
-                [[in]] R0 = self;
-                [[out]] R0 = result;
-            ) {
-            }
-            ret result;
-        }
+        [[visible]] Ref<Self> Reference() { ret self; }
     }
 }

@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
+from src.codegen.cpu_target import asm_control_flow
 from src.ir.instructions import IROp, IRInstr
 
 # physical registers available for allocation. R8/R10/R12 are reserved as
@@ -109,7 +110,9 @@ class RegisterAllocator:
         # find positions of all call-like instructions
         call_positions: list[int] = []
         for i, instr in enumerate(instrs):
-            if instr.op in (IROp.CALL, IROp.VCALL, IROp.PRINT_SYSCALL):
+            # A BL in inline assembly clobbers the caller-saved registers like a call.
+            if (instr.op in (IROp.CALL, IROp.VCALL, IROp.PRINT_SYSCALL)
+                    or instr.op == IROp.ASM_INLINE and asm_control_flow(instr.asm_lines)[2]):
                 call_positions.append(i)
 
         intervals: list[LiveInterval] = []

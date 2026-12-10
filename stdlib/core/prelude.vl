@@ -1,0 +1,94 @@
+/*@docs
+The prelude: the primitive types, `Ptr` and `Ref`, and the core functions.
+
+Every module uses the `[[visible]]` names of this module without an import.
+The compiler supplies the representation of each `primitive` and the
+implementation of each `[[intrinsic]]` function, matched by its full path such
+as `stdlib::core::prelude::I16`. Everything else in the standard library is
+imported explicitly.
+*/
+module prelude {
+    import stdlib::core::storeable::{Storeable};
+
+    /*@docs Nothing: the return type of a function without a result; `Ptr<U0>` is the generic pointer. */
+    [[visible]] primitive U0;
+
+    /*@docs Unsigned 8-bit integer, 0 to 255; one byte. */
+    [[visible]] primitive U8;
+
+    /*@docs Signed 8-bit integer, -128 to 127; one byte. */
+    [[visible]] primitive I8;
+
+    /*@docs Unsigned 16-bit integer, 0 to 65535. */
+    [[visible]] primitive U16;
+
+    /*@docs Signed 16-bit integer, -32768 to 32767. */
+    [[visible]] primitive I16;
+
+    /*@docs Half-precision floating-point number. */
+    [[visible]] primitive F16;
+
+    /*@docs Truth value: one byte holding 0 or 1, written `true` and `false`. */
+    [[visible]] primitive B8;
+
+    /*@docs
+    Address of values of type T; indexable; can be `null`.
+
+    `p[i]` is the i-th value, `p.x` and `p.Method()` reach the object a
+    `Ptr` to a class points to. `Ptr<U0>` is the generic pointer.
+    */
+    [[visible]] primitive Ptr<T>;
+
+    /*@docs
+    Reference to an object of T that is never null.
+
+    Obtained with `x.Reference()`; `.x` and `.Method()` reach the object.
+    */
+    [[visible]] primitive Ref<T : Storeable>;
+
+    /*@docs
+    Builds an object of class T with the arguments of its effective `OnAlloc`.
+
+    `Init<T>(...)` constructs an object by value; `Init<Ptr<T>>(...)` allocates
+    it on the heap and returns the pointer.
+    */
+    [[intrinsic, visible]] T Init<T : Storeable>(...);
+
+    /*@docs Converts `value` to T explicitly: numbers, pointers and references. */
+    [[intrinsic, visible]] T Cast<T, S>(S value);
+
+    /*@docs Size of T in bytes; for a class, its object including the vtable. */
+    [[intrinsic, visible]] I16 SizeOf<T>();
+
+    /*@docs
+    Releases heap memory through `pointer`; `Free(null)` does nothing.
+
+    For a class or `type` T the object is destroyed first, through its vtable.
+    `Free<U0>(pointer)` releases without destroying.
+    */
+    [[intrinsic, visible]] U0 Free<T>(Ptr<T> pointer);
+
+    /*@docs
+    Records `value` in the CPU log.
+
+    A primitive, `Ptr` or `Ref` is recorded as its 16-bit value (syscall 1);
+    a `String` or a string literal as its zero-terminated text (syscall 2).
+    */
+    [[intrinsic, visible]] U0 Print<T>(T value);
+
+    /*@docs
+    Allocates `size` bytes on the heap; returns `null` when the allocator fails.
+
+    The memory is not initialized. Release it with `Free`.
+    */
+    [[visible]] Ptr<U0> Malloc(I16 size) {
+        Ptr<U0> block = null;
+        ASM(
+            [[in]] R0 = size;
+            [[out]] R0 = block;
+        ) {
+            BL __malloc
+        }
+        ret block;
+    }
+}

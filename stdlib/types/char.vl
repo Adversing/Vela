@@ -1,30 +1,29 @@
 /*@docs
-Provides the ASCII-oriented `Char` wrapper type.
+Provides `Char`, the ASCII-oriented box class of the code unit type `U8`.
 
-`Char` belongs to the prelude: every module uses it without an import.
+Import it with `import stdlib::types::char::{Char};`.
 */
 module char {
-    import stdlib::types::{bool};
-
     /*@docs
     Wraps one `U8` code unit and provides ASCII classification and conversion.
 
     Classification is limited to the 7-bit ASCII ranges named by each method;
     `Char` does not decode or normalize Unicode text. Case conversion leaves
     bytes outside the ASCII letter ranges unchanged.
-    Classification and equality methods return shared static `Bool` objects.
-    Results live for the program lifetime; no allocation or `Free` is required.
+    Classification and equality methods return `B8`. A `U8`, such as a char
+    literal, converts to a `Char` wherever an object is initialized, assigned,
+    passed or returned.
 
     ```vela
     module example {
-        import stdlib::types::{char, bool};
+        import stdlib::types::char::{Char};
 
         I16 main() {
             Char digit = 'F';
-            Bool hexadecimal = digit.IsHexDigit();
-            I16 result = hexadecimal.ToInt();
-            Free(digit);
-            ret result;
+            if (digit.IsHexDigit()) {
+                ret digit.HexValue();
+            }
+            ret 0;
         }
     }
     ```
@@ -47,12 +46,10 @@ module char {
         }
 
         /*@docs
-        Returns a shared static `Bool` that is true for an ASCII letter
-        (`A`-`Z` or `a`-`z`), otherwise false.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` for an ASCII letter
+        (`A`-`Z` or `a`-`z`), otherwise `false`.
         */
-        [[visible]] Bool IsAlpha() {
+        [[visible]] B8 IsAlpha() {
             if (value >= 65) {
                 if (value <= 90) {
                     ret true;
@@ -67,12 +64,10 @@ module char {
         }
 
         /*@docs
-        Returns a shared static `Bool` that is true for an ASCII decimal
-        digit (`0`-`9`), otherwise false.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` for an ASCII decimal
+        digit (`0`-`9`), otherwise `false`.
         */
-        [[visible]] Bool IsDigit() {
+        [[visible]] B8 IsDigit() {
             if (value >= 48) {
                 if (value <= 57) {
                     ret true;
@@ -82,12 +77,10 @@ module char {
         }
 
         /*@docs
-        Returns a shared static `Bool` that is true for an ASCII letter or
-        decimal digit, otherwise false.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` for an ASCII letter or
+        decimal digit, otherwise `false`.
         */
-        [[visible]] Bool IsAlnum() {
+        [[visible]] B8 IsAlnum() {
             if (value >= 48) {
                 if (value <= 57) {
                     ret true;
@@ -107,12 +100,10 @@ module char {
         }
 
         /*@docs
-        Returns a shared static `Bool` that is true for an ASCII hexadecimal
-        digit (`0`-`9`, `A`-`F`, or `a`-`f`), otherwise false.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` for an ASCII hexadecimal
+        digit (`0`-`9`, `A`-`F`, or `a`-`f`), otherwise `false`.
         */
-        [[visible]] Bool IsHexDigit() {
+        [[visible]] B8 IsHexDigit() {
             if (value >= 48) {
                 if (value <= 57) {
                     ret true;
@@ -132,12 +123,10 @@ module char {
         }
 
         /*@docs
-        Returns a shared static `Bool` that is true for an uppercase ASCII
-        letter (`A`-`Z`), otherwise false.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` for an uppercase ASCII
+        letter (`A`-`Z`), otherwise `false`.
         */
-        [[visible]] Bool IsUpper() {
+        [[visible]] B8 IsUpper() {
             if (value >= 65) {
                 if (value <= 90) {
                     ret true;
@@ -147,12 +136,10 @@ module char {
         }
 
         /*@docs
-        Returns a shared static `Bool` that is true for a lowercase ASCII
-        letter (`a`-`z`), otherwise false.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` for a lowercase ASCII
+        letter (`a`-`z`), otherwise `false`.
         */
-        [[visible]] Bool IsLower() {
+        [[visible]] B8 IsLower() {
             if (value >= 97) {
                 if (value <= 122) {
                     ret true;
@@ -162,29 +149,24 @@ module char {
         }
 
         /*@docs
-        Returns a shared static `Bool` that is true only for the ASCII space
-        byte (`32`), otherwise false.
+        Returns `true` only for the ASCII space
+        byte (`32`), otherwise `false`.
 
         Use `IsWhitespace()` when horizontal tab or line-ending bytes should
         also match.
-        The shared static result needs no allocation or `Free`.
         */
-        [[visible]] Bool IsSpace() {
-            if (value == 32) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 IsSpace() {
+            ret value == 32;
         }
 
         /*@docs
         Tests the whitespace bytes recognized by this wrapper.
 
-        Returns a shared static `Bool` that is true for ASCII space (`32`),
+        Returns `true` for ASCII space (`32`),
         horizontal tab (`9`), line feed (`10`), or carriage return (`13`),
-        otherwise false.
-        The shared static result needs no allocation or `Free`.
+        otherwise `false`.
         */
-        [[visible]] Bool IsWhitespace() {
+        [[visible]] B8 IsWhitespace() {
             if (value == 32) {
                 ret true;
             }
@@ -201,25 +183,18 @@ module char {
         }
 
         /*@docs
-        Returns a shared static `Bool` that is true when the wrapped value is
-        in the 7-bit ASCII range `0`-`127`, otherwise false.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` when the wrapped value is
+        in the 7-bit ASCII range `0`-`127`, otherwise `false`.
         */
-        [[visible]] Bool IsAscii() {
-            if (value <= 127) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 IsAscii() {
+            ret value <= 127;
         }
 
         /*@docs
-        Returns a shared static `Bool` that is true for an ASCII control code
-        (`0`-`31` or `127`), otherwise false.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` for an ASCII control code
+        (`0`-`31` or `127`), otherwise `false`.
         */
-        [[visible]] Bool IsControl() {
+        [[visible]] B8 IsControl() {
             if (value < 32) {
                 ret true;
             }
@@ -230,12 +205,10 @@ module char {
         }
 
         /*@docs
-        Returns a shared static `Bool` that is true for a printable ASCII
-        value (`32`-`126`), otherwise false.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` for a printable ASCII
+        value (`32`-`126`), otherwise `false`.
         */
-        [[visible]] Bool IsPrintable() {
+        [[visible]] B8 IsPrintable() {
             if (value >= 32) {
                 if (value <= 126) {
                     ret true;
@@ -310,16 +283,11 @@ module char {
         Compares the wrapped byte with `other`.
 
         - `other`: the `U8` value to compare.
-        - Returns: a shared static `Bool` that is true when both values are
-          equal, otherwise false.
-
-        The shared static result needs no allocation or `Free`.
+        - Returns: `true` when both values are
+          equal, otherwise `false`.
         */
-        [[visible]] Bool Equals(U8 other) {
-            if (value == other) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 Equals(U8 other) {
+            ret value == other;
         }
     }
 }

@@ -143,6 +143,7 @@ def test_emitted_string_preserves_crlf_embedded_nul_unicode_and_one_terminator()
 
 @pytest.mark.parametrize("example", [
     "hello.vl", "factorial.vl", "linked_list.vl", "polymorphism.vl", "boxed_values.vl",
+    "holder.vl", "generics.vl",
 ])
 def test_examples_assemble_without_cpu_changes(example: str):
     path = ROOT / "examples" / example
@@ -370,7 +371,7 @@ def test_high_float_pool_heap_vtable_and_inherited_destructor_pointers_execute()
         class Base{{OnFree{{destroyed=9;}}}}
         class Child:Base{{[[visible]]I16 value;OnAlloc(I16 n){{value=n;}}}}
         I16 main(){{Ptr<U8> padding="{'x' * 5000}";
-            Ptr<Child> item=Init<Child>(n:37);
+            Ptr<Child> item=Init<Ptr<Child>>(n:37);
             F16 value=1.5;I16 bits=0;
             ASM([[in]]R0=value;[[out]]R1=bits;){{MOV R1,R0}}
             I16 answer=item.value;Free(item);

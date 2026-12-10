@@ -38,6 +38,22 @@ class ImportDecl(ASTNode):
 
 
 @dataclass
+class GenericParam(ASTNode):
+    """`T` or `T : Bound` in a generic parameter list."""
+    name: str = ""
+    bound: str | None = None
+
+
+@dataclass
+class PrimitiveDecl(ASTNode):
+    """`primitive Name<params>?;`: a type whose representation the compiler supplies."""
+    name: str = ""
+    generic_params: list[GenericParam] = field(default_factory=list)
+    tags: list[str] = field(default_factory=list)
+    key: str | None = field(default=None, repr=False)
+
+
+@dataclass
 class AliasDecl(ASTNode):
     name: str = ""
     target_type: TypeExpr | None = None
@@ -50,8 +66,9 @@ class VarDecl(ASTNode):
     name: str = ""
     initializer: Expr | None = None
     tags: list[str] = field(default_factory=list)
-    # Module-level variables: full path identity, set by the checker.
+    # Module-level variables and static fields: full path identity, set by the checker.
     key: str | None = field(default=None, repr=False)
+    resolved_type: Any = field(default=None, repr=False)
 
 
 @dataclass
@@ -61,35 +78,49 @@ class FunctionDecl(ASTNode):
     params: list[ParamDecl] = field(default_factory=list)
     body: list[Stmt] = field(default_factory=list)
     is_skeleton: bool = False
-    # OnAlloc only: `: Parent(name: value, ...)` between parameters and body.
+    # False for `F(...);`: only an `[[intrinsic]]` prelude function has no body.
+    has_body: bool = True
+    # `(...)`: an intrinsic taking the parameters of the effective OnAlloc.
+    variadic: bool = False
+    generic_params: list[GenericParam] = field(default_factory=list)
+    # OnAlloc only: `: Parent(args)` between parameters and body.
     base_init: BaseInit | None = None
     tags: list[str] = field(default_factory=list)
     # Full path identity (`mod::F`, methods `mod::C.M`), set by the checker.
     key: str | None = field(default=None, repr=False)
+    # Set by the checker: the class declaring a method, and the resolved return type.
+    owner_key: str | None = field(default=None, repr=False)
+    resolved_return: Any = field(default=None, repr=False)
 
 
 @dataclass
 class BaseInit(ASTNode):
-    class_name: str = ""
-    kwargs: list[tuple[str, Expr]] = field(default_factory=list)
+    parent_type: NamedType | None = None
+    args: list[Argument] = field(default_factory=list)
     # The initialized class's identity, set by the checker.
     class_key: str | None = field(default=None, repr=False)
+
+    @property
+    def class_name(self) -> str:
+        return type_spelling(self.parent_type) if self.parent_type else ""
 
 
 @dataclass
 class ParamDecl(ASTNode):
     type_expr: TypeExpr | None = None
     name: str = ""
+    resolved_type: Any = field(default=None, repr=False)
 
 
 @dataclass
 class ClassDecl(ASTNode):
     name: str = ""
-    parent: str | None = None
+    parent: NamedType | None = None
     fields: list[VarDecl] = field(default_factory=list)
     methods: list[FunctionDecl] = field(default_factory=list)
     on_alloc: FunctionDecl | None = None
     on_free: FunctionDecl | None = None
+    generic_params: list[GenericParam] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
     # Full path identities of the class and of its declared parent, set by the checker.
     key: str | None = field(default=None, repr=False)
@@ -99,7 +130,7 @@ class ClassDecl(ASTNode):
 @dataclass
 class TypeDecl(ASTNode):
     name: str = ""
-    parent: str | None = None
+    parent: NamedType | None = None
     methods: list[FunctionDecl] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
     key: str | None = field(default=None, repr=False)
@@ -113,18 +144,18 @@ class TypeExpr(ASTNode):
 
 @dataclass
 class NamedType(TypeExpr):
+    """`a::b::Name` with optional type arguments `<T, U>`; `Self` is the reserved name."""
     name: str = ""
+    args: list[TypeExpr] = field(default_factory=list)
 
 
-@dataclass
-class PtrType(TypeExpr):
-    inner: TypeExpr | None = None
-
-
-@dataclass
-class ArrayType(TypeExpr):
-    elem: TypeExpr | None = None
-    size: Expr | None = None  # for fixed arrays
+def type_spelling(texpr: TypeExpr | None) -> str:
+    """A type expression as written: `Ptr<Array<P>>`."""
+    if not isinstance(texpr, NamedType):
+        return "?"
+    if not texpr.args:
+        return texpr.name
+    return f"{texpr.name}<{', '.join(type_spelling(arg) for arg in texpr.args)}>"
 
 
 @dataclass
@@ -168,19 +199,6 @@ class Assignment(Stmt):
     target: Expr | None = None
     value: Expr | None = None
     op: str = "="  # =, +=, -=, *=, /=
-    # Set by the checker for `*y = *x;`: the class whose fields are copied.
-    copied_class: Any = field(default=None, repr=False)
-
-
-@dataclass
-class FreeStmt(Stmt):
-    expr: Expr | None = None
-
-
-@dataclass
-class PrintStmt(Stmt):
-    value: Expr | None = None
-    fmt: Expr | None = None
 
 
 @dataclass
@@ -233,10 +251,28 @@ class NullLiteral(Expr):
 
 
 @dataclass
+class BoolLiteral(Expr):
+    value: bool = False
+
+
+@dataclass
 class IdentifierExpr(Expr):
+    """A name or a path `a::b::C::member`; ``segment_args`` holds `<...>` written after a segment."""
     name: str = ""
-    # Identity of the module-level variable or function it names, set by the checker.
+    segment_args: dict[int, list[TypeExpr]] = field(default_factory=dict)
+    # Identity of the module-level variable, static field or function it names, set by the checker.
     key: str | None = field(default=None, repr=False)
+    # What the name denotes: "local", "param", "self", "field" (of self) or "global" (also a static field).
+    ref_kind: str | None = field(default=None, repr=False)
+
+
+@dataclass
+class Argument(ASTNode):
+    """One call argument: positional, or `name: value`."""
+    value: Expr | None = None
+    name: str | None = None
+    # The index of the parameter the argument binds, set by the checker.
+    param_index: int | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -254,16 +290,23 @@ class UnaryExpr(Expr):
 
 @dataclass
 class CallExpr(Expr):
-    callee: Expr | None = None
-    args: list[Expr] = field(default_factory=list)
+    callee: IdentifierExpr | None = None
+    type_args: list[TypeExpr] = field(default_factory=list)
+    args: list[Argument] = field(default_factory=list)
+    # Set by the checker: the intrinsic's key, or None for a function; the type arguments.
+    intrinsic: str | None = field(default=None, repr=False)
+    type_values: list[Any] = field(default_factory=list, repr=False)
 
 
 @dataclass
 class MethodCallExpr(Expr):
     obj: Expr | None = None
     method: str = ""
-    args: list[Expr] = field(default_factory=list)
+    args: list[Argument] = field(default_factory=list)
     method_location: SourceLocation | None = field(default=None, repr=False)
+    # Set by the checker: the method called, and the class or `type` whose slot it uses.
+    method_key: str | None = field(default=None, repr=False)
+    owner_key: str | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -290,32 +333,9 @@ class AddressOfExpr(Expr):
 
 
 @dataclass
-class CastExpr(Expr):
-    target_type: TypeExpr | None = None
-    operand: Expr | None = None
-
-
-@dataclass
-class InitExpr(Expr):
-    class_name: str = ""
-    kwargs: list[tuple[str, Expr]] = field(default_factory=list)
-    class_key: str | None = field(default=None, repr=False)
-
-
-@dataclass
-class MallocExpr(Expr):
-    size: Expr | None = None
-
-
-@dataclass
-class SizeOfExpr(Expr):
-    target_type: TypeExpr | None = None
-
-
-@dataclass
 class MultiDispatchExpr(Expr):
     targets: list[Expr] = field(default_factory=list)
     method: str = ""
-    args: list[Expr] = field(default_factory=list)
+    args: list[Argument] = field(default_factory=list)
     # Key of the nearest common ancestor whose method slot every call uses.
     owner_key: str | None = None

@@ -7,12 +7,12 @@ import pytest
 import src.main as compiler_main
 import src.optimizer.peephole as peephole
 from src.codegen.asm_emitter import AsmEmitter
-from src.errors import SemanticError
 from src.ir.instructions import IROp, IRInstr
 from src.optimizer.devirtualizer import devirtualize
 from src.optimizer.inliner import inline_functions
-from src.semantic.inheritance import ONFREE_SLOT, VtableEntry, VtableInfo
+from src.semantic.inheritance import DESTROY_SLOT, VtableEntry, VtableInfo
 from src.semantic.type_checker import TypeChecker
+from tests.codegen_helpers import compile_with_symbols
 from tests.cpu_helpers import run_program
 
 
@@ -20,50 +20,39 @@ ROOT = Path(__file__).resolve().parents[1]
 
 ONE_PREDICATE_SOURCE = """
 module bool_performance {
-    import stdlib::types::{int, bool};
+    import stdlib::types::int::{Int};
 
     I16 main() {
         Int number = 0;
-        Bool zero = number.IsZero();
-        I16 result = zero.ToInt();
-        Free(zero);
-        Free(number);
-        ret result;
+        B8 zero = number.IsZero();
+        ret Cast<I16>(zero);
     }
 }
 """
 
 END_TO_END_SOURCE = """
 module bool_e2e_performance {
-    import stdlib::math::*;
-    import stdlib::types::{int, array, string, bool};
+    import stdlib::math::{InRange};
+    import stdlib::types::int::{Int};
+    import stdlib::types::array::{Array};
+    import stdlib::types::string::{String};
+    import stdlib::types::bool::{Bool};
     I16 main() {
         Int number = 8;
         Bool scalar = number.IsEven();
-        Array values = Init<Array>(cap: 1);
-        Bool status = values.TryPush(8);
-        Ptr<U8> bytes = "v";
-        String text = Init<String>(p: bytes, length: 1);
-        Bool textOk = text.Contains('v');
-        Bool mathOk = InRange(8, 0, 10);
-        Bool both = scalar.And(mathOk);
-        I16 result = status.ToInt() + textOk.ToInt() + both.ToInt();
-        Free(both);
-        Free(mathOk);
-        Free(textOk);
-        Free(text);
-        Free(status);
-        Free(values);
-        Free(scalar);
-        Free(number);
-        ret result;
+        Array<I16> values = Init<Array<I16>>(1);
+        B8 status = values.TryPush(8);
+        String text = "v";
+        B8 textOk = text.Contains('v');
+        B8 both = scalar.And(InRange(8, 0, 10));
+        ret Cast<I16>(status) + Cast<I16>(textOk) + Cast<I16>(both);
     }
 }
 """
 
 
-def _compile_one_predicate() -> str:
-    return compiler_main.compile_source(
+def _compile_one_predicate():
+    return compile_with_symbols(
         ONE_PREDICATE_SOURCE,
         str(ROOT / ".bool-performance.vl"),
         project_root=ROOT,
@@ -78,17 +67,21 @@ def _body(name: str, *instructions: IRInstr) -> list[IRInstr]:
     ]
 
 
-def test_pipeline_eliminates_vcall_after_inlined_branching_bool_factory(monkeypatch):
+class CapturingEmitter:
+    """Stands in for the emitter to record the IR the optimizer hands it."""
+
     captured: dict[str, list[IRInstr]] = {}
+
+    def __init__(self, _checker: TypeChecker) -> None:
+        CapturingEmitter.captured = {}
+
+    def emit(self, func_ir: dict[str, list[IRInstr]]) -> str:
+        CapturingEmitter.captured.update(func_ir)
+        return "captured"
+
+
+def test_pipeline_inlines_a_predicate_into_a_b8_without_any_bool_object(monkeypatch):
     main_devirtualize_inputs: list[list[IRInstr]] = []
-
-    class CapturingEmitter:
-        def __init__(self, _checker: TypeChecker) -> None:
-            pass
-
-        def emit(self, func_ir: dict[str, list[IRInstr]]) -> str:
-            captured.update(func_ir)
-            return "captured"
 
     def recording_devirtualize(
         instructions: list[IRInstr],
@@ -101,22 +94,17 @@ def test_pipeline_eliminates_vcall_after_inlined_branching_bool_factory(monkeypa
     monkeypatch.setattr(compiler_main, "AsmEmitter", CapturingEmitter)
     monkeypatch.setattr(compiler_main, "devirtualize", recording_devirtualize)
 
-    assert _compile_one_predicate() == "captured"
+    assert compiler_main.compile_source(
+        ONE_PREDICATE_SOURCE, str(ROOT / ".bool-performance.vl"), project_root=ROOT,
+    ) == "captured"
     assert len(main_devirtualize_inputs) == 2
-    post_inline_ir = main_devirtualize_inputs[1]
-    assert any(instruction.op == IROp.BRANCH_NE for instruction in post_inline_ir)
-    assert sum(
-        instruction.op == IROp.LOAD_GLOBAL_ADDR
-        and instruction.label in {"stdlib::types::bool::true", "stdlib::types::bool::false"}
-        for instruction in post_inline_ir
-    ) == 2
-
-    main_ir = captured["main"]
-    assert not any(
-        instruction.op == IROp.CALL and instruction.label == "stdlib::types::bool::Bool.ToInt"
-        for instruction in main_ir
-    )
-    assert not any(instruction.op == IROp.VCALL for instruction in main_ir)
+    main_ir = CapturingEmitter.captured["main"]
+    # The predicate is inlined, and its B8 result needs no object, global or heap block.
+    assert not any(instruction.op in (IROp.CALL, IROp.VCALL) for instruction in main_ir)
+    assert not any(instruction.op == IROp.LOAD_GLOBAL_ADDR and "bool" in instruction.label
+                   for instruction in main_ir)
+    monkeypatch.undo()
+    assert run_program(_compile_one_predicate())["registers"]["R0"]["dec"] == 1
 
 
 def test_large_single_use_inline_policy_does_not_duplicate_multiple_callsites():
@@ -215,17 +203,8 @@ def test_large_single_use_inline_policy_does_not_duplicate_nested_callsite():
 
 
 def test_end_to_end_single_use_targets_are_inlined_before_sroa(monkeypatch):
-    captured: dict[str, list[IRInstr]] = {}
     main_sroa: dict[str, list[IRInstr]] = {}
     real_escape_analyze = compiler_main.escape_analyze
-
-    class CapturingEmitter:
-        def __init__(self, _checker: TypeChecker) -> None:
-            pass
-
-        def emit(self, func_ir: dict[str, list[IRInstr]]) -> str:
-            captured.update(func_ir)
-            return "captured"
 
     def recording_escape_analyze(instrs: list[IRInstr]) -> list[IRInstr]:
         result = real_escape_analyze(instrs)
@@ -244,42 +223,34 @@ def test_end_to_end_single_use_targets_are_inlined_before_sroa(monkeypatch):
     )
 
     assert result == "captured"
-    main_ir = captured["main"]
-    large_single_use_targets = {
-        "Array_TryPush",
-        "String_Contains",
-        "Bool_And",
-        "InRange",
-    }
-    assert not any(
-        instruction.op == IROp.CALL
-        and instruction.label in large_single_use_targets
-        for instruction in main_ir
-    )
+    main_ir = CapturingEmitter.captured["main"]
+    # Every Vela call is inlined: only the runtime release of the array buffer stays.
+    assert {instruction.label for instruction in main_ir if instruction.op == IROp.CALL} == {"__free"}
     assert not any(instruction.op == IROp.VCALL for instruction in main_ir)
     mallocs = {
         stage: sum(
-            instruction.op == IROp.CALL and instruction.label == "__malloc"
+            (instruction.op == IROp.CALL and instruction.label == "__malloc")
+            or (instruction.op == IROp.ASM_INLINE and "BL __malloc" in instruction.asm_lines)
             for instruction in instructions
         )
         for stage, instructions in main_sroa.items()
     }
-    # Predicate results now reference immortal source objects before SROA;
-    # no Bool allocation may enter either optimization stage at all.
-    for instructions in main_sroa.values():
-        assert not any(instruction.op == IROp.LOAD_GLOBAL_ADDR
-                       and instruction.label == "__vtable_stdlib::types::bool::Bool" for instruction in instructions)
-        assert any(instruction.op == IROp.LOAD_GLOBAL_ADDR
-                   and instruction.label in {"stdlib::types::bool::true", "stdlib::types::bool::false"} for instruction in instructions)
+    # Bool and the other boxes are frame values: the array buffer is the only heap block.
+    assert mallocs["before"] == 1
     assert mallocs["after"] <= mallocs["before"]
+    monkeypatch.undo()
+    snapshot = run_program(compiler_main.compile_source(
+        END_TO_END_SOURCE, str(ROOT / ".bool-e2e-performance.vl"), project_root=ROOT,
+    ))
+    assert snapshot["registers"]["R0"]["dec"] == 3
 
 
 def test_one_predicate_emission_prunes_unreachable_imported_methods():
     asm = _compile_one_predicate()
+    labels = {line[:-1] for line in asm.splitlines() if line and not line[0].isspace() and line.endswith(":")}
 
-    assert "Bool_ToInt:" not in asm
-    assert "Int_IsPositive:" not in asm
-    assert "__vdispatch:" not in asm
+    # Only the entry body survives: no imported method, no dispatcher, no allocator.
+    assert labels == {"space", "main", asm.symbols.function("main"), asm.symbols.end()}
     assert len(asm.splitlines()) < 1000
 
 
@@ -290,6 +261,7 @@ def test_static_reachability_keeps_direct_lifecycle_recursion_global_and_asm_pat
             "imported_entry",
             IRInstr(op=IROp.CALL, label="recursive"),
             IRInstr(op=IROp.CALL, label="asm_global"),
+            IRInstr(op=IROp.LOAD_GLOBAL_ADDR, dest="widget_vtable", label="__vtable_Widget"),
         ),
         "recursive": _body(
             "recursive",
@@ -302,18 +274,23 @@ def test_static_reachability_keeps_direct_lifecycle_recursion_global_and_asm_pat
             IRInstr(op=IROp.CALL, label="__malloc", arg_count=1),
             IRInstr(op=IROp.CALL, label="__free", arg_count=1),
         ),
-        "Widget_OnFree": _body(
-            "Widget_OnFree",
+        "Widget.__destroy": _body(
+            "Widget.__destroy",
             IRInstr(op=IROp.CALL, label="release_child"),
         ),
         "release_child": _body("release_child"),
+        "Unused.__destroy": _body("Unused.__destroy"),
         "unreachable_import": _body("unreachable_import"),
     }
 
     emitter = AsmEmitter(TypeChecker())
-    # Widget's vtable stores its OnFree pointer, which keeps the hook alive.
+    # A written vtable stores its destroy routine, which keeps the routine alive;
+    # a vtable no code writes keeps nothing.
     emitter._tc.vtables["Widget"] = VtableInfo(
-        "Widget", on_free=VtableEntry("OnFree", "Widget_OnFree", ONFREE_SLOT),
+        "Widget", destroy=VtableEntry("__destroy", "Widget.__destroy", DESTROY_SLOT),
+    )
+    emitter._tc.vtables["Unused"] = VtableInfo(
+        "Unused", destroy=VtableEntry("__destroy", "Unused.__destroy", DESTROY_SLOT),
     )
     pruned = emitter._prune_unreachable_functions(func_ir, "main")
 
@@ -322,7 +299,7 @@ def test_static_reachability_keeps_direct_lifecycle_recursion_global_and_asm_pat
         "imported_entry",
         "recursive",
         "asm_global",
-        "Widget_OnFree",
+        "Widget.__destroy",
         "release_child",
     }
     assert pruned["asm_global"] is func_ir["asm_global"]
@@ -574,13 +551,21 @@ def test_mixed_concrete_classes_at_a_branch_merge_keep_virtual_dispatch():
         class Child : Parent {
             I16 Value() { ret 2; }
         }
-        Parent choose(I8 flag) {
-            if (flag != 0) {
-                ret Init<Parent>();
+        // Objects of two classes meet only behind a pointer (§3.2).
+        Ptr<Parent> choose(B8 flag) {
+            if (flag) {
+                ret Init<Ptr<Parent>>();
             }
-            ret Init<Child>();
+            ret Init<Ptr<Child>>();
         }
-        I16 main() { ret choose(0).Value() * 10 + choose(1).Value(); }
+        I16 main() {
+            Ptr<Parent> child = choose(false);
+            Ptr<Parent> parent = choose(true);
+            I16 result = child.Value() * 10 + parent.Value();
+            Free(child);
+            Free(parent);
+            ret result;
+        }
     }
     """
 
@@ -711,3 +696,24 @@ def test_peephole_never_optimizes_instruction_shaped_block_comments(
     lines,
 ):
     assert pass_function(lines) == lines
+
+
+@pytest.mark.parametrize(("asm_lines", "inlined"), (
+    (["MOV R0, V7", "BL __malloc"], True),
+    (["again:", "B again"], False),
+    (["MOV PC, R14"], False),
+    (["BL R0"], False),
+    (["PUSH R4"], False),
+    (["MOV R0, R14"], False),
+    (["MOV R0, LR"], False),
+    (["MOV SP, R11"], False),
+    (["SAVEM R1, [SP]"], False),
+))
+def test_inliner_copies_only_straight_line_inline_asm(asm_lines, inlined):
+    # A label or a jump has one identity; a straight-line block acts like a call.
+    callee = _body("Asm.Body", IRInstr(op=IROp.ASM_INLINE, asm_lines=asm_lines))
+    caller = _body("caller", IRInstr(op=IROp.CALL, label="Asm.Body", arg_count=0))
+
+    result = inline_functions(caller, {"caller": caller, "Asm.Body": callee})
+
+    assert any(i.op == IROp.CALL and i.label == "Asm.Body" for i in result) is not inlined

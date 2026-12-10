@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 
 @dataclass(frozen=True)
@@ -21,9 +21,6 @@ class VelaType:
 
 @dataclass(frozen=True)
 class VoidType(VelaType):
-    def size(self) -> int:
-        return 0
-
     def __str__(self) -> str:
         return "U0"
 
@@ -48,6 +45,16 @@ class IntType(VelaType):
 
 
 @dataclass(frozen=True)
+class BoolType(VelaType):
+    """`B8`: one byte holding 0 or 1."""
+    def size(self) -> int:
+        return 1
+
+    def __str__(self) -> str:
+        return "B8"
+
+
+@dataclass(frozen=True)
 class FloatType(VelaType):
     bits: int = 16
 
@@ -66,55 +73,82 @@ class FloatType(VelaType):
 
 @dataclass(frozen=True)
 class PtrType_(VelaType):
+    """`Ptr<T>`: the address of values of type T; indexable; may be null."""
     inner: VelaType = field(default_factory=VoidType)
-    # Source spelling and the implicit reference introduced by a class name
-    # are not part of the runtime type or its identity.
-    source_name: str | None = field(default=None, compare=False)
-    implicit_class_ref: bool = field(default=False, compare=False)
+    # The alias name the source used for this type, kept for messages.
+    display: str = field(default="", compare=False)
 
     def size(self) -> int:
-        return 2  # 16-bit address
+        return 2
 
     def __str__(self) -> str:
-        return self.source_name or self._pointer_spelling()
+        return self.display or f"Ptr<{self.inner}>"
 
-    def _pointer_spelling(self) -> str:
-        # Inferred addresses have no declared spelling. Expanding inner
-        # pointers is essential: &object has type Ptr<Ptr<Box>>, not Ptr<Box>
-        # just because the object's annotation was the shorthand `Box`.
-        inner = self.inner._pointer_spelling() if isinstance(self.inner, PtrType_) else str(self.inner)
-        return f"Ptr<{inner}>"
+
+@dataclass(frozen=True)
+class RefType(VelaType):
+    """`Ref<T>`: a reference to an object of class or `type` T, never null."""
+    inner: VelaType = field(default_factory=VoidType)
+    # The alias name the source used for this type, kept for messages.
+    display: str = field(default="", compare=False)
+
+    def size(self) -> int:
+        return 2
+
+    def __str__(self) -> str:
+        return self.display or f"Ref<{self.inner}>"
 
 
 @dataclass(frozen=True)
 class ClassType(VelaType):
-    # Full path identity (`mod::Name`). Layout data must not change nominal
-    # identity or recursively participate in equality/hash.
+    # Full path identity (`mod::Name`, an instance `mod::Name<mod2::P>`). Layout
+    # data must not change nominal identity or take part in equality/hash.
     name: str = ""
     # The parent class (Storeable for a class without one) and the `type`
     # the class declares as parent: inheritance lives in the type objects.
     parent: ClassType | None = field(default=None, compare=False, repr=False)
     interface: TypeDeclType | None = field(default=None, compare=False, repr=False)
+    # Instance fields with their byte offsets, inherited ones first (vtable at 0).
     fields: tuple[tuple[str, VelaType], ...] = field(default=(), compare=False)
+    offsets: dict[str, int] = field(default_factory=dict, hash=False, compare=False)
     methods: tuple[str, ...] = field(default=(), compare=False)
     vtable_index: dict[str, int] = field(default_factory=dict, hash=False, compare=False)
     total_size: int = field(default=0, compare=False)
-    is_boolean: bool = field(default=False, compare=False)
+    # Whether the class or an ancestor declares OnFree, or a field needs destruction.
+    destructible: bool = field(default=False, compare=False)
+    laid_out: bool = field(default=False, compare=False)
+    # A generic class's instance: the template's key and the type arguments.
+    template: str | None = field(default=None, compare=False)
+    args: tuple[VelaType, ...] = field(default=(), compare=False)
     # Source spelling used in messages.
     display: str = field(default="", compare=False)
+    # This object and its copies spelled through an alias (see `spelled`).
+    spellings: list[ClassType] = field(default_factory=list, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.spellings.append(self)
+
+    def spelled(self, display: str) -> ClassType:
+        """The same class spelled ``display`` in messages; it shares the layout filled later."""
+        return replace(self, display=display)
+
+    @property
+    def canonical(self) -> ClassType:
+        return self.spellings[0]
 
     def complete(self, **layout) -> None:
         """Fill in this class's layout and ancestors once they are known.
 
-        The checker keeps a single ClassType object per class, created when the
-        class is declared, so references resolved before its layout (fields
-        naming later classes) never hold a stale snapshot. Only fields that do
-        not take part in equality or hashing may change.
+        The checker keeps a single ClassType object per class, and its alias
+        spellings share the update, so references resolved before the layout
+        never hold a stale snapshot. Only fields that do not take part in
+        equality or hashing may change.
         """
-        for name, value in layout.items():
-            if self.__dataclass_fields__[name].compare:
-                raise TypeError(f"'{name}' is part of the type's identity")
-            object.__setattr__(self, name, value)
+        _complete(self.spellings, layout)
+
+    @property
+    def copyable(self) -> bool:
+        return not self.destructible
 
     def size(self) -> int:
         return self.total_size
@@ -131,16 +165,43 @@ class TypeDeclType(VelaType):
     display: str = field(default="", compare=False)
     # The `type` this one extends (`type B : A`), set once it is resolved.
     parent: TypeDeclType | None = field(default=None, compare=False, repr=False)
+    # This object and its copies spelled through an alias (see ClassType.spelled).
+    spellings: list[TypeDeclType] = field(default_factory=list, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.spellings.append(self)
+
+    def spelled(self, display: str) -> TypeDeclType:
+        return replace(self, display=display)
+
+    @property
+    def canonical(self) -> TypeDeclType:
+        return self.spellings[0]
 
     def complete(self, **values) -> None:
         """Set the parent of this type's single object (see ClassType.complete)."""
-        for name, value in values.items():
-            if self.__dataclass_fields__[name].compare:
-                raise TypeError(f"'{name}' is part of the type's identity")
-            object.__setattr__(self, name, value)
+        _complete(self.spellings, values)
 
     def __str__(self) -> str:
         return self.display or self.name
+
+
+@dataclass(frozen=True)
+class TypeParamType(VelaType):
+    """A generic parameter seen opaquely in its generic body."""
+    name: str = ""
+    owner: str = ""
+    bound: ClassType | TypeDeclType | None = field(default=None, compare=False)
+
+    def __str__(self) -> str:
+        return self.name
+
+
+@dataclass(frozen=True)
+class SelfType(VelaType):
+    """`Self` in a method's return type: the static class of the receiver at each call."""
+    def __str__(self) -> str:
+        return "Self"
 
 
 # singleton primitive types
@@ -150,19 +211,46 @@ I8 = IntType(bits=8, signed=True)
 U16 = IntType(bits=16, signed=False)
 I16 = IntType(bits=16, signed=True)
 F16 = FloatType(bits=16)
+B8 = BoolType()
+SELF = SelfType()
 NULL_PTR = PtrType_(inner=VoidType())
 
-PRIMITIVE_MAP: dict[str, VelaType] = {
-    "U0": U0, "U8": U8, "I8": I8, "U16": U16, "I16": I16,
-    "F16": F16,
-}
+
+def _complete(spellings: list, values: dict) -> None:
+    for name, value in values.items():
+        if spellings[0].__dataclass_fields__[name].compare:
+            raise TypeError(f"'{name}' is part of the type's identity")
+        for member in spellings:
+            object.__setattr__(member, name, value)
 
 
-def is_bool_like(ty: VelaType) -> bool:
-    """Only references to the resolver-proven standard-library Bool class."""
-    if isinstance(ty, PtrType_) and isinstance(ty.inner, ClassType):
-        return ty.inner.is_boolean
-    return False
+def spelled(ty: VelaType, display: str) -> VelaType:
+    """``ty`` named by the alias ``display`` in messages; primitives keep their own name."""
+    if isinstance(ty, (ClassType, TypeDeclType)):
+        return ty.spelled(display)
+    if isinstance(ty, (PtrType_, RefType)):
+        return replace(ty, display=display)
+    return ty
+
+
+def unspelled(ty: VelaType) -> VelaType:
+    """``ty`` without alias names: an inferred type, such as an address, has no declared spelling."""
+    if isinstance(ty, PtrType_):
+        return PtrType_(unspelled(ty.inner))
+    if isinstance(ty, RefType):
+        return RefType(unspelled(ty.inner))
+    if isinstance(ty, (ClassType, TypeDeclType)):
+        return ty.canonical
+    return ty
+
+
+def is_object(ty: VelaType) -> bool:
+    """A value of a class (or `type`) type: stored inline, never in a register."""
+    return isinstance(ty, (ClassType, TypeDeclType))
+
+
+def is_address(ty: VelaType) -> bool:
+    return isinstance(ty, (PtrType_, RefType))
 
 
 def is_subtype(source: VelaType, target: VelaType) -> bool:
@@ -180,13 +268,39 @@ def is_subtype(source: VelaType, target: VelaType) -> bool:
     return False
 
 
-def is_object_reference(ty: VelaType) -> bool:
-    """A reference to an object: `Ptr<C>` (spelled `C`) for a class or `type` C."""
-    return isinstance(ty, PtrType_) and isinstance(ty.inner, (ClassType, TypeDeclType))
+def substitute_self(ty: VelaType, cls: VelaType | None) -> VelaType:
+    """``ty`` with `Self` replaced by ``cls``."""
+    if cls is None:
+        return ty
+    if isinstance(ty, SelfType):
+        return cls
+    if isinstance(ty, PtrType_):
+        return PtrType_(substitute_self(ty.inner, cls))
+    if isinstance(ty, RefType):
+        return RefType(substitute_self(ty.inner, cls))
+    return ty
 
 
-def types_compatible(target: VelaType, source: VelaType) -> bool:
-    """Check if source can be assigned to target."""
+def contains_self(ty: VelaType) -> bool:
+    if isinstance(ty, SelfType):
+        return True
+    return isinstance(ty, (PtrType_, RefType)) and contains_self(ty.inner)
+
+
+def _upcast(source: VelaType, target: VelaType, self_class: VelaType | None) -> bool:
+    """Pointee conversion of an upcast: D to B when D derives from B (`Self` is the current class)."""
+    if source == target:
+        return True
+    actual = self_class if isinstance(source, SelfType) else source
+    return actual is not None and is_subtype(actual, target) and not isinstance(target, SelfType)
+
+
+def types_compatible(target: VelaType, source: VelaType, self_class: VelaType | None = None) -> bool:
+    """Whether a ``source`` value converts implicitly to ``target``.
+
+    ``self_class`` is the class whose method is being checked: there `Ref<Self>`
+    converts to `Ref` of that class and of its ancestors.
+    """
     if target == source:
         return True
     # numeric widening.  Signed-to-unsigned conversions are always explicit,
@@ -200,13 +314,14 @@ def types_compatible(target: VelaType, source: VelaType) -> bool:
         return False
     if isinstance(target, FloatType) and isinstance(source, FloatType):
         return True
-    # pointer compatibility
-    if isinstance(target, PtrType_) and isinstance(source, PtrType_):
-        if is_object_reference(target):
-            # Upcast only at the object-reference level. Ptr<U0> needs Cast;
-            # the checker admits the `null` literal itself.
-            return is_object_reference(source) and is_subtype(source.inner, target.inner)
-        if isinstance(target.inner, VoidType) or isinstance(source.inner, VoidType):
+    if isinstance(target, RefType):
+        return isinstance(source, RefType) and _upcast(source.inner, target.inner, self_class)
+    if isinstance(target, PtrType_) and isinstance(source, (PtrType_, RefType)):
+        if isinstance(target.inner, VoidType):
             return True
+        if isinstance(source, PtrType_) and isinstance(source.inner, VoidType):
+            return True
+        if is_object(target.inner) or isinstance(target.inner, SelfType):
+            return _upcast(source.inner, target.inner, self_class)
         return target.inner == source.inner
     return False

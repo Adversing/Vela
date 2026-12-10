@@ -36,6 +36,7 @@ class TestKeywords:
         ("ASM",     TokenKind.KW_ASM),
         ("OnAlloc", TokenKind.KW_ONALLOC),
         ("OnFree",  TokenKind.KW_ONFREE),
+        ("primitive", TokenKind.KW_PRIMITIVE),
     ])
     def test_keyword_tokens(self, text, expected_kind):
         tok = first_token(text)
@@ -43,38 +44,33 @@ class TestKeywords:
         assert tok.value == text
 
     @pytest.mark.parametrize("text, expected_kind", [
-        ("true",  TokenKind.IDENTIFIER),
-        ("false", TokenKind.IDENTIFIER),
+        ("true",  TokenKind.TRUE_LITERAL),
+        ("false", TokenKind.FALSE_LITERAL),
         ("null",  TokenKind.NULL_LITERAL),
     ])
     def test_literal_keywords(self, text, expected_kind):
         tok = first_token(text)
         assert tok.kind == expected_kind
 
-    @pytest.mark.parametrize("text, expected_kind", [
-        ("I16", TokenKind.TY_I16),
-        ("U16", TokenKind.TY_U16),
-        ("I8",  TokenKind.TY_I8),
-        ("U8",  TokenKind.TY_U8),
-        ("F16", TokenKind.TY_F16),
-        ("U0",  TokenKind.TY_U0),
-        ("Ptr", TokenKind.TY_PTR),
-    ])
-    def test_type_keywords(self, text, expected_kind):
+    # The prelude declares the primitives, Ptr and Ref (§3.1) and the builtins
+    # as functions (§3.4): the lexer sees ordinary names.
+    @pytest.mark.parametrize("text", ["I16", "U16", "I8", "U8", "F16", "U0", "B8", "Ptr", "Ref"])
+    def test_primitive_and_ptr_names_are_identifiers(self, text):
         tok = first_token(text)
-        assert tok.kind == expected_kind
+        assert tok.kind == TokenKind.IDENTIFIER
+        assert tok.value == text
 
-    @pytest.mark.parametrize("text, expected_kind", [
-        ("Malloc", TokenKind.BI_MALLOC),
-        ("Free",   TokenKind.BI_FREE),
-        ("Init",   TokenKind.BI_INIT),
-        ("SizeOf", TokenKind.BI_SIZEOF),
-        ("Cast",   TokenKind.BI_CAST),
-        ("Print",  TokenKind.BI_PRINT),
-    ])
-    def test_builtin_keywords(self, text, expected_kind):
+    @pytest.mark.parametrize("text", ["Malloc", "Free", "Init", "SizeOf", "Cast", "Print"])
+    def test_builtin_names_are_identifiers(self, text):
         tok = first_token(text)
-        assert tok.kind == expected_kind
+        assert tok.kind == TokenKind.IDENTIFIER
+        assert tok.value == text
+
+    def test_ellipsis_is_one_token(self):
+        assert token_kinds("U0 Print(...);")[:5] == [
+            TokenKind.IDENTIFIER, TokenKind.IDENTIFIER, TokenKind.LPAREN,
+            TokenKind.ELLIPSIS, TokenKind.RPAREN,
+        ]
 
 
 class TestOperators:
@@ -310,12 +306,12 @@ class TestCharLiterals:
 class TestBoolLiterals:
     def test_true(self):
         tok = first_token("true")
-        assert tok.kind == TokenKind.IDENTIFIER
+        assert tok.kind == TokenKind.TRUE_LITERAL
         assert tok.value == "true"
 
     def test_false(self):
         tok = first_token("false")
-        assert tok.kind == TokenKind.IDENTIFIER
+        assert tok.kind == TokenKind.FALSE_LITERAL
         assert tok.value == "false"
 
 
@@ -353,7 +349,7 @@ class TestComments:
     def test_double_slash_comment_stops_at_newline(self, newline):
         tokens = tokenize(f"// this is a comment{newline}I16 x;")
         assert [token.kind for token in tokens] == [
-            TokenKind.TY_I16,
+            TokenKind.IDENTIFIER,
             TokenKind.IDENTIFIER,
             TokenKind.SEMICOLON,
             TokenKind.EOF,
@@ -389,7 +385,7 @@ class TestComments:
 Computes $x^2$.
 */
 I16""")
-        assert tokens[0].kind == TokenKind.TY_I16
+        assert tokens[0].kind == TokenKind.IDENTIFIER and tokens[0].value == "I16"
         assert tokens[1].kind == TokenKind.EOF
 
     @pytest.mark.parametrize(
@@ -502,8 +498,8 @@ class TestMultiLine:
         tokens = tokenize(source)
         kinds = [t.kind for t in tokens if t.kind != TokenKind.EOF]
         assert kinds == [
-            TokenKind.TY_I16, TokenKind.IDENTIFIER, TokenKind.ASSIGN, TokenKind.INT_LITERAL, TokenKind.SEMICOLON,
-            TokenKind.TY_I16, TokenKind.IDENTIFIER, TokenKind.ASSIGN, TokenKind.INT_LITERAL, TokenKind.SEMICOLON,
+            TokenKind.IDENTIFIER, TokenKind.IDENTIFIER, TokenKind.ASSIGN, TokenKind.INT_LITERAL, TokenKind.SEMICOLON,
+            TokenKind.IDENTIFIER, TokenKind.IDENTIFIER, TokenKind.ASSIGN, TokenKind.INT_LITERAL, TokenKind.SEMICOLON,
         ]
 
     def test_function_signature(self):
@@ -511,9 +507,9 @@ class TestMultiLine:
         tokens = tokenize(source)
         kinds = [t.kind for t in tokens if t.kind != TokenKind.EOF]
         assert kinds == [
-            TokenKind.TY_I16, TokenKind.IDENTIFIER, TokenKind.LPAREN,
-            TokenKind.TY_I16, TokenKind.IDENTIFIER, TokenKind.COMMA,
-            TokenKind.TY_I16, TokenKind.IDENTIFIER, TokenKind.RPAREN,
+            TokenKind.IDENTIFIER, TokenKind.IDENTIFIER, TokenKind.LPAREN,
+            TokenKind.IDENTIFIER, TokenKind.IDENTIFIER, TokenKind.COMMA,
+            TokenKind.IDENTIFIER, TokenKind.IDENTIFIER, TokenKind.RPAREN,
         ]
 
     @pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"])

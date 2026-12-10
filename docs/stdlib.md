@@ -18,62 +18,75 @@ to find each API; it does not duplicate method prototypes.
 
 ## Importing modules
 
-`Bool`, `true`, `false`, `Int`, `Char`, `Float`, `String`, `Array`, `Matrix`,
-`NULL` and `Storeable` form the prelude: every module can use them without an
-import, and their modules are loaded only when used. Other modules are reached
-with a path, either written in place or imported:
+Only the prelude, `stdlib/core/prelude.vl`, is visible without an import: the
+primitive types `U0`, `U8`, `I8`, `U16`, `I16`, `F16` and `B8`, `Ptr` and
+`Ref`, and the functions `Init`, `Cast`, `SizeOf`, `Free`, `Print` and
+`Malloc`. Every other name of the standard library, `Int`, `Bool`, `String`,
+`Array`, `Matrix` and `Storeable` included, is reached with a path,
+either written in place or imported:
 
 ```vl
 module app {
     import stdlib::math::{InRange};
+    import stdlib::types::int::{Int};
 
     I16 main() {
-        Bool inside = InRange(12, 0, 10);
-        I16 result = inside.ToInt() + stdlib::math::Abs(-2);
-        ret result;
+        Int boxed = 5;
+        if (InRange(12, 0, 10)) {
+            ret 0;
+        }
+        ret boxed.GetValue() + stdlib::math::Abs(-2);
     }
 }
 ```
 
 `import stdlib::{math};` brings only the module name (`math::Abs(-5)`);
-`import stdlib::math::*;` brings all its elements. `Storeable` is also the
-implicit base of every class.
+`import stdlib::math::*;` brings all its elements. `Storeable` is the
+implicit base of every class whether or not it is imported. A name of the
+standard library that is used without its import is an error whose hint gives
+the import to write, for example `import stdlib::types::int::{Int};`.
 
 ## Module index
 
 | Module | Source | Purpose |
 | --- | --- | --- |
+| `prelude` | `stdlib/core/prelude.vl` | The primitive types, `Ptr`, `Ref` and the core functions, visible everywhere. |
+| `storeable` | `stdlib/core/storeable.vl` | The root class of every object: lifecycle, size, `Pointer()` and `Reference()`. |
 | `math` | `stdlib/math.vl` | Integer arithmetic, range, parity, power, greatest-common-divisor, and sign helpers. |
-| `storeable` | `stdlib/core/storeable.vl` | Default object lifecycle and low-level object-reference inspection. |
-| `array` | `stdlib/types/array.vl` | Heap-backed, mutable `I16` sequences with fixed capacity and an active length. |
-| `bool` | `stdlib/types/bool.vl` | Canonical static `true`/`false` objects, boxed `I8` truth values, and logical operations. |
+| `array` | `stdlib/types/array.vl` | `Array<T>`: a heap-backed, mutable sequence of `T` with fixed capacity and an active length; `Sum`, `Min` and `Max` of an `Array<I16>`. |
+| `bool` | `stdlib/types/bool.vl` | `Bool`, the box class of `B8`, with logical operations. |
 | `char` | `stdlib/types/char.vl` | Boxed `U8` code units with ASCII classification and conversion helpers. |
 | `float` | `stdlib/types/float.vl` | Boxed `F16` arithmetic, comparison, and range operations. |
 | `int` | `stdlib/types/int.vl` | Boxed `I16` arithmetic, comparison, parity, range, and GCD operations. |
 | `matrix` | `stdlib/types/matrix.vl` | Heap-backed row-major `I16` matrices. |
-| `null` | `stdlib/types/null.vl` | The generic pointer alias `NULL`; the `null` literal remains built into Vela. |
-| `string` | `stdlib/types/string.vl` | Borrowed byte-string views, searches, comparisons, and bounded copying. |
+| `string` | `stdlib/types/string.vl` | Borrowed zero-terminated byte-string views, searches, comparisons, and bounded copying. |
 
 ## Reference conventions
 
-- Predicate-like APIs return the shared static `true` or `false` object. Results
-  live for the program lifetime without allocation or cleanup. Direct predicate
-  calls in conditions do not leak.
-- Logical combinators borrow their `Bool` operands and return shared static
-  results. `Bool.GetValue() -> I8` remains the explicit payload boundary.
-- Canonical truth objects are read-only; writes through aliases trap. `Free` is
-  a safe no-op for static storage, including aliases and interior addresses, and
-  skips destructor hooks. An explicit `Init<Bool>(val: ...)` creates an
-  independent mutable heap object that its owner must free; outside
-  `bool.vl` the compiler warns about it, so programs use `true`/`false`. Nonzero payloads
-  remain truthy; `Bool.Equals` and `Bool.Xor` compare raw payloads.
+- Predicates return `B8`, so a predicate call is a condition as it is:
+  `if (n.IsEven())`. `Bool` is an ordinary box class for code that wants a
+  truth value as an object; its operations return `B8`.
+- Box classes (`Int`, `Char`, `Float`, `Bool`) are copyable objects with one
+  `OnAlloc` parameter, so a primitive value becomes one by autoboxing:
+  `Int n = 5;`.
+- `Array<T>` and `Matrix` own heap memory and declare `OnFree`, so they are
+  not copyable: share them with `Ref` (`Sum(values.Reference())`,
+  `a.MulWith(b.Reference())`), or keep them on the heap with `Init<Ptr<T>>`.
+  They are destroyed at the end of their scope, or by `Free` on the heap.
+  `Array<T>` with a `T` that is not copyable cannot be instantiated, because
+  `Get` copies a `T`: use `Array<Ptr<T>>`.
+- `String` is a view of a zero-terminated text that it does not own:
+  `String s = "text";` and `Init<String>(buffer)` measure the length of the
+  text. `Print(s)` prints the text.
+- Addresses have pointer types: an API that takes or returns memory uses `Ptr`
+  or `Ref`, never an `I16`.
 - Ownership is explicit. Constructors and methods document whether memory is
   borrowed, allocated, transferred, or released.
 - Operations that omit bounds or domain checks say so in their docblocks and
   identify the caller's preconditions.
 - Integer and floating-point behavior is described using Vela's concrete
-  primitive types (`I16`, `I8`, `U8`, `F16`, and pointer types), rather than
-  host-language assumptions.
+  primitive types (`I16`, `I8`, `U8`, `F16`, `B8`, and pointer types), rather
+  than host-language assumptions.
 
 For the complete reference, open the declaration in its `.vl` source file or
 use hover, completion details, or signature help in the Vela extension.

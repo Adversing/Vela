@@ -1,28 +1,29 @@
 /*@docs
-Provides the boxed signed-integer type `Int`.
+Provides `Int`, the box class of the signed integer type `I16`.
 
-`Int` belongs to the prelude: every module uses it without an import.
+Import it with `import stdlib::types::int::{Int};`.
 */
 module int {
-    import stdlib::types::{bool};
-
     /*@docs
-    Wraps one `I16` value and provides non-mutating signed arithmetic,
+    Boxes one `I16` value and provides non-mutating signed arithmetic,
     comparison, range, and number-theory helpers.
 
-    Predicate methods return shared static `Bool` objects. Results live for the
-    program lifetime; no allocation or `Free` is required.
+    An `I16` converts to an `Int` wherever an object is initialized, assigned,
+    passed or returned. Predicates return `B8`. `Int` is copyable: copying one
+    copies its value, and a local `Int` lives in its function's frame.
 
     ```vela
     module app {
-        import stdlib::types::{int, bool};
+        import stdlib::types::int::{Int};
 
         I16 main() {
-            Int number = Init<Int>(val: -12);
-            Bool negative = number.IsNegative();
-            I16 result = negative.ToInt();
-            Free(number);
-            ret result;
+            Int number = -12;
+            Int copy = number;
+            copy = 5;
+            if (number.IsNegative()) {
+                ret copy.Add(number.Abs());
+            }
+            ret 0;
         }
     }
     ```
@@ -75,42 +76,27 @@ module int {
         }
 
         /*@docs
-        Returns a shared static `Bool` that is true when `value` is greater
-        than zero, otherwise false.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` when `value` is greater
+        than zero, otherwise `false`.
         */
-        [[visible]] Bool IsPositive() {
-            if (value > 0) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 IsPositive() {
+            ret value > 0;
         }
 
         /*@docs
-        Returns a shared static `Bool` that is true when `value` is less than
-        zero, otherwise false.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` when `value` is less than
+        zero, otherwise `false`.
         */
-        [[visible]] Bool IsNegative() {
-            if (value < 0) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 IsNegative() {
+            ret value < 0;
         }
 
         /*@docs
-        Returns a shared static `Bool` that is true when `value` equals zero,
-        otherwise false.
-
-        The shared static result needs no allocation or `Free`.
+        Returns `true` when `value` equals zero,
+        otherwise `false`.
         */
-        [[visible]] Bool IsZero() {
-            if (value == 0) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 IsZero() {
+            ret value == 0;
         }
 
         /*@docs
@@ -183,79 +169,56 @@ module int {
         }
 
         /*@docs
-        Returns a shared static `Bool` that is true when `value` is divisible
-        by two, otherwise false.
+        Returns `true` when `value` is divisible
+        by two, otherwise `false`.
 
         This also classifies negative even values correctly.
-        The shared static result needs no allocation or `Free`.
         */
-        [[visible]] Bool IsEven() {
-            if (value % 2 == 0) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 IsEven() {
+            ret value % 2 == 0;
         }
 
         /*@docs
-        Returns a shared static `Bool` that is true when `value` has a
-        nonzero remainder after division by two, otherwise false.
+        Returns `true` when `value` has a
+        nonzero remainder after division by two, otherwise `false`.
 
         This also classifies negative odd values correctly.
-        The shared static result needs no allocation or `Free`.
         */
-        [[visible]] Bool IsOdd() {
-            if (value % 2 != 0) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 IsOdd() {
+            ret value % 2 != 0;
         }
 
         /*@docs
         Compares the wrapped value with `other` for equality.
 
         - `other`: the `I16` value to compare.
-        - Returns: a shared static `Bool` that is true when equal, otherwise
-          false.
-
-        The shared static result needs no allocation or `Free`.
+        - Returns: `true` when equal, otherwise
+          `false`.
         */
-        [[visible]] Bool Equals(I16 other) {
-            if (value == other) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 Equals(I16 other) {
+            ret value == other;
         }
 
         /*@docs
         Performs a signed comparison with `other`.
 
         - `other`: the `I16` comparison operand.
-        - Returns: a shared static `Bool` that is true when `value < other`,
-          otherwise false.
-
-        The shared static result needs no allocation or `Free`.
+        - Returns: `true` when `value < other`,
+          otherwise `false`.
         */
-        [[visible]] Bool LessThan(I16 other) {
-            if (value < other) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 LessThan(I16 other) {
+            ret value < other;
         }
 
         /*@docs
         Performs a signed comparison with `other`.
 
         - `other`: the `I16` comparison operand.
-        - Returns: a shared static `Bool` that is true when `value > other`,
-          otherwise false.
-
-        The shared static result needs no allocation or `Free`.
+        - Returns: `true` when `value > other`,
+          otherwise `false`.
         */
-        [[visible]] Bool GreaterThan(I16 other) {
-            if (value > other) {
-                ret true;
-            }
-            ret false;
+        [[visible]] B8 GreaterThan(I16 other) {
+            ret value > other;
         }
 
         /*@docs
@@ -356,20 +319,13 @@ module int {
 
         - `lo`: inclusive lower bound.
         - `hi`: inclusive upper bound.
-        - Returns: a shared static `Bool` that is true when `value >= lo` and
-          `value <= hi`, otherwise false.
+        - Returns: `true` when `value >= lo` and
+          `value <= hi`, otherwise `false`.
 
-        Reversed bounds produce false. Does not mutate `value`.
-        The shared static result needs no allocation or `Free`.
+        Reversed bounds produce `false`. Does not mutate `value`.
         */
-        [[visible]] Bool Between(I16 lo, I16 hi) {
-            if (value < lo) {
-                ret false;
-            }
-            if (value > hi) {
-                ret false;
-            }
-            ret true;
+        [[visible]] B8 Between(I16 lo, I16 hi) {
+            ret value >= lo && value <= hi;
         }
 
         /*@docs

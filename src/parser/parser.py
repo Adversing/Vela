@@ -3,14 +3,14 @@ from __future__ import annotations
 from src.errors import ParseError, SourceLocation
 from src.lexer.tokens import Token, TokenKind
 from src.parser.ast_nodes import (
-    AddressOfExpr, AliasDecl, AsmBinding, AsmBlock, Assignment, BaseInit,
-    BinaryExpr, CallExpr, CastExpr, CharLiteral,
+    AddressOfExpr, AliasDecl, Argument, AsmBinding, AsmBlock, Assignment, BaseInit,
+    BinaryExpr, BoolLiteral, CallExpr, CharLiteral,
     ClassDecl, DerefExpr, Expr, ExprStmt, FieldAccessExpr,
-    FloatLiteral, ForStmt, FreeStmt, FunctionDecl, IdentifierExpr,
-    IfStmt, ImportDecl, ImportItem, IndexExpr, InitExpr, IntLiteral,
-    MallocExpr, MethodCallExpr, ModuleDecl, MultiDispatchExpr,
-    NamedType, NullLiteral, ParamDecl, PrintStmt, Program,
-    PtrType, ReturnStmt, SizeOfExpr, Stmt, StringLiteral,
+    FloatLiteral, ForStmt, FunctionDecl, GenericParam, IdentifierExpr,
+    IfStmt, ImportDecl, ImportItem, IndexExpr, IntLiteral,
+    MethodCallExpr, ModuleDecl, MultiDispatchExpr,
+    NamedType, NullLiteral, ParamDecl, PrimitiveDecl, Program,
+    ReturnStmt, Stmt, StringLiteral,
     TypeDecl, TypeExpr, UnaryExpr, VarDecl, WhileStmt,
 )
 
@@ -87,16 +87,14 @@ class Parser:
         return self._advance()
 
     def _expect_module_name(self, msg: str = "expected module name") -> Token:
-        # `null` is a public stdlib module. It remains a reserved literal in
-        # expression/declaration positions and is accepted only as a path name.
-        if self._at(TokenKind.IDENTIFIER, TokenKind.NULL_LITERAL):
+        if self._at(TokenKind.IDENTIFIER):
             return self._advance()
         token = self._cur()
         raise ParseError(
             msg,
             token.location,
             span=token.span,
-            hint="insert an identifier (or the stdlib module name 'null')",
+            hint="insert an identifier",
         )
 
     def _kind_label(self, kind: TokenKind) -> str:
@@ -211,9 +209,7 @@ class Parser:
         """identifier (:: identifier)*, returned as one token spelled with `::`."""
         token = first or self._expect(TokenKind.IDENTIFIER)
         segments = [token.value]
-        while self._at(TokenKind.DOUBLE_COLON) and self._peek(1).kind in (
-            TokenKind.IDENTIFIER, TokenKind.NULL_LITERAL,
-        ):
+        while self._at(TokenKind.DOUBLE_COLON) and self._peek(1).kind == TokenKind.IDENTIFIER:
             self._advance()
             segments.append(self._advance().value)
         if len(segments) == 1:
@@ -230,6 +226,8 @@ class Parser:
             node = self._parse_class()
         elif self._at(TokenKind.KW_TYPE):
             node = self._parse_type_decl()
+        elif self._at(TokenKind.KW_PRIMITIVE):
+            node = self._parse_primitive()
         else:
             # function or global variable: starts with a type
             node = self._parse_func_or_var()
@@ -254,15 +252,38 @@ class Parser:
         self._expect(TokenKind.SEMICOLON)
         return AliasDecl(name=name, target_type=ty, location=loc)
 
+    def _parse_primitive(self) -> PrimitiveDecl:
+        loc = self._loc()
+        self._expect(TokenKind.KW_PRIMITIVE)
+        name = self._expect(TokenKind.IDENTIFIER).value
+        params = self._parse_generic_params() if self._at(TokenKind.LT) else []
+        self._expect(TokenKind.SEMICOLON)
+        return PrimitiveDecl(name=name, generic_params=params, location=loc)
+
+    def _parse_generic_params(self) -> list[GenericParam]:
+        """`< identifier (: qualified-name)? (, ...)* >`"""
+        self._expect(TokenKind.LT)
+        params: list[GenericParam] = []
+        while True:
+            token = self._expect(TokenKind.IDENTIFIER)
+            bound = self._parse_path().value if self._match(TokenKind.COLON) else None
+            params.append(GenericParam(name=token.value, bound=bound, location=token.location))
+            if not self._match(TokenKind.COMMA):
+                break
+        self._expect(TokenKind.GT)
+        return params
+
     def _parse_class(self) -> ClassDecl:
         loc = self._loc()
         self._expect(TokenKind.KW_CLASS)
         name = self._expect(TokenKind.IDENTIFIER).value
+        generic_params = self._parse_generic_params() if self._at(TokenKind.LT) else []
         parent = None
         if self._match(TokenKind.COLON):
-            parent = self._parse_path().value
+            parent = self._parse_type_expr()
         self._expect(TokenKind.LBRACE)
-        cls = ClassDecl(name=name, parent=parent, fields=[], methods=[], location=loc)
+        cls = ClassDecl(name=name, parent=parent, fields=[], methods=[],
+                        generic_params=generic_params, location=loc)
         while not self._at(TokenKind.RBRACE, TokenKind.EOF):
             self._parse_class_member(cls)
         self._expect(TokenKind.RBRACE)
@@ -304,7 +325,14 @@ class Parser:
             saved = self._pos
             ty = self._parse_type_expr()
             if self._at(TokenKind.IDENTIFIER):
-                name_tok = self._peek()
+                if self._peek(1).kind == TokenKind.LT:
+                    token = self._peek(1)
+                    raise ParseError(
+                        f"method '{self._cur().value}' cannot declare type parameters",
+                        token.location,
+                        span=token.span,
+                        hint="make the class generic, or declare a generic module function",
+                    )
                 if self._peek(1).kind == TokenKind.LPAREN:
                     # method
                     name = self._advance().value
@@ -342,15 +370,14 @@ class Parser:
         base_init = None
         if self._at(TokenKind.COLON):
             init_loc = self._advance().location
-            class_name = self._parse_path().value
-            base_init = BaseInit(
-                class_name=class_name,
-                kwargs=self._parse_named_args(),
-                location=init_loc,
-            )
+            parent_type = self._parse_type_expr()
+            self._expect(TokenKind.LPAREN)
+            args = self._parse_arg_list()
+            self._expect(TokenKind.RPAREN)
+            base_init = BaseInit(parent_type=parent_type, args=args, location=init_loc)
         body = self._parse_block()
         return FunctionDecl(
-            return_type=NamedType(name="U0"), name="OnAlloc", params=params,
+            return_type=None, name="OnAlloc", params=params,
             body=body, base_init=base_init, location=loc,
         )
 
@@ -360,7 +387,7 @@ class Parser:
         if self._match(TokenKind.LPAREN):
             self._expect(TokenKind.RPAREN)
         body = self._parse_block()
-        return FunctionDecl(return_type=NamedType(name="U0"), name="OnFree", params=[], body=body, location=loc)
+        return FunctionDecl(return_type=None, name="OnFree", params=[], body=body, location=loc)
 
     def _parse_type_decl(self) -> TypeDecl:
         loc = self._loc()
@@ -368,7 +395,7 @@ class Parser:
         name = self._expect(TokenKind.IDENTIFIER).value
         parent = None
         if self._match(TokenKind.COLON):
-            parent = self._parse_path().value
+            parent = self._parse_type_expr()
         self._expect(TokenKind.LBRACE)
         td = TypeDecl(name=name, parent=parent, methods=[], location=loc)
         while not self._at(TokenKind.RBRACE, TokenKind.EOF):
@@ -395,19 +422,17 @@ class Parser:
         return td
 
     def _is_type_start(self) -> bool:
-        return self._at(
-            TokenKind.TY_U0, TokenKind.TY_U8, TokenKind.TY_I8,
-            TokenKind.TY_U16, TokenKind.TY_I16, TokenKind.TY_F16,
-            TokenKind.TY_PTR, TokenKind.IDENTIFIER,
-        )
+        return self._at(TokenKind.IDENTIFIER)
 
     def _parse_func_or_var(self):
         loc = self._loc()
         ty = self._parse_type_expr()
         name = self._expect(TokenKind.IDENTIFIER).value
 
-        if self._at(TokenKind.LPAREN):
+        if self._at(TokenKind.LPAREN, TokenKind.LT):
+            generic_params = self._parse_generic_params() if self._at(TokenKind.LT) else []
             fn = self._parse_function_body(ty, name)
+            fn.generic_params = generic_params
             fn.location = loc
             return fn
 
@@ -420,14 +445,15 @@ class Parser:
 
     def _parse_function_body(self, ret_type: TypeExpr, name: str) -> FunctionDecl:
         self._expect(TokenKind.LPAREN)
-        params = self._parse_param_list()
+        variadic = self._match(TokenKind.ELLIPSIS) is not None
+        params = [] if variadic else self._parse_param_list()
         self._expect(TokenKind.RPAREN)
-        if self._at(TokenKind.SEMICOLON):
-            # skeleton declaration with no body
-            self._advance()
-            return FunctionDecl(return_type=ret_type, name=name, params=params, body=[], is_skeleton=True)
-        body = self._parse_block()
-        return FunctionDecl(return_type=ret_type, name=name, params=params, body=body)
+        fn = FunctionDecl(return_type=ret_type, name=name, params=params, variadic=variadic)
+        if self._match(TokenKind.SEMICOLON):
+            fn.has_body = False
+        else:
+            fn.body = self._parse_block()
+        return fn
 
     def _parse_param_list(self) -> list[ParamDecl]:
         params: list[ParamDecl] = []
@@ -444,29 +470,49 @@ class Parser:
         name = self._expect(TokenKind.IDENTIFIER).value
         return ParamDecl(type_expr=ty, name=name, location=loc)
 
-    def _parse_type_expr(self) -> TypeExpr:
+    def _parse_type_expr(self) -> NamedType:
+        """qualified-name type-arguments?"""
         loc = self._loc()
-        if self._match(TokenKind.TY_PTR):
-            self._expect(TokenKind.LT)
-            inner = self._parse_type_expr()
-            self._expect(TokenKind.GT)
-            return PtrType(inner=inner, location=loc)
-        tok = self._advance()
-        if tok.kind in (TokenKind.IDENTIFIER, TokenKind.NULL_LITERAL) and self._at(TokenKind.DOUBLE_COLON):
+        tok = self._cur()
+        if tok.kind != TokenKind.IDENTIFIER:
+            raise ParseError(
+                f"expected type, got {self._token_label(tok)}",
+                loc,
+                span=tok.span,
+                hint="use a primitive type, class name, alias, or Ptr<T>",
+            )
+        self._advance()
+        if self._at(TokenKind.DOUBLE_COLON):
             tok = self._parse_path(tok)
-        type_map = {
-            TokenKind.TY_U0: "U0", TokenKind.TY_U8: "U8", TokenKind.TY_I8: "I8",
-            TokenKind.TY_U16: "U16", TokenKind.TY_I16: "I16", TokenKind.TY_F16: "F16",
-            TokenKind.IDENTIFIER: tok.value,
-        }
-        if tok.kind in type_map:
-            return NamedType(name=type_map[tok.kind], location=loc)
-        raise ParseError(
-            f"expected type, got {self._token_label(tok)}",
-            loc,
-            span=tok.span,
-            hint="use a primitive type, class name, alias, or Ptr<T>",
-        )
+        args: list[TypeExpr] = []
+        if self._match(TokenKind.LT):
+            args.append(self._parse_type_expr())
+            while self._match(TokenKind.COMMA):
+                args.append(self._parse_type_expr())
+            self._expect(TokenKind.GT)
+        return NamedType(name=tok.value, args=args, location=loc, span=tok.span)
+
+    def _try_parse_type_args(self, *followers: TokenKind) -> list[TypeExpr] | None:
+        """`<types>` when the list closes with `>` followed by one of ``followers``; else None.
+
+        This decides whether `<` opens type arguments or is a comparison, as in C#.
+        """
+        if not self._at(TokenKind.LT):
+            return None
+        saved = self._pos
+        try:
+            self._advance()
+            args = [self._parse_type_expr()]
+            while self._match(TokenKind.COMMA):
+                args.append(self._parse_type_expr())
+            self._expect(TokenKind.GT)
+        except ParseError:
+            self._pos = saved
+            return None
+        if not self._at(*followers):
+            self._pos = saved
+            return None
+        return args
 
     def _parse_block(self) -> list[Stmt]:
         self._expect(TokenKind.LBRACE)
@@ -487,10 +533,6 @@ class Parser:
             return self._parse_while()
         if self._at(TokenKind.KW_ASM):
             return self._parse_asm()
-        if self._at(TokenKind.BI_FREE):
-            return self._parse_free_stmt()
-        if self._at(TokenKind.BI_PRINT):
-            return self._parse_print_stmt()
 
         # variable declaration inside function body
         if self._is_type_start() and self._is_local_var_decl():
@@ -578,27 +620,6 @@ class Parser:
         self._expect(TokenKind.RPAREN)
         body = self._parse_block()
         return WhileStmt(condition=cond, body=body, location=loc)
-
-    def _parse_free_stmt(self) -> FreeStmt:
-        loc = self._loc()
-        self._expect(TokenKind.BI_FREE)
-        self._expect(TokenKind.LPAREN)
-        expr = self._parse_expr()
-        self._expect(TokenKind.RPAREN)
-        self._expect(TokenKind.SEMICOLON)
-        return FreeStmt(expr=expr, location=loc)
-
-    def _parse_print_stmt(self) -> PrintStmt:
-        loc = self._loc()
-        self._expect(TokenKind.BI_PRINT)
-        self._expect(TokenKind.LPAREN)
-        val = self._parse_expr()
-        fmt = None
-        if self._match(TokenKind.COMMA):
-            fmt = self._parse_expr()
-        self._expect(TokenKind.RPAREN)
-        self._expect(TokenKind.SEMICOLON)
-        return PrintStmt(value=val, fmt=fmt, location=loc)
 
     def _parse_asm(self) -> AsmBlock:
         loc = self._loc()
@@ -832,53 +853,21 @@ class Parser:
             tok = self._advance()
             return CharLiteral(value=tok.value, location=loc, span=tok.span)
 
-        if self._at(TokenKind.NULL_LITERAL) and self._peek(1).kind != TokenKind.DOUBLE_COLON:
+        if self._at(TokenKind.TRUE_LITERAL, TokenKind.FALSE_LITERAL):
+            tok = self._advance()
+            return BoolLiteral(value=tok.kind == TokenKind.TRUE_LITERAL, location=loc, span=tok.span)
+
+        if self._at(TokenKind.NULL_LITERAL):
             tok = self._advance()
             return NullLiteral(location=loc, span=tok.span)
-        if self._at(TokenKind.NULL_LITERAL):
-            # `null` is also the stdlib module name: a path that starts with it.
-            tok = self._parse_path(self._advance())
-            if self._match(TokenKind.LPAREN):
-                args = self._parse_arg_list()
-                self._expect(TokenKind.RPAREN)
-                return CallExpr(callee=IdentifierExpr(name=tok.value, location=loc, span=tok.span),
-                                args=args, location=loc, span=tok.span)
-            return IdentifierExpr(name=tok.value, location=loc, span=tok.span)
 
         # multi-dispatch: {a, b}.method(args)
         if self._at(TokenKind.LBRACE):
             return self._parse_multi_dispatch_or_set()
 
-        # Init<T>(...)
-        if self._at(TokenKind.BI_INIT):
-            return self._parse_init_expr()
-
-        # Malloc(size)
-        if self._at(TokenKind.BI_MALLOC):
-            return self._parse_malloc_expr()
-
-        # SizeOf(T)
-        if self._at(TokenKind.BI_SIZEOF):
-            return self._parse_sizeof_expr()
-
-        # Cast<T>(expr)
-        if self._at(TokenKind.BI_CAST):
-            return self._parse_cast_expr()
-
-        # Identifier, qualified path, or function call
+        # Name, qualified path, or call
         if self._at(TokenKind.IDENTIFIER):
-            tok = self._parse_path()
-            if self._at(TokenKind.LPAREN):
-                self._advance()
-                args = self._parse_arg_list()
-                self._expect(TokenKind.RPAREN)
-                return CallExpr(
-                    callee=IdentifierExpr(name=tok.value, location=loc, span=tok.span),
-                    args=args,
-                    location=loc,
-                    span=tok.span,
-                )
-            return IdentifierExpr(name=tok.value, location=loc, span=tok.span)
+            return self._parse_name_or_call()
 
         # Parenthesized expr
         if self._at(TokenKind.LPAREN):
@@ -895,53 +884,35 @@ class Parser:
             hint="expected a literal, identifier, function call, or parenthesized expression",
         )
 
-    def _parse_init_expr(self) -> InitExpr:
-        loc = self._loc()
-        self._expect(TokenKind.BI_INIT)
-        self._expect(TokenKind.LT)
-        class_name = self._parse_path().value
-        self._expect(TokenKind.GT)
-        return InitExpr(class_name=class_name, kwargs=self._parse_named_args(), location=loc)
+    def _parse_name_or_call(self) -> Expr:
+        """`a::B<T>::c<U>(args)`: a path whose segments may carry type arguments.
 
-    def _parse_named_args(self) -> list[tuple[str, Expr]]:
-        self._expect(TokenKind.LPAREN)
-        kwargs: list[tuple[str, Expr]] = []
-        while not self._at(TokenKind.RPAREN, TokenKind.EOF):
-            key = self._expect(TokenKind.IDENTIFIER).value
-            self._expect(TokenKind.COLON)
-            val = self._parse_expr()
-            kwargs.append((key, val))
-            if not self._match(TokenKind.COMMA):
-                break
-        self._expect(TokenKind.RPAREN)
-        return kwargs
-
-    def _parse_malloc_expr(self) -> MallocExpr:
+        `<` after a segment opens type arguments only when a type list closed by
+        `>` follows and is itself followed by `(` or `::`; otherwise it compares.
+        """
         loc = self._loc()
-        self._expect(TokenKind.BI_MALLOC)
-        self._expect(TokenKind.LPAREN)
-        size = self._parse_expr()
+        first = self._advance()
+        names = [first.value]
+        segment_args: dict[int, list[TypeExpr]] = {}
+        while True:
+            args = self._try_parse_type_args(TokenKind.LPAREN, TokenKind.DOUBLE_COLON)
+            if args is not None:
+                segment_args[len(names) - 1] = args
+            if self._at(TokenKind.DOUBLE_COLON) and self._peek(1).kind == TokenKind.IDENTIFIER:
+                self._advance()
+                names.append(self._advance().value)
+                continue
+            break
+        callee = IdentifierExpr(name="::".join(names), location=loc, span=first.span)
+        if not self._at(TokenKind.LPAREN):
+            callee.segment_args = segment_args
+            return callee
+        type_args = segment_args.pop(len(names) - 1, [])
+        callee.segment_args = segment_args
+        self._advance()
+        args = self._parse_arg_list()
         self._expect(TokenKind.RPAREN)
-        return MallocExpr(size=size, location=loc)
-
-    def _parse_sizeof_expr(self) -> SizeOfExpr:
-        loc = self._loc()
-        self._expect(TokenKind.BI_SIZEOF)
-        self._expect(TokenKind.LPAREN)
-        ty = self._parse_type_expr()
-        self._expect(TokenKind.RPAREN)
-        return SizeOfExpr(target_type=ty, location=loc)
-
-    def _parse_cast_expr(self) -> CastExpr:
-        loc = self._loc()
-        self._expect(TokenKind.BI_CAST)
-        self._expect(TokenKind.LT)
-        ty = self._parse_type_expr()
-        self._expect(TokenKind.GT)
-        self._expect(TokenKind.LPAREN)
-        operand = self._parse_expr()
-        self._expect(TokenKind.RPAREN)
-        return CastExpr(target_type=ty, operand=operand, location=loc)
+        return CallExpr(callee=callee, type_args=type_args, args=args, location=loc, span=first.span)
 
     def _parse_multi_dispatch_or_set(self) -> Expr:
         loc = self._loc()
@@ -959,11 +930,20 @@ class Parser:
         self._expect(TokenKind.RPAREN)
         return MultiDispatchExpr(targets=targets, method=method, args=args, location=loc)
 
-    def _parse_arg_list(self) -> list[Expr]:
-        args: list[Expr] = []
+    def _parse_arg_list(self) -> list[Argument]:
+        """Arguments: positional `expr` or named `name: expr`, in source order."""
+        args: list[Argument] = []
         if self._at(TokenKind.RPAREN):
             return args
-        args.append(self._parse_expr())
+        args.append(self._parse_argument())
         while self._match(TokenKind.COMMA):
-            args.append(self._parse_expr())
+            args.append(self._parse_argument())
         return args
+
+    def _parse_argument(self) -> Argument:
+        loc = self._loc()
+        if self._at(TokenKind.IDENTIFIER) and self._peek(1).kind == TokenKind.COLON:
+            name = self._advance().value
+            self._advance()
+            return Argument(name=name, value=self._parse_expr(), location=loc)
+        return Argument(value=self._parse_expr(), location=loc)

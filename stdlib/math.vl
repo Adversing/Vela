@@ -3,24 +3,20 @@ Provides unit-agnostic helpers for signed 16-bit integer arithmetic.
 
 All arguments are passed by value, and these functions do not mutate caller
 state. Arithmetic results use `I16` machine operations without overflow
-reporting. Predicate functions return shared static `Bool` objects. Results live
-for the program lifetime; no allocation or `Free` is required.
+reporting. Predicate functions return `B8`.
 
 ```vela
 module example {
     import stdlib::math::{Abs, Clamp, InRange};
 
     I16 main() {
-        Bool within = InRange(Clamp(Abs(-20), 0, 10), 0, 10);
-        I8 result = within.GetValue();
-        ret Cast<I16>(result);
+        B8 within = InRange(Clamp(Abs(-20), 0, 10), 0, 10);
+        ret Cast<I16>(within);
     }
 }
 ```
 */
 module math {
-    import stdlib::types::{bool};
-
     /*@docs
     Returns the signed absolute value of `x` as an `I16`.
 
@@ -91,29 +87,21 @@ module math {
     /*@docs
     Tests whether `x` is divisible by `2`.
 
-    Returns a shared static `Bool` whose value is true when `x` is even and false
+    Returns `true` when `x` is even and `false`
     otherwise. The test applies equally to positive and negative `I16` values.
-    The shared static result needs no allocation or `Free`.
     */
-    [[visible]] Bool IsEven(I16 x) {
-        if (x % 2 == 0) {
-            ret true;
-        }
-        ret false;
+    [[visible]] B8 IsEven(I16 x) {
+        ret x % 2 == 0;
     }
 
     /*@docs
     Tests whether `x` is not divisible by `2`.
 
-    Returns a shared static `Bool` whose value is true when `x` is odd and false
+    Returns `true` when `x` is odd and `false`
     otherwise. The test applies equally to positive and negative `I16` values.
-    The shared static result needs no allocation or `Free`.
     */
-    [[visible]] Bool IsOdd(I16 x) {
-        if (x % 2 != 0) {
-            ret true;
-        }
-        ret false;
+    [[visible]] B8 IsOdd(I16 x) {
+        ret x % 2 != 0;
     }
 
     /*@docs
@@ -132,11 +120,10 @@ module math {
     /*@docs
     Tests whether `x` lies in the inclusive range from `lo` through `hi`.
 
-    Returns a shared static `Bool` whose value is true when both bounds contain `x`.
-    If `lo > hi`, the range is empty and the result is false.
-    The shared static result needs no allocation or `Free`.
+    Returns `true` when both bounds contain `x`.
+    If `lo > hi`, the range is empty and the result is `false`.
     */
-    [[visible]] Bool InRange(I16 x, I16 lo, I16 hi) {
+    [[visible]] B8 InRange(I16 x, I16 lo, I16 hi) {
         if (x < lo) {
             ret false;
         }

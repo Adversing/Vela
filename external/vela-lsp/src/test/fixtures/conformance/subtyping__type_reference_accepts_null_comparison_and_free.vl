@@ -10,11 +10,11 @@ module app {
     }
 
     I16 main() {
-        Shape s = null;
+        Ptr<Shape> s = null;
         I16 r = 0;
         if (s == null) { r = r + 1; }
         Free(s);
-        s = Init<Sq>(s: 2);
+        s = Init<Ptr<Sq>>(s: 2);
         if (s != null) { r = r + 10; }
         Free(s);
         ret r;

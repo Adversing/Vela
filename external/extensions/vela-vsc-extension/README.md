@@ -6,7 +6,11 @@ stdlib imports and run compile-oriented commands.
 
 ## Features
 
-- Syntax highlighting for Vela and generated Vela assembly.
+- Syntax highlighting for Vela and generated Vela assembly, including type
+  parameters and type arguments (`class Pair<A, B>`, `Init<Pair<U8, P>>(...)`),
+  named arguments (`y0: 4`), `primitive`, `true`, `false` and `Self`. The
+  prelude's names (`I16`, `B8`, `Ptr`, `Ref`, `Init`, `Print`, ...) are coloured
+  as library types and functions.
 - Language configuration for brackets, comments, indentation, auto-closing, and
   Vela identifier words.
 - Vela source recognizes `//` line comments and `/* ... */` block comments,
@@ -17,13 +21,15 @@ stdlib imports and run compile-oriented commands.
   includes case-insensitive mnemonics, `R0`–`R15`, `SP`, `LR`, `PC`, `LE`,
   `HEX`, and `V`/`VB`/`F` immediates.
 - Snippets for common modules, functions, classes, types, lifecycle methods,
-  builtins, and inline ASM.
+  generic classes and functions, objects in place (`Init<T>`) and on the heap
+  (`Init<Ptr<T>>`), the prelude functions, the `Int` and `Array` imports, and
+  inline ASM.
 - LSP features from the official server: completions, hover, diagnostics,
   semantic tokens, formatting, rename, references, code actions, inlay hints,
   folding, document links, workspace symbols, call hierarchy, and type
   hierarchy.
-- Read-only virtual documents for bundled stdlib, builtins, and generated
-  assembly.
+- Read-only virtual documents for the bundled stdlib, its prelude
+  (`vela-stdlib:/core/prelude.vl`) included, and generated assembly.
 
 ## Requirements
 
@@ -203,6 +209,7 @@ resolve through the language server:
 ```vela
 module app {
     import stdlib::math::{Abs, Clamp};
+    import stdlib::types::array::{Array};
     import pkg::{
         geo::{Point, Area},
         shapes::*,
@@ -210,16 +217,21 @@ module app {
 
     I16 main() {
         Point p = Init<Point>(x: 1);
-        I16 total = Abs(-5) + Area() + stdlib::math::Max(1, 2);
-        Free(p);
-        ret total;
+        Array<Point> points = Init<Array<Point>>(cap: 4);
+        points.Push(p);
+        I16 total = Abs(-5) + Area() + Side() + stdlib::math::Max(1, 2);
+        ret Clamp(total + points.Get(0).x, lo: 0, hi: 99);
     }
 }
 ```
 
-A path from the root, such as `stdlib::math::Max`, needs no import. Prelude
-names (`Int`, `Bool`, `true`, `false`, ...) need neither. Elements of another
-module are reachable only when tagged `[[visible]]`; the code action
+`p` and `points` are objects held by value: each is destroyed at the end of its
+scope, so they are not freed. A path from the root, such as
+`stdlib::math::Max`, needs no import. The prelude's names (`I16`, `B8`, `Ptr`,
+`Ref`, `Init`, `SizeOf`, `Print`, ...) need neither: `stdlib/core/prelude.vl`
+declares them. The box classes `Int` and `Bool` and the generic `Array<T>` are
+stdlib classes, imported like any other element. Elements of another module are
+reachable only when tagged `[[visible]]`; the code action
 "Mark 'X' [[visible]] in module M" adds the tag in the declaring file.
 Document links to stdlib open `vela-stdlib:` virtual documents with real
 stdlib source provided by the server.

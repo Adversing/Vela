@@ -1,0 +1,12 @@
+
+        module app {
+            import stdlib::types::array::{Array};
+            alias Numbers <- Array<I16>;
+            I16 First(Ref<Numbers> values) { ret values.Get(0); }
+            I16 main() {
+                Numbers values = Init<Numbers>(1);
+                values.Push(42);
+                ret First(values.Reference());
+            }
+        }
+    

@@ -45,19 +45,18 @@ module polymorphism {
     }
 
     /*@docs
-    Adds the areas of two drawables. Each call runs the `GetArea` of the
-    object's own class, whichever class implements `Drawable`.
+    Adds the areas of two drawables, reached through references. Each call
+    runs the `GetArea` of the object's own class, whichever class implements
+    `Drawable`.
     */
-    F16 TotalArea(Drawable a, Drawable b) {
+    F16 TotalArea(Ref<Drawable> a, Ref<Drawable> b) {
         ret a.GetArea() + b.GetArea();
     }
 
     I16 main() {
-        Drawable c = Init<Circle>(r: 5.0);
-        Drawable s = Init<Square>(s: 4.0);
-        Print(TotalArea(c, s));
-        Free(c);
-        Free(s);
+        Circle c = Init<Circle>(5.0);
+        Square s = Init<Square>(4.0);
+        Print(TotalArea(c.Reference(), s.Reference()));
         ret 0;
     }
 }

@@ -1,0 +1,4 @@
+module app {
+class P { P inner; }
+I16 main() { ret 0; }
+}

@@ -1,0 +1,5 @@
+module app {
+class Print {}
+I16 main() { stdlib::core::prelude::Print(5);
+ret 7; }
+}

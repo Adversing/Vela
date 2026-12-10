@@ -1,0 +1,9 @@
+module app {
+    I16 global = 7;
+
+    I16 main() {
+        Ptr<I16> p = &global;
+        p[0] = p[0] + 1;
+        ret *p;
+    }
+}

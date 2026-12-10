@@ -1,0 +1,6 @@
+module hello {
+    U0 main() {
+        Print(42);
+        ret;
+    }
+}

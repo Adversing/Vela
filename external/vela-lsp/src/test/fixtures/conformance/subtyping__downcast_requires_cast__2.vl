@@ -9,6 +9,13 @@ module app {
         I16 Who() { ret 2; }
     }
 
-    I16 main() { Base b = Init<Derived>(); Derived d = Cast<Derived>(b); ret d.Who(); }
+    I16 main() {
+        Derived x = Init<Derived>();
+        Ref<Base> b = x.Reference();
+        Ref<Derived> d = Cast<Ref<Derived>>(b);
+        Ptr<Base> p = x.Pointer();
+        Ptr<Derived> q = Cast<Ptr<Derived>>(p);
+        ret d.Who() * 10 + q.Who();
+    }
     
 }

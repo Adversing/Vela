@@ -1,0 +1,11 @@
+module app {
+    import stdlib::math::{Abs, Max};
+
+    module util {
+        [[visible]] I16 Twice(I16 value) { ret Max(value, 0) * 2; }
+    }
+
+    I16 main() {
+        ret util::Twice(Abs(-5)) + stdlib::math::Min(1, 2);
+    }
+}

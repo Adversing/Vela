@@ -1,0 +1,5 @@
+
+            module util {
+                [[visible]] T Pick<T>(B8 first, T a, T b) { if (first) { ret a; } ret b; }
+            }
+        

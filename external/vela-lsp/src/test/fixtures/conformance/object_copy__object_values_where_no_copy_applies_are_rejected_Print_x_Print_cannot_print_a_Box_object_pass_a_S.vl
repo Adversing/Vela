@@ -1,0 +1,10 @@
+module app {
+
+    class Box { I16 v; }
+    I16 main() {
+        Box x = Init<Box>();
+        Print(x);
+        ret 0;
+    }
+    
+}

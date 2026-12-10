@@ -1,14 +1,15 @@
 import { DiagnosticSeverity } from "vscode-languageserver/node";
 import {
   AliasDeclNode,
+  ArgumentNode,
   AsmBindingNode,
   AsmBlockNode,
   AssignmentStmtNode,
   BaseInitNode,
   BinaryExprNode,
   BlockStmtNode,
+  BoolLiteralNode,
   CallExprNode,
-  CastExprNode,
   CharLiteralNode,
   ClassDeclNode,
   DeclNode,
@@ -17,33 +18,28 @@ import {
   FieldAccessExprNode,
   FloatLiteralNode,
   ForStmtNode,
-  FreeStmtNode,
   FunctionDeclNode,
+  GenericParamNode,
   IdentifierExprNode,
   IfStmtNode,
   ImportDeclNode,
   ImportItemNode,
   ImportTreeNode,
   IndexExprNode,
-  InitExprNode,
   IntLiteralNode,
-  MallocExprNode,
   MethodCallExprNode,
   MissingExprNode,
   MissingTypeNode,
   ModuleDeclNode,
   MultiDispatchExprNode,
-  NamedArgumentNode,
   NamedTypeNode,
   NullLiteralNode,
   ParamDeclNode,
   ParseResult,
   PathSegments,
-  PrintStmtNode,
+  PrimitiveDeclNode,
   ProgramNode,
-  PtrTypeNode,
   ReturnStmtNode,
-  SizeOfExprNode,
   StmtNode,
   StringLiteralNode,
   Token,
@@ -71,14 +67,8 @@ const DECL_SYNC = new Set<TokenKind>([
   TokenKind.KwAlias,
   TokenKind.KwClass,
   TokenKind.KwType,
+  TokenKind.KwPrimitive,
   TokenKind.TagOpen,
-  TokenKind.TyU0,
-  TokenKind.TyU8,
-  TokenKind.TyI8,
-  TokenKind.TyU16,
-  TokenKind.TyI16,
-  TokenKind.TyF16,
-  TokenKind.TyPtr,
   TokenKind.Identifier,
   TokenKind.RBrace,
   TokenKind.Eof,
@@ -92,8 +82,6 @@ const STMT_SYNC = new Set<TokenKind>([
   TokenKind.KwFor,
   TokenKind.KwWhile,
   TokenKind.KwAsm,
-  TokenKind.BiFree,
-  TokenKind.BiPrint,
   TokenKind.Eof,
 ]);
 
@@ -224,9 +212,6 @@ export class Parser {
   }
 
   private expectName(message: string): Token {
-    if (this.at(TokenKind.Identifier, TokenKind.NullLiteral)) {
-      return this.advance();
-    }
     return this.expect(TokenKind.Identifier, message);
   }
 
@@ -253,8 +238,17 @@ export class Parser {
       [TokenKind.RBrace]: "'}'",
       [TokenKind.LParen]: "'('",
       [TokenKind.RParen]: "')'",
+      [TokenKind.LBracket]: "'['",
+      [TokenKind.RBracket]: "']'",
+      [TokenKind.Comma]: "','",
+      [TokenKind.Colon]: "':'",
+      [TokenKind.Dot]: "'.'",
+      [TokenKind.Lt]: "'<'",
+      [TokenKind.Gt]: "'>'",
       [TokenKind.Identifier]: "identifier",
       [TokenKind.KwModule]: "'module'",
+      [TokenKind.KwClass]: "'class'",
+      [TokenKind.KwRet]: "'ret'",
       [TokenKind.Eof]: "end of file",
     };
     return labels[kind] ?? kind;
@@ -283,8 +277,11 @@ export class Parser {
     if (kind === TokenKind.RParen) {
       return "close the argument list or condition with ')'";
     }
-    if (kind === TokenKind.Identifier) {
-      return "insert a valid name here";
+    if (kind === TokenKind.KwModule && token.kind === TokenKind.Identifier) {
+      return "a Vela source file starts with a module declaration, for example: module app { ... }";
+    }
+    if (kind === TokenKind.Identifier && token.kind !== TokenKind.Identifier) {
+      return "insert a name here";
     }
     return undefined;
   }
@@ -445,22 +442,22 @@ export class Parser {
   }
 
   private atPathSegment(): boolean {
-    return this.at(TokenKind.Identifier, TokenKind.NullLiteral);
+    return this.at(TokenKind.Identifier);
   }
 
   /** At `::` followed by a path segment. */
   private atPathSegmentAfterSeparator(): boolean {
-    return this.at(TokenKind.DoubleColon) && [TokenKind.Identifier, TokenKind.NullLiteral].includes(this.peek(1).kind);
+    return this.at(TokenKind.DoubleColon) && this.peek(1).kind === TokenKind.Identifier;
   }
 
-  /** A path segment: an identifier, or `null`, which is also the name of a stdlib module. */
+  /** A path segment: an identifier. */
   private matchPathSegment(): Token | undefined {
     return this.atPathSegment() ? this.advance() : undefined;
   }
 
   /** identifier (:: identifier)*, from `first` when the caller has consumed it. */
   private parsePath(first?: Token): PathSegments & { name: string; range: VelaRange } {
-    const head = first ?? this.expect(TokenKind.Identifier, "expected a name");
+    const head = first ?? this.expect(TokenKind.Identifier);
     const segments = [head.value];
     const segmentRanges = [head.range];
     while (this.at(TokenKind.DoubleColon)) {
@@ -486,13 +483,10 @@ export class Parser {
   }
 
   private isTopLevelDeclRecoveryStart(): boolean {
-    if (this.at(TokenKind.KwImport, TokenKind.KwModule, TokenKind.KwAlias, TokenKind.KwClass, TokenKind.KwType, TokenKind.TagOpen)) {
+    if (this.at(TokenKind.KwImport, TokenKind.KwModule, TokenKind.KwAlias, TokenKind.KwClass, TokenKind.KwType, TokenKind.KwPrimitive, TokenKind.TagOpen)) {
       return true;
     }
-    if (!this.isTypeStart()) {
-      return false;
-    }
-    return !this.at(TokenKind.Identifier) || this.peek(1).kind === TokenKind.Identifier;
+    return this.isTypeStart() && [TokenKind.Identifier, TokenKind.Lt].includes(this.peek(1).kind);
   }
 
   private parseTopLevelDecl(): DeclNode | undefined {
@@ -509,6 +503,8 @@ export class Parser {
         decl = this.parseClass();
       } else if (this.at(TokenKind.KwType)) {
         decl = this.parseTypeDecl();
+      } else if (this.at(TokenKind.KwPrimitive)) {
+        decl = this.parsePrimitive();
       } else if (this.isTypeStart()) {
         decl = this.parseFuncOrVar();
       } else {
@@ -530,7 +526,7 @@ export class Parser {
     const tags: string[] = [];
     const ranges: VelaRange[] = [];
     while (!this.at(TokenKind.TagClose, TokenKind.Eof)) {
-      const tag = this.expect(TokenKind.Identifier, "expected tag name");
+      const tag = this.expect(TokenKind.Identifier);
       tags.push(tag.value);
       ranges.push(tag.range);
       if (!this.match(TokenKind.Comma)) {
@@ -543,7 +539,7 @@ export class Parser {
 
   private parseAlias(): AliasDeclNode {
     const start = this.expect(TokenKind.KwAlias);
-    const name = this.expect(TokenKind.Identifier, "expected alias name");
+    const name = this.expect(TokenKind.Identifier);
     this.expect(TokenKind.Arrow, "expected '<-' in alias declaration");
     const targetType = this.parseTypeExpr();
     const end = this.expect(TokenKind.Semicolon);
@@ -558,33 +554,65 @@ export class Parser {
     };
   }
 
-  /** `: Parent` of a class or `type`, as a path. */
-  private parseParent(message: string): { parent?: string; parentRange?: VelaRange; parentPath?: PathSegments } {
+  /** `: Parent` of a class or `type`: a type, an instance of a generic class too. */
+  private parseParent(): NamedTypeNode | undefined {
     if (!this.match(TokenKind.Colon)) {
-      return {};
+      return undefined;
     }
-    if (!this.at(TokenKind.Identifier)) {
-      this.expect(TokenKind.Identifier, message);
-      return {};
-    }
-    const path = this.parsePath();
-    return { parent: path.name, parentRange: path.range, parentPath: { segments: path.segments, segmentRanges: path.segmentRanges } };
+    const parent = this.parseTypeExpr();
+    return parent.kind === "NamedType" ? parent : undefined;
+  }
+
+  /** `primitive Name<params>?;` */
+  private parsePrimitive(): PrimitiveDeclNode {
+    const start = this.expect(TokenKind.KwPrimitive);
+    const name = this.expect(TokenKind.Identifier);
+    const genericParams = this.at(TokenKind.Lt) ? this.parseGenericParams() : [];
+    const end = this.expect(TokenKind.Semicolon);
+    return {
+      kind: "PrimitiveDecl",
+      name: name.value,
+      nameRange: name.range,
+      genericParams,
+      tags: [],
+      tagRanges: [],
+      range: combineRanges(start.range, end.range),
+    };
+  }
+
+  /** `< identifier (: qualified-name)? (, ...)* >` */
+  private parseGenericParams(): GenericParamNode[] {
+    this.expect(TokenKind.Lt);
+    const params: GenericParamNode[] = [];
+    do {
+      const name = this.expect(TokenKind.Identifier);
+      let bound: NamedTypeNode | undefined;
+      if (this.match(TokenKind.Colon)) {
+        const path = this.parsePath();
+        bound = { kind: "NamedType", name: path.name, nameRange: path.range, segments: path.segments, segmentRanges: path.segmentRanges, args: [], range: path.range };
+      }
+      params.push({ kind: "GenericParam", name: name.value, nameRange: name.range, bound, range: combineRanges(name.range, bound?.range ?? name.range) });
+    } while (this.match(TokenKind.Comma));
+    this.expect(TokenKind.Gt);
+    return params;
   }
 
   private parseClass(): ClassDeclNode {
     const start = this.expect(TokenKind.KwClass);
-    const name = this.expect(TokenKind.Identifier, "expected class name");
+    const name = this.expect(TokenKind.Identifier);
     const cls: ClassDeclNode = {
       kind: "ClassDecl",
       name: name.value,
       nameRange: name.range,
-      ...this.parseParent("expected parent class or type name"),
+      genericParams: this.at(TokenKind.Lt) ? this.parseGenericParams() : [],
+      parent: undefined,
       fields: [],
       methods: [],
       tags: [],
       tagRanges: [],
       range: start.range,
     };
+    cls.parent = this.parseParent();
     if (!this.consumeExpected(TokenKind.LBrace)) {
       cls.range = combineRanges(start.range, this.peek(-1).range);
       return cls;
@@ -616,9 +644,21 @@ export class Parser {
       cls.onFree = this.withDocumentation(withTags(this.parseOnFree(), parsedTags), documentation);
       return;
     }
+    const memberStart = this.current();
     if (this.isTypeStart()) {
       const ty = this.parseTypeExpr();
-      const name = this.expect(TokenKind.Identifier, "expected field or method name");
+      if (!this.at(TokenKind.Identifier)) {
+        // Like the compiler: a type with no name after it is no member, and the error is at its start.
+        this.error(memberStart, "vela.parse.unexpectedClassMember", `unexpected token in class body: ${pythonRepr(memberStart.value)}`, "class bodies can contain fields, methods, OnAlloc, and OnFree");
+        this.synchronize(STMT_SYNC);
+        return;
+      }
+      const name = this.advance();
+      if (this.at(TokenKind.Lt)) {
+        this.error(this.current(), "vela.parse.genericMethod", `method '${name.value}' cannot declare type parameters`,
+          "make the class generic, or declare a generic module function");
+        this.parseGenericParams();
+      }
       if (this.at(TokenKind.LParen)) {
         cls.methods.push(this.withDocumentation(withTags(this.parseFunctionBody(ty, name), parsedTags), documentation));
       } else {
@@ -654,7 +694,7 @@ export class Parser {
       this.error(
         this.current(),
         "vela.parse.expectedOnAllocParameters",
-        "expected parameter list after OnAlloc",
+        `expected ${this.kindLabel(TokenKind.LParen)}, got ${this.tokenLabel(this.current())}`,
         "OnAlloc declarations use OnAlloc(...) { ... }; write OnAlloc() for an empty initializer",
       );
     }
@@ -662,13 +702,15 @@ export class Parser {
     const body = this.parseBlockBody();
     return {
       kind: "FunctionDecl",
-      returnType: namedType("U0", start.range),
       name: "OnAlloc",
       nameRange: start.range,
       params,
       body: body.body,
       bodyBlock: body,
       isSkeleton: false,
+      hasBody: true,
+      variadic: false,
+      genericParams: [],
       baseInit,
       tags: [],
       tagRanges: [],
@@ -676,23 +718,22 @@ export class Parser {
     };
   }
 
-  /** `: Parent(name: value, ...)`, the arguments an OnAlloc passes to its parent's. */
+  /** `: Parent(args)`, the arguments an OnAlloc passes to its parent's. */
   private parseBaseInit(): BaseInitNode | undefined {
     const colon = this.expect(TokenKind.Colon);
-    if (!this.at(TokenKind.Identifier)) {
-      this.expect(TokenKind.Identifier, "expected the parent class after ':'");
+    const parentType = this.parseTypeExpr();
+    if (parentType.kind !== "NamedType") {
       return undefined;
     }
-    const path = this.parsePath();
-    const args = this.parseNamedArgs();
+    const open = this.expect(TokenKind.LParen);
+    const args = this.parseArgList();
+    const end = this.expect(TokenKind.RParen);
     return {
       kind: "BaseInit",
-      className: path.name,
-      classNameRange: path.range,
-      segments: path.segments,
-      segmentRanges: path.segmentRanges,
-      kwargs: args.kwargs,
-      range: combineRanges(colon.range, args.end.range),
+      parentType,
+      args,
+      argsRange: combineRanges(open.range, end.range),
+      range: combineRanges(colon.range, end.range),
     };
   }
 
@@ -703,7 +744,7 @@ export class Parser {
         this.error(
           this.current(),
           "vela.parse.unexpectedOnFreeParameters",
-          "OnFree does not accept parameters",
+          `expected ${this.kindLabel(TokenKind.RParen)}, got ${this.tokenLabel(this.current())}`,
           "use OnFree() { ... } or OnFree { ... }",
         );
         while (!this.at(TokenKind.RParen, TokenKind.LBrace, TokenKind.RBrace, TokenKind.Eof)) {
@@ -717,13 +758,15 @@ export class Parser {
     const body = this.parseBlockBody();
     return {
       kind: "FunctionDecl",
-      returnType: namedType("U0", start.range),
       name: "OnFree",
       nameRange: start.range,
       params: [],
       body: body.body,
       bodyBlock: body,
       isSkeleton: false,
+      hasBody: true,
+      variadic: false,
+      genericParams: [],
       tags: [],
       tagRanges: [],
       range: combineRanges(start.range, body.range),
@@ -732,12 +775,12 @@ export class Parser {
 
   private parseTypeDecl(): TypeDeclNode {
     const start = this.expect(TokenKind.KwType);
-    const name = this.expect(TokenKind.Identifier, "expected type name");
+    const name = this.expect(TokenKind.Identifier);
     const decl: TypeDeclNode = {
       kind: "TypeDecl",
       name: name.value,
       nameRange: name.range,
-      ...this.parseParent("expected parent type name"),
+      parent: this.parseParent(),
       methods: [],
       tags: [],
       tagRanges: [],
@@ -771,7 +814,7 @@ export class Parser {
     }
     const startRange = skeletonToken?.range ?? this.current().range;
     const ret = this.parseTypeExpr();
-    const methodName = this.expect(TokenKind.Identifier, "expected skeleton method name");
+    const methodName = this.expect(TokenKind.Identifier);
     this.expect(TokenKind.LParen);
     const params = this.parseParamList();
     this.expect(TokenKind.RParen);
@@ -802,6 +845,9 @@ export class Parser {
       params,
       body: [],
       isSkeleton: true,
+      hasBody: true,
+      variadic: false,
+      genericParams: [],
       tags: parsedTags.tags,
       tagRanges: parsedTags.ranges,
       range: combineRanges(startRange, end.range),
@@ -809,23 +855,17 @@ export class Parser {
   }
 
   private isTypeStart(): boolean {
-    return this.at(
-      TokenKind.TyU0,
-      TokenKind.TyU8,
-      TokenKind.TyI8,
-      TokenKind.TyU16,
-      TokenKind.TyI16,
-      TokenKind.TyF16,
-      TokenKind.TyPtr,
-      TokenKind.Identifier,
-    );
+    return this.at(TokenKind.Identifier);
   }
 
   private parseFuncOrVar(): VarDeclNode | FunctionDeclNode {
     const ty = this.parseTypeExpr();
-    const name = this.expect(TokenKind.Identifier, "expected declaration name");
-    if (this.at(TokenKind.LParen)) {
-      return this.parseFunctionBody(ty, name);
+    const name = this.expect(TokenKind.Identifier);
+    if (this.at(TokenKind.LParen, TokenKind.Lt)) {
+      const genericParams = this.at(TokenKind.Lt) ? this.parseGenericParams() : [];
+      const fn = this.parseFunctionBody(ty, name);
+      fn.genericParams = genericParams;
+      return fn;
     }
     let initializer: ExprNode | undefined;
     if (this.match(TokenKind.Assign)) {
@@ -846,37 +886,34 @@ export class Parser {
 
   private parseFunctionBody(retType: TypeExprNode, nameToken: Token): FunctionDeclNode {
     this.expect(TokenKind.LParen);
-    const params = this.parseParamList();
+    const variadic = this.match(TokenKind.Ellipsis) !== undefined;
+    const params = variadic ? [] : this.parseParamList();
     this.expect(TokenKind.RParen);
-    if (this.match(TokenKind.Semicolon)) {
-      const end = this.peek(-1);
-      return {
-        kind: "FunctionDecl",
-        returnType: retType,
-        name: nameToken.value,
-        nameRange: nameToken.range,
-        params,
-        body: [],
-        isSkeleton: true,
-        tags: [],
-        tagRanges: [],
-        range: combineRanges(retType.range, end.range),
-      };
-    }
-    const body = this.parseBlockBody();
-    return {
+    const fn: FunctionDeclNode = {
       kind: "FunctionDecl",
       returnType: retType,
       name: nameToken.value,
       nameRange: nameToken.range,
       params,
-      body: body.body,
-      bodyBlock: body,
+      body: [],
       isSkeleton: false,
+      hasBody: true,
+      variadic,
+      genericParams: [],
       tags: [],
       tagRanges: [],
-      range: combineRanges(retType.range, body.range),
+      range: retType.range,
     };
+    if (this.match(TokenKind.Semicolon)) {
+      fn.hasBody = false;
+      fn.range = combineRanges(retType.range, this.peek(-1).range);
+      return fn;
+    }
+    const body = this.parseBlockBody();
+    fn.body = body.body;
+    fn.bodyBlock = body;
+    fn.range = combineRanges(retType.range, body.range);
+    return fn;
   }
 
   private parseParamList(): ParamDeclNode[] {
@@ -887,12 +924,9 @@ export class Parser {
     params.push(this.parseParam());
     while (this.match(TokenKind.Comma)) {
       if (this.at(TokenKind.RParen, TokenKind.Eof)) {
-        this.error(
-          this.peek(-1),
-          "vela.parse.unexpectedTrailingComma",
-          "unexpected trailing comma in parameter list",
-          "remove the comma or add another parameter",
-        );
+        // The compiler's verdict: a type was expected where the list closes.
+        this.error(this.current(), "vela.parse.unexpectedTrailingComma", `expected type, got ${this.tokenLabel(this.current())}`,
+          "remove the trailing comma or add another parameter");
         break;
       }
       params.push(this.parseParam());
@@ -902,7 +936,7 @@ export class Parser {
 
   private parseParam(): ParamDeclNode {
     const ty = this.parseTypeExpr();
-    const name = this.expect(TokenKind.Identifier, "expected parameter name");
+    const name = this.expect(TokenKind.Identifier);
     return {
       kind: "ParamDecl",
       typeExpr: ty,
@@ -912,41 +946,54 @@ export class Parser {
     };
   }
 
+  /** qualified-name type-arguments? */
   private parseTypeExpr(): TypeExprNode {
-    const start = this.current();
-    if (this.match(TokenKind.TyPtr)) {
-      this.expect(TokenKind.Lt, "expected '<' after Ptr");
-      const inner = this.parseTypeExpr();
-      const end = this.expect(TokenKind.Gt, "expected '>' to close Ptr<T>");
-      return {
-        kind: "PtrType",
-        inner,
-        range: combineRanges(start.range, end.range),
-      } satisfies PtrTypeNode;
-    }
-    const primitiveNames: Partial<Record<TokenKind, string>> = {
-      [TokenKind.TyU0]: "U0",
-      [TokenKind.TyU8]: "U8",
-      [TokenKind.TyI8]: "I8",
-      [TokenKind.TyU16]: "U16",
-      [TokenKind.TyI16]: "I16",
-      [TokenKind.TyF16]: "F16",
-    };
-    const primitive = primitiveNames[this.current().kind];
-    if (primitive) {
-      return namedType(primitive, this.advance().range);
-    }
-    if (this.at(TokenKind.Identifier) || (this.at(TokenKind.NullLiteral) && this.peek(1).kind === TokenKind.DoubleColon)) {
+    if (this.at(TokenKind.Identifier)) {
       const path = this.parsePath(this.advance());
-      return { kind: "NamedType", name: path.name, nameRange: path.range, segments: path.segments, segmentRanges: path.segmentRanges, range: path.range };
+      const args: TypeExprNode[] = [];
+      let end = path.range;
+      if (this.match(TokenKind.Lt)) {
+        do {
+          args.push(this.parseTypeExpr());
+        } while (this.match(TokenKind.Comma));
+        end = this.expect(TokenKind.Gt).range;
+      }
+      return {
+        kind: "NamedType", name: path.name, nameRange: path.range, segments: path.segments, segmentRanges: path.segmentRanges, args,
+        range: combineRanges(path.range, end),
+      };
     }
-    this.error(this.current(), "vela.parse.expectedType", `expected type, got ${this.tokenLabel(this.current())}`, "use a primitive type, class name, alias, type declaration, or Ptr<T>");
+    this.error(this.current(), "vela.parse.expectedType", `expected type, got ${this.tokenLabel(this.current())}`, "use a primitive type, class name, alias, or Ptr<T>");
     const token = this.advance();
     return {
       kind: "MissingType",
       name: "<missing>",
       range: token.range,
     } satisfies MissingTypeNode;
+  }
+
+  /**
+   * `<types>` when the list closes with `>` followed by one of `followers`; else undefined.
+   * This decides whether `<` opens type arguments or is a comparison, as in C#.
+   */
+  private tryParseTypeArgs(...followers: TokenKind[]): TypeExprNode[] | undefined {
+    if (!this.at(TokenKind.Lt)) {
+      return undefined;
+    }
+    const saved = this.pos;
+    const savedDiagnostics = this.diagnostics.length;
+    this.advance();
+    const args: TypeExprNode[] = [];
+    do {
+      args.push(this.parseTypeExpr());
+    } while (this.match(TokenKind.Comma));
+    this.expect(TokenKind.Gt);
+    if (this.diagnostics.length > savedDiagnostics || !this.at(...followers)) {
+      this.pos = saved;
+      this.diagnostics.length = savedDiagnostics;
+      return undefined;
+    }
+    return args;
   }
 
   private parseBlockBody(): BlockStmtNode {
@@ -975,17 +1022,16 @@ export class Parser {
 
   private parseStmt(): StmtNode {
     try {
-      if (this.at(TokenKind.LBrace) && !this.isMultiDispatchStatementStart()) {
+      // The compiler parses `{` as a multi-dispatch target list: a nested block fails there, and is skipped whole.
+      const blockFailure = this.at(TokenKind.LBrace) ? this.firstError(() => this.parseDispatchTargets()) : undefined;
+      if (blockFailure) {
         const start = this.current();
-        // The compiler parses `{` as a multi-dispatch target list and fails on the token after it.
-        const culprit = this.peek(1).kind === TokenKind.Eof ? start : this.peek(1);
         const end = this.skipBalancedBlock();
-        this.error(
-          culprit,
-          "vela.parse.unexpectedBlockStatement",
-          `unexpected token in expression: ${this.tokenLabel(culprit)}`,
-          "Vela uses braces for function, control-flow, ASM, and multi-dispatch bodies; standalone nested blocks are not supported by the compiler",
-        );
+        this.diagnostics.push({
+          ...blockFailure,
+          code: "vela.parse.unexpectedBlockStatement",
+          hint: "Vela uses braces for function, control-flow, ASM, and multi-dispatch bodies; standalone nested blocks are not supported by the compiler",
+        });
         return {
           kind: "ExprStmt",
           expr: missingExpr(start.range),
@@ -1007,12 +1053,6 @@ export class Parser {
       if (this.at(TokenKind.KwAsm)) {
         return this.parseAsm();
       }
-      if (this.at(TokenKind.BiFree)) {
-        return this.parseFreeStmt();
-      }
-      if (this.at(TokenKind.BiPrint)) {
-        return this.parsePrintStmt();
-      }
       if (this.isTypeStart() && this.isLocalVarDecl()) {
         return this.parseLocalVarDecl();
       }
@@ -1028,28 +1068,17 @@ export class Parser {
     }
   }
 
-  private isMultiDispatchStatementStart(): boolean {
-    let braceDepth = 0;
-    for (let offset = 0; this.pos + offset < this.tokens.length; offset++) {
-      const token = this.peek(offset);
-      if (token.kind === TokenKind.Eof) {
-        return false;
-      }
-      if (token.kind === TokenKind.LBrace) {
-        braceDepth += 1;
-        continue;
-      }
-      if (token.kind === TokenKind.RBrace) {
-        braceDepth -= 1;
-        if (braceDepth === 0) {
-          return this.peek(offset + 1).kind === TokenKind.Dot;
-        }
-        if (braceDepth < 0) {
-          return false;
-        }
-      }
+  /** The first error `parse` reports from the current token, which is then parsed again. */
+  private firstError(parse: () => unknown): VelaDiagnostic | undefined {
+    const saved = this.pos;
+    const savedDiagnostics = this.diagnostics.length;
+    try {
+      parse();
+      return this.diagnostics[savedDiagnostics];
+    } finally {
+      this.pos = saved;
+      this.diagnostics.length = savedDiagnostics;
     }
-    return false;
   }
 
   private isLocalVarDecl(): boolean {
@@ -1067,7 +1096,7 @@ export class Parser {
 
   private parseLocalVarDecl(): VarDeclNode {
     const ty = this.parseTypeExpr();
-    const name = this.expect(TokenKind.Identifier, "expected local variable name");
+    const name = this.expect(TokenKind.Identifier);
     let initializer: ExprNode | undefined;
     if (this.match(TokenKind.Assign)) {
       initializer = this.parseExpr();
@@ -1222,37 +1251,6 @@ export class Parser {
     };
   }
 
-  private parseFreeStmt(): FreeStmtNode {
-    const start = this.expect(TokenKind.BiFree);
-    this.expect(TokenKind.LParen);
-    const expr = this.parseExpr();
-    this.expect(TokenKind.RParen);
-    const end = this.expect(TokenKind.Semicolon);
-    return {
-      kind: "FreeStmt",
-      expr,
-      range: combineRanges(start.range, end.range),
-    };
-  }
-
-  private parsePrintStmt(): PrintStmtNode {
-    const start = this.expect(TokenKind.BiPrint);
-    this.expect(TokenKind.LParen);
-    const value = this.parseExpr();
-    let fmt: ExprNode | undefined;
-    if (this.match(TokenKind.Comma)) {
-      fmt = this.parseExpr();
-    }
-    this.expect(TokenKind.RParen);
-    const end = this.expect(TokenKind.Semicolon);
-    return {
-      kind: "PrintStmt",
-      value,
-      fmt,
-      range: combineRanges(start.range, end.range),
-    };
-  }
-
   private parseAsm(): AsmBlockNode {
     const start = this.expect(TokenKind.KwAsm);
     const bindings: AsmBindingNode[] = [];
@@ -1276,9 +1274,9 @@ export class Parser {
       }
       const before = this.pos;
       const parsedTags = this.at(TokenKind.TagOpen) ? this.parseTags() : this.missingAsmBindingTag();
-      const reg = this.expect(TokenKind.Identifier, "expected ASM register");
+      const reg = this.expect(TokenKind.Identifier);
       this.expect(TokenKind.Assign);
-      const variable = this.expect(TokenKind.Identifier, "expected ASM binding variable");
+      const variable = this.expect(TokenKind.Identifier);
       const direction = parsedTags.tags.includes("out") ? "out" : "in";
       const binding: AsmBindingNode = {
         kind: "AsmBinding",
@@ -1392,8 +1390,6 @@ export class Parser {
         TokenKind.KwFor,
         TokenKind.KwWhile,
         TokenKind.KwAsm,
-        TokenKind.BiFree,
-        TokenKind.BiPrint,
       )
     ) {
       return true;
@@ -1407,13 +1403,11 @@ export class Parser {
       TokenKind.StringLiteral,
       TokenKind.CharLiteral,
       TokenKind.NullLiteral,
+      TokenKind.TrueLiteral,
+      TokenKind.FalseLiteral,
       TokenKind.Identifier,
       TokenKind.LParen,
       TokenKind.LBrace,
-      TokenKind.BiInit,
-      TokenKind.BiMalloc,
-      TokenKind.BiSizeOf,
-      TokenKind.BiCast,
       TokenKind.Not,
       TokenKind.Minus,
       TokenKind.Star,
@@ -1556,8 +1550,9 @@ export class Parser {
     let expr = this.parsePrimary();
     while (true) {
       if (this.match(TokenKind.Dot)) {
-        const name = this.expect(TokenKind.Identifier, "expected field or method name after '.'");
-        if (this.match(TokenKind.LParen)) {
+        const name = this.expect(TokenKind.Identifier);
+        const open = this.match(TokenKind.LParen);
+        if (open) {
           const args = this.parseArgList();
           const end = this.expect(TokenKind.RParen);
           expr = {
@@ -1566,6 +1561,7 @@ export class Parser {
             method: name.value,
             methodRange: name.range,
             args,
+            argsRange: combineRanges(open.range, end.range),
             range: combineRanges(expr.range, end.range),
           } satisfies MethodCallExprNode;
         } else {
@@ -1640,7 +1636,15 @@ export class Parser {
         range: token.range,
       } satisfies CharLiteralNode;
     }
-    if (this.at(TokenKind.NullLiteral) && this.peek(1).kind !== TokenKind.DoubleColon) {
+    if (this.at(TokenKind.TrueLiteral, TokenKind.FalseLiteral)) {
+      this.advance();
+      return {
+        kind: "BoolLiteral",
+        value: token.kind === TokenKind.TrueLiteral,
+        range: token.range,
+      } satisfies BoolLiteralNode;
+    }
+    if (this.at(TokenKind.NullLiteral)) {
       this.advance();
       return {
         kind: "NullLiteral",
@@ -1650,130 +1654,98 @@ export class Parser {
     if (this.at(TokenKind.LBrace)) {
       return this.parseMultiDispatch();
     }
-    if (this.at(TokenKind.BiInit)) {
-      return this.parseInitExpr();
-    }
-    if (this.at(TokenKind.BiMalloc)) {
-      return this.parseMallocExpr();
-    }
-    if (this.at(TokenKind.BiSizeOf)) {
-      return this.parseSizeOfExpr();
-    }
-    if (this.at(TokenKind.BiCast)) {
-      return this.parseCastExpr();
-    }
-    // An identifier or a path; `null` starts a path to the stdlib module of that name.
-    if (this.at(TokenKind.Identifier, TokenKind.NullLiteral)) {
-      const path = this.parsePath(this.advance());
-      const id: IdentifierExprNode = {
-        kind: "IdentifierExpr",
-        name: path.name,
-        nameRange: path.range,
-        segments: path.segments,
-        segmentRanges: path.segmentRanges,
-        range: path.range,
-      };
-      if (this.match(TokenKind.LParen)) {
-        const args = this.parseArgList();
-        const end = this.expect(TokenKind.RParen);
-        return {
-          kind: "CallExpr",
-          callee: id,
-          args,
-          range: combineRanges(id.range, end.range),
-        } satisfies CallExprNode;
-      }
-      return id;
+    // A name or a path whose segments may carry type arguments.
+    if (this.at(TokenKind.Identifier)) {
+      return this.parseNameOrCall();
     }
     if (this.match(TokenKind.LParen)) {
       const expr = this.parseExpr();
       this.expect(TokenKind.RParen);
       return expr;
     }
-    this.error(token, "vela.parse.unexpectedExpression", `unexpected token in expression: ${this.tokenLabel(token)}`, "expected a literal, identifier, call, built-in, or parenthesized expression");
+    this.error(token, "vela.parse.unexpectedExpression", `unexpected token in expression: ${this.tokenLabel(token)}`, "expected a literal, identifier, function call, or parenthesized expression");
     this.advance();
     return missingExpr(token.range);
   }
 
-  private parseInitExpr(): InitExprNode {
-    const start = this.expect(TokenKind.BiInit);
-    this.expect(TokenKind.Lt);
-    let className: PathSegments & { name: string; range: VelaRange };
-    if (this.at(TokenKind.Identifier)) {
-      className = this.parsePath();
-    } else {
-      const missing = this.expect(TokenKind.Identifier, "expected class name in Init<T>");
-      className = { name: missing.value, range: missing.range, segments: [missing.value], segmentRanges: [missing.range] };
-    }
-    this.expect(TokenKind.Gt);
-    const args = this.parseNamedArgs();
-    return {
-      kind: "InitExpr",
-      className: className.name,
-      classNameRange: className.range,
-      classPath: { segments: className.segments, segmentRanges: className.segmentRanges },
-      kwargs: args.kwargs,
-      range: combineRanges(start.range, args.end.range),
-    };
-  }
-
-  /** `(name: value, ...)`: the arguments of Init<T> and of an OnAlloc parent initializer. */
-  private parseNamedArgs(): { kwargs: NamedArgumentNode[]; end: Token } {
-    this.expect(TokenKind.LParen);
-    const kwargs: NamedArgumentNode[] = [];
-    while (!this.at(TokenKind.RParen, TokenKind.Eof)) {
-      const key = this.expect(TokenKind.Identifier, "expected argument name");
-      this.expect(TokenKind.Colon);
-      const value = this.parseExpr();
-      kwargs.push({ name: key.value, nameRange: key.range, value });
-      if (!this.match(TokenKind.Comma)) {
-        break;
+  /**
+   * `a::B<T>::c<U>(args)`: a path whose segments may carry type arguments. `<` after a segment
+   * opens type arguments only when a type list closed by `>` follows and is itself followed by
+   * `(` or `::`; otherwise it compares.
+   */
+  private parseNameOrCall(): ExprNode {
+    const first = this.advance();
+    const segments = [first.value];
+    const segmentRanges = [first.range];
+    const segmentArgs = new Map<number, TypeExprNode[]>();
+    for (;;) {
+      const args = this.tryParseTypeArgs(TokenKind.LParen, TokenKind.DoubleColon);
+      if (args) {
+        segmentArgs.set(segments.length - 1, args);
       }
+      if (this.at(TokenKind.DoubleColon)) {
+        if (!this.atPathSegmentAfterSeparator()) {
+          // The path ends before a `::` that no name follows; the empty segment marks it incomplete.
+          const separator = this.current();
+          segments.push("");
+          segmentRanges.push(makeRange(this.uri, separator.range.start, separator.range.start));
+          break;
+        }
+        this.advance();
+        const segment = this.advance();
+        segments.push(segment.value);
+        segmentRanges.push(segment.range);
+        continue;
+      }
+      break;
     }
-    return { kwargs, end: this.expect(TokenKind.RParen) };
-  }
-
-  private parseMallocExpr(): MallocExprNode {
-    const start = this.expect(TokenKind.BiMalloc);
-    this.expect(TokenKind.LParen);
-    const size = this.parseExpr();
+    const nameRange = combineRanges(first.range, segmentRanges.at(-1)!);
+    const callee: IdentifierExprNode = {
+      kind: "IdentifierExpr",
+      name: segments.join("::"),
+      nameRange,
+      segments,
+      segmentRanges,
+      segmentArgs,
+      range: nameRange,
+    };
+    const open = this.match(TokenKind.LParen);
+    if (!open) {
+      return callee;
+    }
+    const typeArgs = segmentArgs.get(segments.length - 1) ?? [];
+    segmentArgs.delete(segments.length - 1);
+    const args = this.parseArgList();
     const end = this.expect(TokenKind.RParen);
     return {
-      kind: "MallocExpr",
-      size,
-      range: combineRanges(start.range, end.range),
-    };
-  }
-
-  private parseSizeOfExpr(): SizeOfExprNode {
-    const start = this.expect(TokenKind.BiSizeOf);
-    this.expect(TokenKind.LParen);
-    const targetType = this.parseTypeExpr();
-    const end = this.expect(TokenKind.RParen);
-    return {
-      kind: "SizeOfExpr",
-      targetType,
-      range: combineRanges(start.range, end.range),
-    };
-  }
-
-  private parseCastExpr(): CastExprNode {
-    const start = this.expect(TokenKind.BiCast);
-    this.expect(TokenKind.Lt);
-    const targetType = this.parseTypeExpr();
-    this.expect(TokenKind.Gt);
-    this.expect(TokenKind.LParen);
-    const operand = this.parseExpr();
-    const end = this.expect(TokenKind.RParen);
-    return {
-      kind: "CastExpr",
-      targetType,
-      operand,
-      range: combineRanges(start.range, end.range),
-    };
+      kind: "CallExpr",
+      callee,
+      typeArgs,
+      args,
+      argsRange: combineRanges(open.range, end.range),
+      range: combineRanges(first.range, end.range),
+    } satisfies CallExprNode;
   }
 
   private parseMultiDispatch(): MultiDispatchExprNode {
+    const { start, targets } = this.parseDispatchTargets();
+    const method = this.expect(TokenKind.Identifier);
+    const open = this.expect(TokenKind.LParen);
+    const args = this.parseArgList();
+    const end = this.expect(TokenKind.RParen);
+    return {
+      kind: "MultiDispatchExpr",
+      targets,
+      method: method.value,
+      methodRange: method.range,
+      args,
+      argsRange: combineRanges(open.range, end.range),
+      range: combineRanges(start.range, end.range),
+    };
+  }
+
+  /** `{a, b}.` of a multi-dispatch: the target list, a trailing comma allowed, and the dot. */
+  private parseDispatchTargets(): { start: Token; targets: ExprNode[] } {
     const start = this.expect(TokenKind.LBrace);
     const targets: ExprNode[] = [];
     while (!this.at(TokenKind.RBrace, TokenKind.Eof)) {
@@ -1784,39 +1756,37 @@ export class Parser {
     }
     this.expect(TokenKind.RBrace);
     this.expect(TokenKind.Dot);
-    const method = this.expect(TokenKind.Identifier, "expected multi-dispatch method name");
-    this.expect(TokenKind.LParen);
-    const args = this.parseArgList();
-    const end = this.expect(TokenKind.RParen);
-    return {
-      kind: "MultiDispatchExpr",
-      targets,
-      method: method.value,
-      methodRange: method.range,
-      args,
-      range: combineRanges(start.range, end.range),
-    };
+    return { start, targets };
   }
 
-  private parseArgList(): ExprNode[] {
-    const args: ExprNode[] = [];
+  /** Arguments: positional `expr` or named `name: expr`, in source order. */
+  private parseArgList(): ArgumentNode[] {
+    const args: ArgumentNode[] = [];
     if (this.at(TokenKind.RParen, TokenKind.Eof)) {
       return args;
     }
-    args.push(this.parseExpr());
+    args.push(this.parseArgument());
     while (this.match(TokenKind.Comma)) {
       if (this.at(TokenKind.RParen, TokenKind.Eof)) {
-        this.error(
-          this.peek(-1),
-          "vela.parse.unexpectedTrailingComma",
-          "unexpected trailing comma in argument list",
-          "remove the comma or add another argument",
-        );
+        // The compiler's verdict: an expression was expected where the list closes.
+        this.error(this.current(), "vela.parse.unexpectedTrailingComma", `unexpected token in expression: ${this.tokenLabel(this.current())}`,
+          "remove the trailing comma or add another argument");
         break;
       }
-      args.push(this.parseExpr());
+      args.push(this.parseArgument());
     }
     return args;
+  }
+
+  private parseArgument(): ArgumentNode {
+    if (this.at(TokenKind.Identifier) && this.peek(1).kind === TokenKind.Colon) {
+      const name = this.advance();
+      this.advance();
+      const value = this.parseExpr();
+      return { kind: "Argument", name: name.value, nameRange: name.range, value, range: combineRanges(name.range, value.range) };
+    }
+    const value = this.parseExpr();
+    return { kind: "Argument", value, range: value.range };
   }
 
   private skipBalancedBlock(): Token {
@@ -1855,17 +1825,6 @@ export function parseVela(
   const parser = new Parser(tokens, diagnostics, uri, text, allTokens);
   const result = parser.parse();
   return { ...result, text };
-}
-
-function namedType(name: string, range: VelaRange): NamedTypeNode {
-  return {
-    kind: "NamedType",
-    name,
-    nameRange: range,
-    segments: [name],
-    segmentRanges: [range],
-    range,
-  };
 }
 
 function importItem(path: string[], pathRanges: VelaRange[], glob: boolean, end: VelaRange, tree: ImportTreeNode): ImportItemNode {

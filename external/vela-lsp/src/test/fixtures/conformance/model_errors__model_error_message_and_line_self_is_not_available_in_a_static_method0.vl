@@ -1,0 +1,4 @@
+module app {
+class P { I16 x; [[static]] I16 Get() { ret self.x; } }
+I16 main() { ret 0; }
+}

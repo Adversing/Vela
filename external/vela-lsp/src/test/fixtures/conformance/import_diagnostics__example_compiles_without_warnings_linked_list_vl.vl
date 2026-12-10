@@ -1,0 +1,31 @@
+module linked_list {
+    class Node {
+        [[get, visible]] I16 value;
+        Ptr<Node> next;
+
+        OnAlloc(I16 val) {
+            value = val;
+            next = null;
+        }
+
+        I16 getValue() {
+            ret value;
+        }
+    }
+
+    I16 main() {
+        Ptr<Node> head = Init<Ptr<Node>>(val: 10);
+        head.next = Init<Ptr<Node>>(val: 20);
+
+        I16 sum = 0;
+        Ptr<Node> node = head;
+        while (node != null) {
+            sum = sum + node.getValue();
+            node = node.next;
+        }
+        Print(sum);
+        Free(head.next);
+        Free(head);
+        ret sum;
+    }
+}

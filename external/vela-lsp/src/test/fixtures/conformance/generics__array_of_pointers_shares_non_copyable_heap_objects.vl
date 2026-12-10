@@ -1,0 +1,16 @@
+
+        module app {
+            import stdlib::types::array::{Array};
+            I16 log = 0;
+            class Res { I16 id; OnAlloc(I16 v) { id = v; } OnFree { log = log * 10 + id; } }
+            I16 main() {
+                Array<Ptr<Res>> items = Init<Array<Ptr<Res>>>(2);
+                items.Push(Init<Ptr<Res>>(4));
+                items.Push(Init<Ptr<Res>>(2));
+                I16 sum = items.Get(0).id * 10 + items.Get(1).id;
+                Free(items.Get(1));
+                Free(items.Get(0));
+                ret sum * 100 + log;
+            }
+        }
+    

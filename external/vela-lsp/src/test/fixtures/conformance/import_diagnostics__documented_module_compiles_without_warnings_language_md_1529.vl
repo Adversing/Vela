@@ -1,0 +1,20 @@
+module app {
+    type Shape {
+        skeleton I16 Area();
+    }
+
+    class Square : Shape {
+        I16 side;
+        OnAlloc(I16 s) { side = s; }
+        I16 Area() { ret side * side; }
+    }
+
+    I16 TwiceArea(Ref<Shape> s) {
+        ret s.Area() * 2;
+    }
+
+    I16 main() {
+        Square sq = Init<Square>(3);
+        ret TwiceArea(sq.Reference());
+    }
+}

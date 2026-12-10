@@ -1,0 +1,10 @@
+
+        module app {
+            I16 main() {
+                I16 a = 3; I16 b = 7; I16 r = 0;
+                if (a < b && !(a == b)) { r = 1; }
+                if (a >= b || b != 7) { r = 2; }
+                ret r;
+            }
+        }
+    

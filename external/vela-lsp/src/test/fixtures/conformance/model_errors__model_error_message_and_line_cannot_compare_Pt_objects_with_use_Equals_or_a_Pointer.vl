@@ -1,0 +1,7 @@
+module app {
+class Pt { I16 x; }
+I16 main() { Pt a = Init<Pt>();
+Pt b = Init<Pt>();
+if (a == b) { ret 1; }
+ret 0; }
+}

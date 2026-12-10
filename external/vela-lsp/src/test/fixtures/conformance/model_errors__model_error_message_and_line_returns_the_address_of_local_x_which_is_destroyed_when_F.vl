@@ -1,0 +1,6 @@
+module app {
+class P { I16 x; }
+Ref<P> F() { P x = Init<P>();
+ret x.Reference(); }
+I16 main() { ret 0; }
+}

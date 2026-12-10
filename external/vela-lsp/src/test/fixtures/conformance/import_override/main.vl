@@ -5,9 +5,7 @@ module app {
     }
     I16 main() {
         Square q = Init<Square>();
-        Shape s = q;
-        I16 area = s.Area();
-        Free(q);
-        ret area;
+        Ref<Shape> s = q.Reference();
+        ret s.Area();
     }
 }

@@ -1,0 +1,6 @@
+module app {
+import stdlib::types::array::{Array};
+class Res { OnFree {} }
+I16 main() { Array<Res> a = Init<Array<Res>>(1);
+ret 0; }
+}

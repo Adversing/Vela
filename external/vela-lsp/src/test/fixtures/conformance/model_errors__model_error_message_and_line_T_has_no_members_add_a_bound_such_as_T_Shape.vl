@@ -1,0 +1,4 @@
+module app {
+class Holder<T> { T item; I16 Area() { ret item.Area(); } }
+I16 main() { ret 0; }
+}

@@ -373,6 +373,13 @@ export class Lexer {
     if (this.peek() === "#" && this.scanAsmImmediate(start)) {
       return;
     }
+    if (this.text.startsWith("...", this.pos)) {
+      this.advance();
+      this.advance();
+      this.advance();
+      this.pushToken(TokenKind.Ellipsis, "...", "...", start);
+      return;
+    }
     const two = `${this.peek()}${this.peek(1)}`;
     const twoKind = TWO_CHAR_TOKENS[two];
     if (twoKind) {

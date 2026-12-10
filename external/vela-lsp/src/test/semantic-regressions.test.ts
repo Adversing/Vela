@@ -198,6 +198,9 @@ describe("semantic regressions", () => {
         true < missingCompareBoolRight;
         missingModuloLeft % 1.0;
         1.0 % missingModuloRight;
+        true + 1;
+        true < 1;
+        1.0 % 2.0;
         ret;
       }
     }`;
@@ -222,22 +225,18 @@ describe("semantic regressions", () => {
         diagnostic.code === "vela.sem.unknownIdentifier"
         && diagnostic.message === `undefined identifier '${name}'`), name).toHaveLength(1);
     }
-    expect(arithmetic.map((diagnostic) => diagnostic.message)).toEqual([
-      "right operand of '+' must be numeric, got Bool",
-      "left operand of '+' must be numeric, got Bool",
-    ]);
-    expect(arithmetic.map((diagnostic) => source.slice(diagnostic.range.start.offset, diagnostic.range.end.offset))).toEqual(["true", "true"]);
-    expect(comparisons.map((diagnostic) => diagnostic.message)).toEqual([
-      "right operand of '<' must be numeric, got Bool",
-      "left operand of '<' must be numeric, got Bool",
-    ]);
-    expect(comparisons.map((diagnostic) => source.slice(diagnostic.range.start.offset, diagnostic.range.end.offset))).toEqual(["true", "true"]);
-    expect(modulo).toHaveLength(2);
+    // An operand of unknown type ends the check of its operator, as the compiler's first error does:
+    // only the operators whose operands are both known report their operand types.
+    expect(arithmetic.map((diagnostic) => diagnostic.message)).toEqual(["operator '+' requires numeric operands, got B8 and I16"]);
+    expect(arithmetic.map((diagnostic) => source.slice(diagnostic.range.start.offset, diagnostic.range.end.offset))).toEqual(["true + 1"]);
+    expect(comparisons.map((diagnostic) => diagnostic.message)).toEqual(["operator '<' requires numeric operands, got B8 and I16"]);
+    expect(comparisons.map((diagnostic) => source.slice(diagnostic.range.start.offset, diagnostic.range.end.offset))).toEqual(["true < 1"]);
+    expect(modulo.map((diagnostic) => source.slice(diagnostic.range.start.offset, diagnostic.range.end.offset))).toEqual(["1.0 % 2.0"]);
     expect(analysis.diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.incompatibleNumericOperands")).toEqual([]);
     expect(comparisons.some((diagnostic) => diagnostic.message.includes("compatible numeric operands"))).toBe(false);
   });
 
-  it("S3 suppress UNKNOWN cascades while visiting invalid Init kwargs once", () => {
+  it("S3 suppress UNKNOWN cascades while visiting invalid Init arguments once", () => {
     const analysis = analyze(`module app {
       class Valid {
         OnAlloc(I16 value) {}
@@ -247,7 +246,7 @@ describe("semantic regressions", () => {
         Init<Missing>(value: missingTargetArg + true, other: missingTargetOther + 1);
         Init<NotAClass>(value: nonClassArg + true, other: nonClassOther + 1);
         Valid valid = Init<Valid>(wrong: true);
-        Free(valid);
+        Valid typed = Init<Valid>(value: true);
         ret;
       }
     }`);
@@ -258,15 +257,16 @@ describe("semantic regressions", () => {
         && diagnostic.message === `undefined identifier '${name}'`), name).toHaveLength(1);
     }
     expect(analysis.diagnostics.filter((diagnostic) =>
-      diagnostic.code === "vela.sem.unknownIdentifier"
-      && diagnostic.message === "undefined class 'Missing'")).toHaveLength(1);
+      diagnostic.code === "vela.sem.unknownType" && diagnostic.message === "unknown type 'Missing'")).toHaveLength(1);
     expect(analysis.diagnostics.filter((diagnostic) =>
-      diagnostic.code === "vela.sem.unknownIdentifier"
-      && diagnostic.message === "undefined class 'NotAClass'")).toHaveLength(1);
-    expect(analysis.diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.arithmeticOperand")).toHaveLength(2);
+      diagnostic.code === "vela.sem.unknownType" && diagnostic.message === "unknown type 'NotAClass'")).toHaveLength(1);
+    // `x + true` is reported once for each call: the arguments are checked once, even when the call fails.
+    expect(analysis.diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.arithmeticOperand")).toHaveLength(0);
     expect(analysis.diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.incompatibleNumericOperands")).toEqual([]);
-    expect(analysis.diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.initArgName")).toHaveLength(1);
-    expect(analysis.diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.initArgType")).toHaveLength(1);
+    expect(analysis.diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.unknownParameter").map((diagnostic) => diagnostic.message))
+      .toEqual(["Init<Valid> has no parameter named 'wrong'"]);
+    expect(analysis.diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.argumentType").map((diagnostic) => diagnostic.message))
+      .toEqual(["argument 'value' of Init<Valid> expects I16, got B8"]);
   });
 
   it("S4 compiler tag alignment", () => {
@@ -290,18 +290,19 @@ describe("semantic regressions", () => {
       }
       I16 main() {
         Box box = Init<Box>();
-        I16 pointerAccess = box.value;
+        Ptr<Box> pointer = box.Pointer();
+        I16 pointerAccess = pointer.value;
         I16 classValueAccess = (*box).value;
         ASM([[]] R0 = pointerAccess;) { MOV R0, R0 }
-        Free(box);
         ret pointerAccess + classValueAccess;
       }
     }`);
-    const fieldDiagnostics = analysis.diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.fieldNonClass");
+    // '.' reaches fields through a Ptr; '*' of an object, which is no pointer, is the error.
+    const fieldDiagnostics = analysis.diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.derefNonPointer");
     const asmDiagnostics = analysis.diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.invalidAsmTag");
 
     expect(fieldDiagnostics).toHaveLength(1);
-    expect(fieldDiagnostics[0]?.message).toContain("got Box");
+    expect(fieldDiagnostics[0]?.message).toBe("dereference requires a pointer, got Box");
     expect(asmDiagnostics).toHaveLength(1);
     expect(asmDiagnostics[0]?.message).toContain("must have an 'in' or 'out'");
   });

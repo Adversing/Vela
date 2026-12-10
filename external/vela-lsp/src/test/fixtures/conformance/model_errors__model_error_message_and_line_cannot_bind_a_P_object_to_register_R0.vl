@@ -1,0 +1,6 @@
+module app {
+class P { I16 x; }
+I16 main() { P p = Init<P>();
+ASM([[in]] R0 = p;) { MOV R1, R0 }
+ret 0; }
+}

@@ -5,9 +5,9 @@ import { definition, hover, semanticTokenModifiers, semanticTokens, semanticToke
 import { lspPositionToOffset, offsetToVelaPosition, TokenKind } from "../vela/model.js";
 import { WorkspaceIndex } from "../workspace/workspaceIndex.js";
 
-// PROMPT.md 4.1 colour sample. `Init<Square>(w: 3)` and `Shape s = Init<Square>(...)` are intentional errors.
+// PROMPT.md 4.1 colour sample. `Shape s = Init<Square>(w: 3)` copies a Square into a Shape: an intentional error.
 const COLOR_SAMPLE = `module demo {
-    import stdlib::types::{int, bool};
+    import stdlib::types::bool::{Bool};
     alias Word <- U16;
     class Shape {
         [[get, set]] I16 width;
@@ -17,20 +17,21 @@ const COLOR_SAMPLE = `module demo {
     class Square : Shape {
         I16 Area() { ret width * width; }
     }
-    [[static]] Bool ready = Init<Bool>(val: 1);
+    class Flags {
+        [[static]] Bool ready = Init<Bool>(val: true);
+    }
     I16 main() {
         Shape s = Init<Square>(w: 3);
-        Bool ok = s.Area() > 4 && !false;
+        B8 ok = s.Area() > 4 && !false;
         for (I16 i = 0; i < 10; i++) { Print(i); }
         F16 f = 1.5;
-        Ptr<U8> p = Cast<Ptr<U8>>(Malloc(SizeOf(I16)));
+        Ptr<U8> p = Cast<Ptr<U8>>(Malloc(SizeOf<I16>()));
         I16 n = 3;
         ASM([[in]] R0 = n;) {
             LSL R1, R0, #2
         loop:
             B loop
         }
-        Free(s);
         ret s.GetWidth();
     }
 }
@@ -87,8 +88,8 @@ function tokenAt(tokens: DecodedToken[], position: { line: number; character: nu
 
 describe("semantic token performance (PROMPT 3.1)", () => {
   it("classifies a generated 1000-function file in well under two seconds", () => {
-    const header = "module app {\n    import stdlib::types::{int, bool, char, float, string, array, matrix};\n    import stdlib::math::{Max};\n";
-    const fn = (i: number) => `    I16 f${i}(I16 a) { Int boxed = a; I16 r = boxed.Abs() + Max(a, ${i}); Free(boxed); if (r > ${i} && a != 0) { ret r; } ret a; }\n`;
+    const header = "module app {\n    import stdlib::types::int::{Int};\n    import stdlib::types::{bool, char, float, string, array, matrix};\n    import stdlib::math::{Max};\n";
+    const fn = (i: number) => `    I16 f${i}(I16 a) { Int boxed = a; I16 r = boxed.Abs() + Max(a, ${i}); if (r > ${i} && a != 0) { ret r; } ret a; }\n`;
     const source = header + Array.from({ length: 1000 }, (_, i) => fn(i)).join("") + "    I16 main() { ret f0(1); }\n}\n";
     const { state } = fixture(source, "perf-1000.vl");
     expect(state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
@@ -111,7 +112,7 @@ describe("semantic token classification (PROMPT 3.2)", () => {
 
     const lexical = tokens.filter((token) => {
       const kind = lexicalKinds.get(`${token.line}:${token.character}`);
-      return kind !== TokenKind.Identifier && !String(kind).startsWith("TY_") && !String(kind).startsWith("BI_");
+      return kind !== TokenKind.Identifier;
     });
     expect(lexical).toEqual([]);
     expect(tokens.filter((token) => ["keyword", "operator", "comment", "string"].includes(token.tokenType))).toEqual([]);
@@ -129,7 +130,8 @@ describe("semantic token classification (PROMPT 3.2)", () => {
       ["w) {", 0, "parameter"],
       ["Word <-", 0, "type"],
       ["I16 width", 0, "type"],
-      ["Print(i)", 0, "macro"],
+      // Prelude names are library symbols: Print a function, I16 a type.
+      ["Print(i)", 0, "function"],
       ["stdlib::", 0, "namespace"],
       ["get, set", 0, "enumMember"],
       ["R0 = n", 0, "enumMember"],

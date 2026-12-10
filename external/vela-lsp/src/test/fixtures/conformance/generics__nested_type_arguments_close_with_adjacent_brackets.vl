@@ -1,0 +1,21 @@
+
+        module app {
+            import stdlib::types::array::{Array};
+            class P { I16 x; OnAlloc(I16 v) { x = v; } }
+            I16 main() {
+                I16 n = 42;
+                Array<Ptr<I16>> slots = Init<Array<Ptr<I16>>>(1);
+                slots.Push(Cast<Ptr<I16>>(Malloc(2)));
+                slots.Get(0)[0] = n;
+                Ptr<Array<P>> one = Init<Ptr<Array<P>>>(1);
+                one.Push(Init<P>(1));
+                Ptr<Ptr<Array<P>>> two = Cast<Ptr<Ptr<Array<P>>>>(Malloc(2));
+                two[0] = one;
+                I16 r = slots.Get(0)[0] + two[0].Get(0).x - 1;
+                Free(slots.Get(0));
+                Free(one);
+                Free(two);
+                ret r;
+            }
+        }
+    

@@ -1,15 +1,15 @@
 module app {
     class Node {
-        [[get, set]] Node next;
+        [[get, set]] Ptr<Node> next;
         I16 value;
-        OnAlloc(Node tail) { next = tail; }
-        Node Echo(Node p) { ret p; }
+        OnAlloc(Ptr<Node> tail) { next = tail; }
+        Ptr<Node> Echo(Ptr<Node> p) { ret p; }
     }
-    I16 Read(Node p) { ret p.value; }
+    I16 Read(Ref<Node> p) { ret p.value; }
     I16 main() {
         Node node = Init<Node>(tail: null);
-        Node other = Init<Node>(tail: node);
-        node.SetNext(other);
-        ret Read(node.Echo(other)) + Read(other.GetNext());
+        Node other = Init<Node>(tail: node.Pointer());
+        node.SetNext(other.Pointer());
+        ret Read(node.Echo(other.Pointer())[0].Reference()) + other.GetNext().value;
     }
 }

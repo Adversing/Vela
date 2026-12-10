@@ -1,0 +1,9 @@
+module app {
+class P { I16 x; }
+class H { Ptr<P> p; }
+I16 main() { P p = Init<P>();
+Ptr<H> h = Init<Ptr<H>>();
+h.p = p.Pointer();
+Free(h);
+ret 0; }
+}

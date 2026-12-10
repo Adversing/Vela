@@ -131,6 +131,8 @@ export enum TokenKind {
   CharLiteral = "CHAR_LITERAL",
   AsmImmediate = "ASM_IMMEDIATE",
   NullLiteral = "NULL_LITERAL",
+  TrueLiteral = "TRUE_LITERAL",
+  FalseLiteral = "FALSE_LITERAL",
   KwClass = "KW_CLASS",
   KwType = "KW_TYPE",
   KwSkeleton = "KW_SKELETON",
@@ -145,19 +147,7 @@ export enum TokenKind {
   KwAsm = "KW_ASM",
   KwOnAlloc = "KW_ONALLOC",
   KwOnFree = "KW_ONFREE",
-  TyU0 = "TY_U0",
-  TyU8 = "TY_U8",
-  TyI8 = "TY_I8",
-  TyU16 = "TY_U16",
-  TyI16 = "TY_I16",
-  TyF16 = "TY_F16",
-  TyPtr = "TY_PTR",
-  BiMalloc = "BI_MALLOC",
-  BiFree = "BI_FREE",
-  BiInit = "BI_INIT",
-  BiSizeOf = "BI_SIZEOF",
-  BiCast = "BI_CAST",
-  BiPrint = "BI_PRINT",
+  KwPrimitive = "KW_PRIMITIVE",
   Identifier = "IDENTIFIER",
   Plus = "PLUS",
   Minus = "MINUS",
@@ -193,6 +183,7 @@ export enum TokenKind {
   Colon = "COLON",
   Dot = "DOT",
   DoubleColon = "DOUBLE_COLON",
+  Ellipsis = "ELLIPSIS",
   TagOpen = "TAG_OPEN",
   TagClose = "TAG_CLOSE",
   Comment = "COMMENT",
@@ -214,32 +205,12 @@ export const KEYWORDS: Record<string, TokenKind> = {
   type: TokenKind.KwType,
   while: TokenKind.KwWhile,
   ASM: TokenKind.KwAsm,
-  U0: TokenKind.TyU0,
-  U8: TokenKind.TyU8,
-  I8: TokenKind.TyI8,
-  U16: TokenKind.TyU16,
-  I16: TokenKind.TyI16,
-  F16: TokenKind.TyF16,
-  Ptr: TokenKind.TyPtr,
-  Malloc: TokenKind.BiMalloc,
-  Free: TokenKind.BiFree,
-  Init: TokenKind.BiInit,
-  SizeOf: TokenKind.BiSizeOf,
-  Cast: TokenKind.BiCast,
-  Print: TokenKind.BiPrint,
+  primitive: TokenKind.KwPrimitive,
   null: TokenKind.NullLiteral,
+  true: TokenKind.TrueLiteral,
+  false: TokenKind.FalseLiteral,
 };
 
-export const PRIMITIVE_TOKEN_NAMES: Partial<Record<TokenKind, string>> = {
-  [TokenKind.TyU0]: "U0",
-  [TokenKind.TyU8]: "U8",
-  [TokenKind.TyI8]: "I8",
-  [TokenKind.TyU16]: "U16",
-  [TokenKind.TyI16]: "I16",
-  [TokenKind.TyF16]: "F16",
-};
-
-export const BUILTIN_NAMES = ["Malloc", "Free", "Init", "SizeOf", "Cast", "Print"] as const;
 export const KEYWORD_NAMES = [
   "alias",
   "class",
@@ -255,10 +226,15 @@ export const KEYWORD_NAMES = [
   "type",
   "while",
   "ASM",
+  "primitive",
+  "null",
+  "true",
+  "false",
 ] as const;
-export const PRIMITIVE_NAMES = ["U0", "U8", "I8", "U16", "I16", "F16", "Ptr"] as const;
-export const TAG_NAMES = ["get", "set", "visible"] as const;
-export const MODULE_TAG_NAMES = ["static"] as const;
+/** The reserved type name of a method's return type. */
+export const SELF_TYPE_NAME = "Self";
+export const TAG_NAMES = ["get", "set", "static", "visible"] as const;
+export const MODULE_TAG_NAMES = ["visible"] as const;
 export const ASM_TAG_NAMES = ["in", "out"] as const;
 export const ASM_REGISTER_NAMES = ["R0", "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9"] as const;
 
@@ -280,6 +256,8 @@ export interface VelaDiagnostic {
   related?: { message: string; range: VelaRange }[];
   /** For an access to a private element: the id of the symbol that `[[visible]]` would publish. */
   privateSymbolId?: string;
+  /** For a mismatch a `Cast<T>(...)` would convert: the T to write. */
+  castTarget?: string;
 }
 
 export function toLspDiagnostic(diagnostic: VelaDiagnostic): Diagnostic {
@@ -293,8 +271,8 @@ export function toLspDiagnostic(diagnostic: VelaDiagnostic): Diagnostic {
       DiagnosticRelatedInformation.create(locationFromRange(item.range), item.message),
     ),
   );
-  if (diagnostic.privateSymbolId) {
-    lsp.data = { privateSymbolId: diagnostic.privateSymbolId } satisfies DiagnosticData;
+  if (diagnostic.privateSymbolId || diagnostic.castTarget) {
+    lsp.data = { privateSymbolId: diagnostic.privateSymbolId, castTarget: diagnostic.castTarget } satisfies DiagnosticData;
   }
   return lsp;
 }
@@ -302,6 +280,7 @@ export function toLspDiagnostic(diagnostic: VelaDiagnostic): Diagnostic {
 /** What a diagnostic carries for its code actions. */
 export interface DiagnosticData {
   privateSymbolId?: string;
+  castTarget?: string;
 }
 
 export interface BaseNode {
@@ -381,31 +360,57 @@ export interface VarDeclNode extends BaseNode, TaggedNode {
   generated?: boolean;
 }
 
+/** `T` or `T : Bound` in a generic parameter list. */
+export interface GenericParamNode extends BaseNode {
+  kind: "GenericParam";
+  name: string;
+  nameRange: VelaRange;
+  /** The bound as written, a path to a class or `type`. */
+  bound?: NamedTypeNode;
+}
+
+/** `primitive Name<params>?;`: a type whose representation the compiler supplies. */
+export interface PrimitiveDeclNode extends BaseNode, TaggedNode {
+  kind: "PrimitiveDecl";
+  name: string;
+  nameRange: VelaRange;
+  genericParams: GenericParamNode[];
+}
+
 export interface FunctionDeclNode extends BaseNode, TaggedNode {
   kind: "FunctionDecl";
-  returnType: TypeExprNode;
+  /** None for OnAlloc and OnFree. */
+  returnType?: TypeExprNode;
   name: string;
   nameRange: VelaRange;
   params: ParamDeclNode[];
   body: StmtNode[];
   bodyBlock?: BlockStmtNode;
+  /** A method of a `type`. */
   isSkeleton: boolean;
-  /** OnAlloc only: `: Parent(name: value, ...)` between the parameters and the body. */
+  /** False for `F(...);`: only an `[[intrinsic]]` prelude function has no body. */
+  hasBody: boolean;
+  /** `(...)`: an intrinsic taking the parameters of the effective OnAlloc. */
+  variadic: boolean;
+  genericParams: GenericParamNode[];
+  /** OnAlloc only: `: Parent(args)` between the parameters and the body. */
   baseInit?: BaseInitNode;
   generated?: boolean;
 }
 
-export interface BaseInitNode extends BaseNode, PathSegments {
+export interface BaseInitNode extends BaseNode {
   kind: "BaseInit";
-  /** The parent as written, segments joined with `::`. */
-  className: string;
-  classNameRange: VelaRange;
-  kwargs: NamedArgumentNode[];
+  parentType: NamedTypeNode;
+  args: ArgumentNode[];
+  /** The range of `(...)`. */
+  argsRange: VelaRange;
 }
 
-export interface NamedArgumentNode {
-  name: string;
-  nameRange: VelaRange;
+/** One call argument: positional, or `name: value`. */
+export interface ArgumentNode extends BaseNode {
+  kind: "Argument";
+  name?: string;
+  nameRange?: VelaRange;
   value: ExprNode;
 }
 
@@ -420,10 +425,9 @@ export interface ClassDeclNode extends BaseNode, TaggedNode {
   kind: "ClassDecl";
   name: string;
   nameRange: VelaRange;
-  /** The parent as written, segments joined with `::`. */
-  parent?: string;
-  parentRange?: VelaRange;
-  parentPath?: PathSegments;
+  genericParams: GenericParamNode[];
+  /** The parent as written: a class, a `type` or an instance. */
+  parent?: NamedTypeNode;
   fields: VarDeclNode[];
   methods: FunctionDeclNode[];
   onAlloc?: FunctionDeclNode;
@@ -434,9 +438,7 @@ export interface TypeDeclNode extends BaseNode, TaggedNode {
   kind: "TypeDecl";
   name: string;
   nameRange: VelaRange;
-  parent?: string;
-  parentRange?: VelaRange;
-  parentPath?: PathSegments;
+  parent?: NamedTypeNode;
   methods: FunctionDeclNode[];
 }
 
@@ -446,20 +448,20 @@ export type DeclNode =
   | VarDeclNode
   | FunctionDeclNode
   | ClassDeclNode
-  | TypeDeclNode;
+  | TypeDeclNode
+  | PrimitiveDeclNode;
 
-export type TypeExprNode = NamedTypeNode | PtrTypeNode | MissingTypeNode;
+export type TypeExprNode = NamedTypeNode | MissingTypeNode;
 
-/** A named type, `I16`, `Point` or `geo::Point`: `name` joins the segments with `::`. */
+/**
+ * A named type with optional type arguments: `I16`, `geo::Point`, `Ptr<Array<P>>`.
+ * `name` joins the segments with `::`; `nameRange` covers the path.
+ */
 export interface NamedTypeNode extends BaseNode, PathSegments {
   kind: "NamedType";
   name: string;
   nameRange: VelaRange;
-}
-
-export interface PtrTypeNode extends BaseNode {
-  kind: "PtrType";
-  inner: TypeExprNode;
+  args: TypeExprNode[];
 }
 
 export interface MissingTypeNode extends BaseNode {
@@ -475,8 +477,6 @@ export type StmtNode =
   | ForStmtNode
   | WhileStmtNode
   | AssignmentStmtNode
-  | FreeStmtNode
-  | PrintStmtNode
   | AsmBlockNode
   | BlockStmtNode;
 
@@ -527,17 +527,6 @@ export interface AssignmentStmtNode extends BaseNode {
   op: string;
 }
 
-export interface FreeStmtNode extends BaseNode {
-  kind: "FreeStmt";
-  expr: ExprNode;
-}
-
-export interface PrintStmtNode extends BaseNode {
-  kind: "PrintStmt";
-  value: ExprNode;
-  fmt?: ExprNode;
-}
-
 export interface AsmBlockNode extends BaseNode {
   kind: "AsmBlock";
   bindings: AsmBindingNode[];
@@ -570,6 +559,7 @@ export type ExprNode =
   | StringLiteralNode
   | CharLiteralNode
   | NullLiteralNode
+  | BoolLiteralNode
   | IdentifierExprNode
   | BinaryExprNode
   | UnaryExprNode
@@ -579,10 +569,6 @@ export type ExprNode =
   | IndexExprNode
   | DerefExprNode
   | AddressOfExprNode
-  | CastExprNode
-  | InitExprNode
-  | MallocExprNode
-  | SizeOfExprNode
   | MultiDispatchExprNode
   | MissingExprNode;
 
@@ -610,11 +596,20 @@ export interface NullLiteralNode extends BaseExprNode {
   kind: "NullLiteral";
 }
 
-/** A name or a path, `x` or `geo::Area`: `name` joins the segments with `::`. */
+export interface BoolLiteralNode extends BaseExprNode {
+  kind: "BoolLiteral";
+  value: boolean;
+}
+
+/**
+ * A name or a path, `x`, `geo::Area` or `Counter::created`: `name` joins the segments
+ * with `::`. `segmentArgs` holds the `<...>` written after a segment, by segment index.
+ */
 export interface IdentifierExprNode extends BaseExprNode, PathSegments {
   kind: "IdentifierExpr";
   name: string;
   nameRange: VelaRange;
+  segmentArgs: Map<number, TypeExprNode[]>;
 }
 
 export interface BinaryExprNode extends BaseExprNode {
@@ -632,10 +627,16 @@ export interface UnaryExprNode extends BaseExprNode {
   operatorRange: VelaRange;
 }
 
+/** `path<types>(args)`: functions, static methods and the prelude functions. */
 export interface CallExprNode extends BaseExprNode {
   kind: "CallExpr";
-  callee: IdentifierExprNode | ExprNode;
-  args: ExprNode[];
+  callee: IdentifierExprNode;
+  typeArgs: TypeExprNode[];
+  /** The type arguments of a call of a generic function, written or inferred; set by the checker. */
+  inferredTypeArgs?: VelaType[];
+  args: ArgumentNode[];
+  /** The range of `(...)`. */
+  argsRange: VelaRange;
 }
 
 export interface MethodCallExprNode extends BaseExprNode {
@@ -643,7 +644,8 @@ export interface MethodCallExprNode extends BaseExprNode {
   obj: ExprNode;
   method: string;
   methodRange: VelaRange;
-  args: ExprNode[];
+  args: ArgumentNode[];
+  argsRange: VelaRange;
 }
 
 export interface FieldAccessExprNode extends BaseExprNode {
@@ -671,84 +673,92 @@ export interface AddressOfExprNode extends BaseExprNode {
   operatorRange: VelaRange;
 }
 
-export interface CastExprNode extends BaseExprNode {
-  kind: "CastExpr";
-  targetType: TypeExprNode;
-  operand: ExprNode;
-}
-
-export interface InitExprNode extends BaseExprNode {
-  kind: "InitExpr";
-  /** The class as written, segments joined with `::`. */
-  className: string;
-  classNameRange: VelaRange;
-  classPath: PathSegments;
-  kwargs: NamedArgumentNode[];
-}
-
-export interface MallocExprNode extends BaseExprNode {
-  kind: "MallocExpr";
-  size: ExprNode;
-}
-
-export interface SizeOfExprNode extends BaseExprNode {
-  kind: "SizeOfExpr";
-  targetType: TypeExprNode;
-}
-
 export interface MultiDispatchExprNode extends BaseExprNode {
   kind: "MultiDispatchExpr";
   targets: ExprNode[];
   method: string;
   methodRange: VelaRange;
-  args: ExprNode[];
+  args: ArgumentNode[];
+  argsRange: VelaRange;
 }
 
 export interface MissingExprNode extends BaseExprNode {
   kind: "MissingExpr";
 }
 
+/** The types of the checker (src/semantic/types.py). */
 export type VelaType =
   | { kind: "void" }
   | { kind: "int"; bits: 8 | 16; signed: boolean }
   | { kind: "float"; bits: 16 }
-  /** `sourceName` is the spelling a declaration used; like `implicitClassReference` it is not part of the identity. */
-  | { kind: "ptr"; inner: VelaType; implicitClassReference?: boolean; sourceName?: string }
+  /** `B8`: one byte holding 0 or 1. */
+  | { kind: "bool" }
+  | PtrType
+  | RefType
   | ClassType
   | InterfaceType
+  | TypeParamType
+  /** `Self` in a method's return type: the static class of the receiver at each call. */
+  | { kind: "self" }
   | { kind: "unknown"; name: string };
 
+/** `Ptr<T>`: the address of values of type T; indexable; may be null. `display` is an alias spelling. */
+export interface PtrType {
+  kind: "ptr";
+  inner: VelaType;
+  display?: string;
+}
+
+/** `Ref<T>`: a reference to an object of class or `type` T, never null. */
+export interface RefType {
+  kind: "ref";
+  inner: VelaType;
+  display?: string;
+}
+
 /**
- * A class: one object per class, identified by `key`, its full path (`pkg::geo::Point`).
- * `name` is the declared name shown in messages; layout data completes it later.
+ * A class: one object per class (and per generic instance), identified by `key`, its full path
+ * (`pkg::geo::Point`, `stdlib::types::array::Array<app::P>`). `name` is the spelling messages use;
+ * an alias spelling is a copy whose prototype is the class object, so it sees the layout filled later.
  */
 export interface ClassType {
   kind: "class";
   key: string;
   name: string;
-  /** Key of the parent class: the declared one, else Storeable (none for Storeable itself). */
-  parent?: string;
-  /** Key of the `type` the class declares as its parent. */
-  interface?: string;
-  /** Keys of every ancestor, nearest first: the `type` chain, then the parent class and its ancestors. */
-  ancestors: string[];
+  /** The parent class: the declared one, else Storeable (none for Storeable itself). */
+  parent?: ClassType;
+  /** The `type` the class declares as its parent. */
+  interface?: InterfaceType;
+  /** Instance fields, inherited ones first, with their byte offsets (vtable at 0). */
   fields: ClassFieldInfo[];
   methods: string[];
   size: number;
   vtable: Record<string, number>;
-  canonicalBool?: boolean;
+  /** OnFree in the chain, or a field that needs destruction: such objects are not copyable. */
+  destructible: boolean;
+  laidOut: boolean;
+  /** A generic class's instance: the template's key and the type arguments. */
+  template?: string;
+  args: VelaType[];
 }
 
-/** A `type`: identified by `key`, its full path; `name` is the declared name. */
+/** A `type`: identified by `key`, its full path; `name` is the spelling messages use. */
 export interface InterfaceType {
   kind: "interface";
   key: string;
   name: string;
   methods: string[];
-  /** Key of the `type` this one extends. */
-  parent?: string;
-  /** Keys of the `type`s it extends, nearest first. */
-  ancestors: string[];
+  /** The `type` this one extends. */
+  parent?: InterfaceType;
+}
+
+/** A generic parameter seen opaquely in its generic body. */
+export interface TypeParamType {
+  kind: "typeParam";
+  name: string;
+  /** Key of the generic class or function declaring it. */
+  owner: string;
+  bound?: ClassType | InterfaceType;
 }
 
 export interface ClassFieldInfo {
@@ -765,17 +775,10 @@ export const I8: VelaType = { kind: "int", bits: 8, signed: true };
 export const U16: VelaType = { kind: "int", bits: 16, signed: false };
 export const I16: VelaType = { kind: "int", bits: 16, signed: true };
 export const F16: VelaType = { kind: "float", bits: 16 };
+export const B8: VelaType = { kind: "bool" };
+export const SELF: VelaType = { kind: "self" };
 export const NULL_PTR: VelaType = { kind: "ptr", inner: U0 };
 export const UNKNOWN: VelaType = { kind: "unknown", name: "<unknown>" };
-
-export const PRIMITIVE_TYPES: Record<string, VelaType> = {
-  U0,
-  U8,
-  I8,
-  U16,
-  I16,
-  F16,
-};
 
 export function typeToString(type: VelaType | undefined): string {
   if (!type) {
@@ -788,53 +791,33 @@ export function typeToString(type: VelaType | undefined): string {
       return `${type.signed ? "I" : "U"}${type.bits}`;
     case "float":
       return `F${type.bits}`;
+    case "bool":
+      return "B8";
     case "ptr":
-      return type.sourceName ?? pointerSpelling(type);
+      return type.display ?? `Ptr<${typeToString(type.inner)}>`;
+    case "ref":
+      return type.display ?? `Ref<${typeToString(type.inner)}>`;
     case "class":
-      return type.name;
     case "interface":
-      return type.name;
+    case "typeParam":
     case "unknown":
       return type.name;
+    case "self":
+      return "Self";
   }
 }
 
-/**
- * An inferred address has no declared spelling: inner pointers expand, so `&object`
- * shows `Ptr<Ptr<Box>>` even when the object was declared with the shorthand `Box`.
- */
-function pointerSpelling(type: VelaType & { kind: "ptr" }): string {
-  return `Ptr<${type.inner.kind === "ptr" ? pointerSpelling(type.inner) : typeToString(type.inner)}>`;
+/** A type expression as written: `Array<P>`, `geo::Point`. */
+export function typeExprText(texpr: TypeExprNode): string {
+  if (texpr.kind === "MissingType") {
+    return texpr.name;
+  }
+  return texpr.args.length ? `${texpr.name}<${texpr.args.map(typeExprText).join(", ")}>` : texpr.name;
 }
 
-/** Render a declaration without confusing its source spelling with its ABI type. */
+/** Render a declaration with its source spelling when it has one. */
 export function sourceTypeToString(type: VelaType | undefined, declaredType?: TypeExprNode): string {
-  if (declaredType?.kind === "NamedType") {
-    return declaredType.name;
-  }
-  if (declaredType?.kind === "PtrType") {
-    return `Ptr<${sourceTypeToString(undefined, declaredType.inner)}>`;
-  }
-  return typeToString(type);
-}
-
-export function typeSize(type: VelaType): number {
-  switch (type.kind) {
-    case "void":
-      return 0;
-    case "int":
-      return type.bits / 8;
-    case "float":
-      return 2;
-    case "ptr":
-      return 2;
-    case "class":
-      return type.size;
-    case "interface":
-      return 2;
-    case "unknown":
-      return 1;
-  }
+  return declaredType?.kind === "NamedType" ? typeExprText(declaredType) : typeToString(type);
 }
 
 export function isNumeric(type: VelaType): boolean {
@@ -849,78 +832,142 @@ export function isInteger(type: VelaType): boolean {
   return type.kind === "int";
 }
 
-/** Only references to the canonical Bool class (`is_bool_like`): `*flag` is the class layout, not a Bool. */
-export function isBoolLike(type: VelaType): boolean {
-  return type.kind === "ptr" && type.inner.kind === "class" && type.inner.canonicalBool === true;
+/** A value of a class (or `type`) type: stored inline, never in a register. */
+export function isObject(type: VelaType): type is ClassType | InterfaceType {
+  return type.kind === "class" || type.kind === "interface";
 }
 
+export function isAddress(type: VelaType): type is PtrType | RefType {
+  return type.kind === "ptr" || type.kind === "ref";
+}
+
+/** Type identity, as the checker's type equality: spellings and layout do not take part. */
 export function typeEquals(left: VelaType, right: VelaType): boolean {
-  if (left.kind !== right.kind) {
-    return false;
-  }
   switch (left.kind) {
-    case "void":
-      return true;
     case "int":
       return right.kind === "int" && left.bits === right.bits && left.signed === right.signed;
     case "float":
       return right.kind === "float" && left.bits === right.bits;
     case "ptr":
-      return right.kind === "ptr" && typeEquals(left.inner, right.inner);
+    case "ref":
+      return right.kind === left.kind && typeEquals(left.inner, right.inner);
     case "class":
-      return right.kind === "class" && left.key === right.key;
     case "interface":
-      return right.kind === "interface" && left.key === right.key;
-    case "unknown":
-      return right.kind === "unknown";
+      return right.kind === left.kind && left.key === right.key;
+    case "typeParam":
+      return right.kind === "typeParam" && left.name === right.name && left.owner === right.owner;
+    default:
+      return left.kind === right.kind;
   }
 }
 
-export function typesCompatible(target: VelaType, source: VelaType): boolean {
-  if (target.kind === "unknown" || source.kind === "unknown") {
-    return true;
+/** The same class or `type` spelled `display` in messages; it shares the layout filled later. */
+export function spelled(type: VelaType, display: string): VelaType {
+  if (type.kind === "class" || type.kind === "interface") {
+    return Object.assign(Object.create(type) as typeof type, { name: display });
   }
-  if (typeEquals(target, source)) {
-    return true;
+  if (type.kind === "ptr" || type.kind === "ref") {
+    return { ...type, display };
   }
-  if (target.kind === "int" && source.kind === "int") {
-    if (target.signed === source.signed) {
-      return target.bits >= source.bits;
-    }
-    if (target.signed && !source.signed) {
-      return target.bits > source.bits;
-    }
-    return false;
-  }
-  if (target.kind === "float" && source.kind === "float") {
-    return true;
-  }
-  if (target.kind === "ptr" && source.kind === "ptr") {
-    if (isObjectReference(target)) {
-      // Upcast only at the object-reference level. Ptr<U0> needs Cast; the checker admits the `null` literal itself.
-      return isObjectReference(source) && isSubtype(source.inner, target.inner);
-    }
-    if (target.inner.kind === "void" || source.inner.kind === "void") {
-      return true;
-    }
-    return typeEquals(target.inner, source.inner);
-  }
-  return false;
+  return type;
 }
 
-/** A reference to an object: `Ptr<C>` (spelled `C`) for a class or `type` C. */
-export function isObjectReference(type: VelaType): type is { kind: "ptr"; inner: ClassType | InterfaceType } {
-  return type.kind === "ptr" && (type.inner.kind === "class" || type.inner.kind === "interface");
+/** `type` without alias names: an inferred type, such as an address, has no declared spelling. */
+export function unspelled(type: VelaType): VelaType {
+  if (type.kind === "ptr" || type.kind === "ref") {
+    return { kind: type.kind, inner: unspelled(type.inner) };
+  }
+  if (type.kind === "class" || type.kind === "interface") {
+    return canonical(type);
+  }
+  return type;
 }
 
-/** Whether class or `type` `source` is `target` or derives from it. */
+/** The class or `type` object itself, under any alias spelling. */
+export function canonical<T extends ClassType | InterfaceType>(type: T): T {
+  let current = type;
+  while (!Object.hasOwn(current, "kind")) {
+    current = Object.getPrototypeOf(current) as T;
+  }
+  return current;
+}
+
+/**
+ * Whether `source` (a class or `type`) is `target` or derives from it: classes derive from their
+ * parent class and their `type` parent; a `type` from the `type` it extends.
+ */
 export function isSubtype(source: VelaType, target: VelaType): boolean {
   if (typeEquals(source, target)) {
     return true;
   }
-  return (source.kind === "class" || source.kind === "interface")
-    && (target.kind === "class" || target.kind === "interface")
-    && source.ancestors.includes(target.key);
+  if (source.kind === "class") {
+    return [source.parent, source.interface].some((up) => up !== undefined && isSubtype(up, target));
+  }
+  if (source.kind === "interface") {
+    return source.parent !== undefined && isSubtype(source.parent, target);
+  }
+  return false;
+}
+
+/** `type` with `Self` replaced by `cls`. */
+export function substituteSelf(type: VelaType, cls: VelaType | undefined): VelaType {
+  if (!cls) {
+    return type;
+  }
+  if (type.kind === "self") {
+    return cls;
+  }
+  if (type.kind === "ptr" || type.kind === "ref") {
+    return { kind: type.kind, inner: substituteSelf(type.inner, cls) };
+  }
+  return type;
+}
+
+export function containsSelf(type: VelaType): boolean {
+  return type.kind === "self" || (isAddress(type) && containsSelf(type.inner));
+}
+
+/** Pointee conversion of an upcast: D to B when D derives from B (`Self` is the current class). */
+function upcast(source: VelaType, target: VelaType, selfClass: VelaType | undefined): boolean {
+  if (typeEquals(source, target)) {
+    return true;
+  }
+  const actual = source.kind === "self" ? selfClass : source;
+  return actual !== undefined && isSubtype(actual, target) && target.kind !== "self";
+}
+
+/**
+ * Whether a `source` value converts implicitly to `target`. `selfClass` is the class whose method
+ * is being checked: there `Ref<Self>` converts to `Ref` of that class and of its ancestors. An
+ * unknown type, which a reported error left, converts both ways.
+ */
+export function typesCompatible(target: VelaType, source: VelaType, selfClass?: VelaType): boolean {
+  if (target.kind === "unknown" || source.kind === "unknown" || typeEquals(target, source)) {
+    return true;
+  }
+  // Signed-to-unsigned is always explicit; unsigned-to-signed only when every value fits.
+  if (target.kind === "int" && source.kind === "int") {
+    if (target.signed === source.signed) {
+      return target.bits >= source.bits;
+    }
+    return target.signed && target.bits > source.bits;
+  }
+  if (target.kind === "float" && source.kind === "float") {
+    return true;
+  }
+  if (target.kind === "ref") {
+    return source.kind === "ref" && upcast(source.inner, target.inner, selfClass);
+  }
+  if (target.kind === "ptr" && isAddress(source)) {
+    if (target.inner.kind === "void" || (source.kind === "ptr" && source.inner.kind === "void")) {
+      return true;
+    }
+    if (isObject(target.inner) || target.inner.kind === "self") {
+      return upcast(source.inner, target.inner, selfClass);
+    }
+    return typeEquals(target.inner, source.inner);
+  }
+  return false;
 }
 
 export function markdown(value: string): { kind: MarkupKind; value: string } {
@@ -940,7 +987,8 @@ export type SymbolKindName =
   | "global"
   | "local"
   | "param"
-  | "builtin"
+  | "primitive"
+  | "typeParam"
   | "keyword"
   | "tag"
   | "register";
@@ -975,9 +1023,8 @@ export interface VelaSymbol {
   returnType?: VelaType;
   defaultLibrary?: boolean;
   generated?: boolean;
-  staticObject?: boolean;
   documentation?: string;
-  decl?: DeclNode | ModuleDeclNode | ParamDeclNode;
+  decl?: DeclNode | ModuleDeclNode | ParamDeclNode | GenericParamNode;
 }
 
 export interface VelaReference {

@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -271,6 +271,11 @@ describe("language server process", () => {
       mkdirSync(stdlibTypes, { recursive: true });
       writeFileSync(sourcePath, source);
       writeFileSync(join(stdlibTypes, "custom.vl"), "module custom { [[visible]] I16 CustomValue() { ret 7; } }");
+      // Every module uses the prelude, and every class has Storeable as its root: a stdlib carries both.
+      mkdirSync(join(sdkRoot, "stdlib", "core"));
+      for (const core of ["prelude.vl", "storeable.vl"]) {
+        copyFileSync(resolve("..", "..", "stdlib", "core", core), join(sdkRoot, "stdlib", "core", core));
+      }
       await server.initialize(projectRoot);
       server.notify("initialized", {});
       await server.waitForConfigurationRequest();
@@ -491,7 +496,7 @@ describe("language server process", () => {
     }
   });
 
-  it("serves builtin and stdlib virtual document content without arbitrary assembly file reads", async () => {
+  it("serves prelude and stdlib virtual document content without arbitrary assembly file reads", async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-virtual-content-"));
     const forgedAssemblyPath = join(tempRoot, "forged.de1");
     const server = new ServerProcess(root);
@@ -501,9 +506,12 @@ describe("language server process", () => {
       server.notify("initialized", {});
       await server.waitForConfigurationRequest();
 
+      // The builtins are declared in the prelude, an ordinary stdlib module; no other scheme serves them.
+      const prelude = await server.request("workspace/textDocumentContent", { uri: "vela-stdlib:/core/prelude.vl" });
+      expect(prelude.result?.text).toContain("U0 Print<T>(T value);");
+      expect(prelude.result?.text).toContain("I16 SizeOf<T>();");
       const builtins = await server.request("workspace/textDocumentContent", { uri: "vela-builtin:/builtins.vl" });
-      expect(builtins.result?.text).toContain("Print");
-      expect(builtins.result?.text).toContain("SizeOf");
+      expect(builtins.error?.message).toContain("virtual document content is unavailable");
 
       const intStdlib = await server.request("workspace/textDocumentContent", { uri: "vela-stdlib:/types/int.vl" });
       expect(intStdlib.result?.text).toContain("class Int");
@@ -543,8 +551,8 @@ describe("language server process", () => {
       expect(directory.error).toMatchObject({ code: LSPErrorCodes.RequestFailed });
       expect(directory.error?.message).toContain("virtual document content is unavailable");
 
-      const builtins = await server.request("workspace/textDocumentContent", { uri: "vela-builtin:/builtins.vl" });
-      expect(builtins.result?.text).toContain("Print");
+      const prelude = await server.request("workspace/textDocumentContent", { uri: "vela-stdlib:/core/prelude.vl" });
+      expect(prelude.error?.message).toContain("virtual document content is unavailable");
     } finally {
       await server.shutdown();
       rmSync(tempRoot, { recursive: true, force: true });
@@ -1144,8 +1152,8 @@ describe("language server process", () => {
     }
 
     I16 main() {
-        Ptr<U0> raw = Malloc(2);
-        Print(Cast<I16>(SizeOf(I16)));
+        Ptr<U8> raw = Cast<Ptr<U8>>(Malloc(2));
+        Print(Cast<U16>(SizeOf<I16>()));
         Free(raw);
         I16 x = helper(1);
         ret x;
@@ -1183,31 +1191,32 @@ describe("language server process", () => {
         textDocument: { uri: sourceUri },
         position: positionIn(source, "Malloc(2", "Malloc(".length),
       });
-      expect(signatureLabel(mallocSignature.result)).toBe("Ptr<U0> Malloc(integer-size)");
+      // The builtins are the prelude's functions: their declared signatures, a generic one with the types of the call.
+      expect(signatureLabel(mallocSignature.result)).toBe("Ptr<U0> Malloc(I16 size)");
 
       const printSignature = await server.request("textDocument/signatureHelp", {
         textDocument: { uri: sourceUri },
         position: positionIn(source, "Print(Cast", "Print(".length),
       });
-      expect(signatureLabel(printSignature.result)).toBe("U0 Print(value)");
+      expect(signatureLabel(printSignature.result)).toBe("U0 Print<U16>(U16 value)");
 
       const castSignature = await server.request("textDocument/signatureHelp", {
         textDocument: { uri: sourceUri },
-        position: positionIn(source, "Cast<I16>(SizeOf", "Cast<I16>(".length),
+        position: positionIn(source, "Cast<U16>(SizeOf", "Cast<U16>(".length),
       });
-      expect(signatureLabel(castSignature.result)).toBe("T Cast<T>(expr)");
+      expect(signatureLabel(castSignature.result)).toBe("U16 Cast<U16, I16>(I16 value)");
 
       const sizeOfSignature = await server.request("textDocument/signatureHelp", {
         textDocument: { uri: sourceUri },
-        position: positionIn(source, "SizeOf(I16", "SizeOf(".length),
+        position: positionIn(source, "SizeOf<I16>()", "SizeOf<I16>(".length),
       });
-      expect(signatureLabel(sizeOfSignature.result)).toBe("U16 SizeOf(Type)");
+      expect(signatureLabel(sizeOfSignature.result)).toBe("I16 SizeOf<I16>()");
 
       const freeSignature = await server.request("textDocument/signatureHelp", {
         textDocument: { uri: sourceUri },
         position: positionIn(source, "Free(raw", "Free(".length),
       });
-      expect(signatureLabel(freeSignature.result)).toBe("U0 Free(Ptr<T> value)");
+      expect(signatureLabel(freeSignature.result)).toBe("U0 Free<U8>(Ptr<U8> pointer)");
 
       const hover = await server.request("textDocument/hover", {
         textDocument: { uri: sourceUri },
@@ -1288,9 +1297,10 @@ describe("language server process", () => {
       expect(inlayHintLabels(hints.result)).toContain("value:");
       expect(inlayHintLabelAt(hints.result, positionIn(changedSource, "Malloc(2", "Malloc(".length))).toBe("size:");
       expect(inlayHintLabelAt(hints.result, positionIn(changedSource, "Print(Cast", "Print(".length))).toBe("value:");
-      expect(inlayHintLabelAt(hints.result, positionIn(changedSource, "Cast<I16>(SizeOf", "Cast<I16>(".length))).toBe("expr:");
-      expect(inlayHintLabelAt(hints.result, positionIn(changedSource, "SizeOf(I16", "SizeOf(".length))).toBe("type:");
-      expect(inlayHintLabelAt(hints.result, positionIn(changedSource, "Free(raw", "Free(".length))).toBe("value:");
+      // The parameter names the prelude declares; SizeOf<I16>() takes no argument.
+      expect(inlayHintLabelAt(hints.result, positionIn(changedSource, "Cast<U16>(SizeOf", "Cast<U16>(".length))).toBe("value:");
+      expect(inlayHintLabelAt(hints.result, positionIn(changedSource, "SizeOf<I16>()", "SizeOf<I16>(".length))).toBeUndefined();
+      expect(inlayHintLabelAt(hints.result, positionIn(changedSource, "Free(raw", "Free(".length))).toBe("pointer:");
 
       const folding = await server.request("textDocument/foldingRange", { textDocument: { uri: sourceUri } });
       expect(Array.isArray(folding.result) && folding.result.length).toBeGreaterThan(0);
@@ -1424,9 +1434,11 @@ describe("language server process", () => {
         textDocument: { uri: actionUri },
         position: positionIn(missingReturn, "Bool flag", "Bo".length),
       });
-      // Bool is a prelude name: completed without an import (§3.5).
-      expect(completionLabels(autoImportCompletion.result)).toContain("Bool");
-      expect(completionAdditionalEditTexts(autoImportCompletion.result, "Bool")).toEqual([]);
+      // B8 is a prelude name: completed without an import. Bool is a stdlib class: its completion imports it,
+      // joining the import of the same folder.
+      expect(completionLabels(autoImportCompletion.result)).toEqual(expect.arrayContaining(["B8", "Bool"]));
+      expect(completionAdditionalEditTexts(autoImportCompletion.result, "B8")).toEqual([]);
+      expect(completionAdditionalEditTexts(autoImportCompletion.result, "Bool")).toEqual(["import stdlib::types::{string, bool::Bool};"]);
       const elementCompletion = await server.request("textDocument/completion", {
         textDocument: { uri: actionUri },
         position: positionIn(missingReturn, "Clamp(", "Cl".length),
@@ -1459,7 +1471,15 @@ describe("language server process", () => {
       const diagnostics = await server.request("textDocument/diagnostic", { textDocument: { uri: actionUri } });
       const missingReturnDiagnostic = diagnosticItems(diagnostics.result).find((diagnostic) => diagnostic.code === "vela.sem.missingReturn");
       expect(missingReturnDiagnostic).toBeDefined();
-      expect(diagnosticItems(diagnostics.result).some((diagnostic) => diagnosticMessage(diagnostic).includes("'Bool'"))).toBe(false);
+      // Bool is a stdlib class, not a prelude name: unknown until imported, with the import as its quick fix.
+      const unknownBool = diagnosticItems(diagnostics.result).find((diagnostic) => diagnostic.code === "vela.sem.unknownType" && diagnosticMessage(diagnostic).startsWith("unknown type 'Bool'"));
+      expect(unknownBool).toBeDefined();
+      const boolImport = await server.request("textDocument/codeAction", {
+        textDocument: { uri: actionUri },
+        range: unknownBool!.range,
+        context: { diagnostics: [unknownBool], only: ["quickfix"] },
+      });
+      expect(codeActionEditTexts(boolImport.result, "Import 'Bool' from stdlib::types::bool", actionUri)).toContain("import stdlib::types::{string, bool::Bool};");
       const missingClampDiagnostic = diagnosticItems(diagnostics.result).find((diagnostic) =>
         diagnostic.code === "vela.sem.unknownIdentifier" && diagnosticMessage(diagnostic).includes("'Clamp'"));
       expect(missingClampDiagnostic).toBeDefined();
@@ -1703,22 +1723,29 @@ describe("language server process", () => {
     const createdUri = pathToFileURL(createdPath).toString();
     const server = new ServerProcess(root);
 
-    try {
-      mkdirSync(libDir, { recursive: true });
-      writeFileSync(appPath, `module app {
-    import lib::{math, extra};
-
-    I16 main() {
-        ret RenameProbe();
-    }
-}`);
-      writeFileSync(oldPath, `module math {
-    I16 RenameProbe() {
+    // The app imports elements of two modules of `lib`; it compiles cleanly before and after `math.vl` becomes `arith.vl`.
+    const mathSource = `module math {
+    [[visible]] I16 RenameProbe() {
         ret 1;
     }
-}`);
+}`;
+    const appSource = `module app {
+    import lib::{math::{RenameProbe}, extra::{CreatedProbe}};
 
-      await server.initialize(tempRoot);
+    I16 main() {
+        ret RenameProbe() + CreatedProbe();
+    }
+}`;
+    // Every diagnostic, warnings included: the imports are used before and after the rename.
+    const appDiagnostics = async () => diagnosticItems((await server.request("textDocument/diagnostic", { textDocument: { uri: appUri } })).result)
+      .map(diagnosticMessage);
+
+    try {
+      mkdirSync(libDir, { recursive: true });
+      writeFileSync(appPath, appSource);
+      writeFileSync(oldPath, mathSource);
+
+      await server.initialize(tempRoot, { pullDiagnostics: true });
       server.notify("initialized", {});
       await server.waitForConfigurationRequest();
 
@@ -1726,7 +1753,7 @@ describe("language server process", () => {
       expect(symbolUris(initialSymbols.result)).toContain(oldUri);
 
       writeFileSync(createdPath, `module extra {
-    I16 CreatedProbe() {
+    [[visible]] I16 CreatedProbe() {
         ret 2;
     }
 }`);
@@ -1734,16 +1761,27 @@ describe("language server process", () => {
       const createdSymbols = await server.request("workspace/symbol", { query: "CreatedProbe" });
       expect(symbolUris(createdSymbols.result)).toContain(createdUri);
 
+      server.notify("textDocument/didOpen", { textDocument: { uri: appUri, languageId: "vela", version: 1, text: appSource } });
+      expect(await appDiagnostics()).toEqual([]);
+
       const rawRenameEdit = await server.request("workspace/willRenameFiles", { files: [{ oldUri: oldPath, newUri: newPath }] });
       expect(rawRenameEdit.result).toBeNull();
 
       const renameEdit = await server.request("workspace/willRenameFiles", { files: [{ oldUri, newUri }] });
       const edits = renameEdit.result?.changes?.[appUri] ?? [];
       expect(edits).toHaveLength(1);
-      expect(edits[0].newText).toBe("import lib::{arith, extra};");
+      expect(edits[0].newText).toBe("import lib::{arith::{RenameProbe}, extra::{CreatedProbe}};");
       const renamedFileEdits = renameEdit.result?.changes?.[oldUri] ?? [];
       expect(renamedFileEdits).toHaveLength(1);
       expect(renamedFileEdits[0].newText).toBe("arith");
+
+      // Applied as the client applies them: the module renamed with its file, the import edited.
+      writeFileSync(oldPath, applyTextEdits(mathSource, renamedFileEdits));
+      renameSync(oldPath, newPath);
+      server.notify("workspace/didRenameFiles", { files: [{ oldUri, newUri }] });
+      const renamedApp = applyTextEdits(appSource, edits);
+      server.notify("textDocument/didChange", { textDocument: { uri: appUri, version: 2 }, contentChanges: [{ text: renamedApp }] });
+      expect(await appDiagnostics()).toEqual([]);
 
       const rawDeleteEdit = await server.request("workspace/willDeleteFiles", { files: [{ uri: createdPath }] });
       expect(rawDeleteEdit.result).toBeNull();
@@ -1751,7 +1789,7 @@ describe("language server process", () => {
       const deleteEdit = await server.request("workspace/willDeleteFiles", { files: [{ uri: createdUri }] });
       const deleteEdits = deleteEdit.result?.changes?.[appUri] ?? [];
       expect(deleteEdits).toHaveLength(1);
-      expect(deleteEdits[0].newText).toBe("import lib::{math};");
+      expect(deleteEdits[0].newText).toBe("import lib::{arith::{RenameProbe}};");
       const linksBeforeDelete = await server.request("textDocument/documentLink", { textDocument: { uri: appUri } });
       expect(await resolvedDocumentLinkTargets(server, linksBeforeDelete.result)).toContain(createdUri);
       unlinkSync(createdPath);
@@ -1759,8 +1797,6 @@ describe("language server process", () => {
       const linksAfterImportDelete = await server.request("textDocument/documentLink", { textDocument: { uri: appUri } });
       expect(await resolvedDocumentLinkTargets(server, linksAfterImportDelete.result)).not.toContain(createdUri);
 
-      renameSync(oldPath, newPath);
-      server.notify("workspace/didRenameFiles", { files: [{ oldUri, newUri }] });
       const renamedSymbols = await server.request("workspace/symbol", { query: "RenameProbe" });
       expect(symbolUris(renamedSymbols.result)).toContain(newUri);
       expect(symbolUris(renamedSymbols.result)).not.toContain(oldUri);
@@ -2584,6 +2620,13 @@ function offsetAtPosition(text: string, position: { line: number; character: num
     offset += (lines[line]?.length ?? 0) + 1;
   }
   return offset + position.character;
+}
+
+/** `text` with the server's edits applied, the last one first. */
+function applyTextEdits(text: string, edits: { range: { start: { line: number; character: number }; end: { line: number; character: number } }; newText: string }[]): string {
+  return [...edits]
+    .sort((left, right) => offsetAtPosition(text, right.range.start) - offsetAtPosition(text, left.range.start))
+    .reduce((current, edit) => current.slice(0, offsetAtPosition(current, edit.range.start)) + edit.newText + current.slice(offsetAtPosition(current, edit.range.end)), text);
 }
 
 class ServerProcess {

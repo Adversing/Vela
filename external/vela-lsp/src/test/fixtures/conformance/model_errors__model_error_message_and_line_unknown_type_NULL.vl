@@ -1,0 +1,5 @@
+module app {
+I16 main() {
+NULL p = null;
+ret 0; }
+}

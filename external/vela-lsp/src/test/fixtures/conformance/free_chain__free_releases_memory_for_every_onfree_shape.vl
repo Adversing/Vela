@@ -3,11 +3,11 @@ module app {
     I16 log = 0;
     class Cell { I16 v;  }
     I16 main() {
-        Cell first = Init<Cell>();
-        I16 before = first.Pointer();
+        Ptr<Cell> first = Init<Ptr<Cell>>();
+        I16 before = Cast<I16>(first);
         Free(first);
-        Cell second = Init<Cell>();
-        I16 after = second.Pointer();
+        Ptr<Cell> second = Init<Ptr<Cell>>();
+        I16 after = Cast<I16>(second);
         Free(second);
         ret before - after;
     }

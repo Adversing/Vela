@@ -4,16 +4,17 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { InlayHint, Range } from "vscode-languageserver/node";
 import { inlayHints } from "../lsp/features.js";
-import { WorkspaceIndex } from "../workspace/workspaceIndex.js";
+import { WorkspaceIndex, type FileState } from "../workspace/workspaceIndex.js";
 import { lspRoot, velaRoot } from "./conformance.js";
 
 // PROMPT 3.2: edits and inlay hints stay linear on large files, and range-scoped hints equal the whole file's hints
 // filtered on the range.
 const ALL_HINTS = { inlayHints: { parameterNames: true, inferredTypes: true, layout: true } };
 
-const header = "module app {\n    import stdlib::types::{int, bool, char, float, string, array, matrix};\n    import stdlib::math::{Max};\n";
-const fn = (i: number) => `    I16 f${i}(I16 a) { Int boxed = a; I16 r = boxed.Abs() + Max(a, ${i}); Free(boxed); if (r > ${i} && a != 0) { ret r; } ret a; }\n`;
-const cls = (i: number) => `    class C${i} { I16 v; OnAlloc(I16 x) { v = x; } I16 Get(I16 a) { ret v + a; } }\n    class D${i} : C${i} { OnAlloc(I16 x) { v = x; } I16 Twice() { ret self.Get(1) + self.Get(2); } }\n    I16 use${i}() { D${i} d = Init<D${i}>(x: ${i}); I16 r = d.Twice() + d.Get(3); Free(d); ret r; }\n`;
+// The local objects `boxed` and `d` are destroyed at the end of their scope: no Free.
+const header = "module app {\n    import stdlib::types::int::{Int};\n    import stdlib::types::{bool, char, float, string, array, matrix};\n    import stdlib::math::{Max};\n";
+const fn = (i: number) => `    I16 f${i}(I16 a) { Int boxed = a; I16 r = boxed.Abs() + Max(a, ${i}); if (r > ${i} && a != 0) { ret r; } ret a; }\n`;
+const cls = (i: number) => `    class C${i} { I16 v; OnAlloc(I16 x) { v = x; } I16 Get(I16 a) { ret v + a; } }\n    class D${i} : C${i} { OnAlloc(I16 x) { v = x; } I16 Twice() { ret self.Get(1) + self.Get(2); } }\n    I16 use${i}() { D${i} d = Init<D${i}>(x: ${i}); I16 r = d.Twice() + d.Get(3); ret r; }\n`;
 
 /** The PROMPT 3.2 file: N functions, then `main` calling `f0(k)`. */
 function generated(n: number, k: number): string {
@@ -92,10 +93,19 @@ function fastest(runs: number, work: (run: number) => void): number {
 function measure(n: number) {
   const { index, uri } = open(generated(n, 1), `perf-edit-${n}.vl`);
   const edit = fastest(3, (run) => index.updateOpenDocument(uri, generated(n, run + 2)));
-  const state = index.get(uri)!;
-  const full = fastest(3, () => inlayHints(index, state));
+  // The hints of one analysis are cached: each timed request follows an untimed edit, so it computes them.
+  let version = 10;
+  const afterEdit = (request: (state: FileState) => void) => {
+    let best = Number.POSITIVE_INFINITY;
+    for (let run = 0; run < 3; run++) {
+      const state = index.updateOpenDocument(uri, generated(n, version++));
+      best = Math.min(best, fastest(1, () => request(state)));
+    }
+    return best;
+  };
+  const full = afterEdit((state) => inlayHints(index, state));
   const middle = Math.floor(n / 2);
-  const window = fastest(3, () => inlayHints(index, state, { start: { line: middle, character: 0 }, end: { line: middle + 60, character: 0 } }));
+  const window = afterEdit((state) => inlayHints(index, state, { start: { line: middle, character: 0 }, end: { line: middle + 60, character: 0 } }));
   return { edit, full, window };
 }
 

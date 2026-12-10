@@ -2,8 +2,9 @@ module app {
     import lib::shapes::{Box};
     I16 main() {
         Box b = Init<Box>(side: 2);
-        I16 size = b.Size();
-        Free(b);
+        Ptr<Box> heap = Init<Ptr<Box>>(side: 3);
+        I16 size = b.Size() + heap.Size();
+        Free(heap);
         ret size;
     }
 }

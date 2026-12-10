@@ -1,0 +1,5 @@
+module app {
+import stdlib::core::prelude::{Ptr};
+I16 main() { Ptr<I16> p = null;
+ret 0; }
+}

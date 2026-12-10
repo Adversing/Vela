@@ -1,0 +1,7 @@
+module app {
+class Res { OnFree {} }
+I16 main() { Res r = Init<Res>();
+Res s = Init<Res>();
+r = s;
+ret 0; }
+}

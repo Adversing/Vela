@@ -8,6 +8,7 @@ import {
   AnalysisResult,
   DeclNode,
   FunctionDeclNode,
+  GenericParamNode,
   ModuleDeclNode,
   ParseResult,
   TokenKind,
@@ -138,6 +139,7 @@ export class WorkspaceIndex {
   private readonly outwardClosureFingerprintCache = new Map<string, string>();
   /** Whether a path lies in the stdlib folder; the folder changes only with `configure`. */
   private readonly defaultLibraryByPath = new Map<string, boolean>();
+  private readonly defaultLibraryByUri = new Map<string, boolean>();
   /** The known files of each directory (by `pathKey`), sorted; rebuilt after `files` changes. */
   private urisByDirectoryKey: Map<string, string[]> | undefined;
   private workspaceFolders: string[] = [];
@@ -147,6 +149,11 @@ export class WorkspaceIndex {
   private useRepoRootFallback = true;
   private semanticConfigurationFingerprint = "";
   private indexingErrors: WorkspaceIndexError[] | undefined;
+  /**
+   * What the analyses of one `indexWorkspace` pass ask of the file system and of the roots: the
+   * pass analyzes a snapshot of the workspace, so each answer holds until the pass ends.
+   */
+  private passAnswers: { pathKinds: Map<string, PathKind>; importRoots: Map<string, string[]> } | undefined;
 
   constructor(private readonly serverRoot: string) {
     this.repoRoot = resolve(serverRoot, "..", "..");
@@ -159,6 +166,7 @@ export class WorkspaceIndex {
     this.settings = mergeSettings(DEFAULT_SETTINGS, settings);
     this.repoRoot = this.findRepoRoot();
     this.defaultLibraryByPath.clear();
+    this.defaultLibraryByUri.clear();
     this.projectRootPath = this.settings.projectRoot
       ? this.resolveSettingPath(this.settings.projectRoot)
       : (this.workspaceFolders[0] ?? this.repoRoot);
@@ -230,6 +238,7 @@ export class WorkspaceIndex {
         }
       }
       this.removeClosedFilesLostDuringIndex(errors);
+      this.passAnswers = { pathKinds: new Map(), importRoots: new Map() };
       for (const uri of [...this.files.keys()]) {
         try {
           this.analyzeFile(uri);
@@ -247,6 +256,7 @@ export class WorkspaceIndex {
       return { files: this.files.size, errors: [...errors] };
     } finally {
       this.indexingErrors = undefined;
+      this.passAnswers = undefined;
     }
   }
 
@@ -498,14 +508,14 @@ export class WorkspaceIndex {
     for (const root of roots) {
       const path = normalize(join(root, ...segments.slice(0, -1), `${segments.at(-1)}.vl`));
       probes?.paths.add(path);
-      if (this.pathToUri.has(pathKey(path)) || isFilePath(path)) {
+      if (this.pathToUri.has(pathKey(path)) || this.pathKind(path) === "file") {
         return { kind: "file", path };
       }
     }
     for (const root of roots) {
       const path = normalize(join(root, ...segments));
       probes?.directories.add(path);
-      if (isDirectoryPath(path) || this.knownFilesUnder(path).length > 0) {
+      if (this.pathKind(path) === "directory" || this.knownFilesUnder(path).length > 0) {
         return { kind: "folder", path };
       }
     }
@@ -530,7 +540,7 @@ export class WorkspaceIndex {
       const path = normalize(join(root, ...segments));
       probes?.directories.add(path);
       const known = this.knownFilesUnder(path).map((file) => relativePath(path, file)).filter((rel) => !rel.includes(sep) && rel.endsWith(".vl"));
-      if (isDirectoryPath(path) || known.length > 0) {
+      if (this.pathKind(path) === "directory" || known.length > 0) {
         const onDisk = directoryEntries(path).filter((entry) => entry.isFile() && entry.name.endsWith(".vl")).map((entry) => entry.name);
         return [...new Set([...onDisk, ...known].map((name) => name.slice(0, -3)))].sort();
       }
@@ -867,7 +877,7 @@ export class WorkspaceIndex {
       },
       folderModules: (segments, direct) => this.folderModules(segments, uri, direct ? probes : undefined),
       searchedRoots: (segments) => this.importRoots(segments, uri),
-      isDefaultLibraryUri: (candidateUri) => this.isDefaultLibraryPath(uriToPath(candidateUri)),
+      isDefaultLibraryUri: (candidateUri) => this.isDefaultLibraryUri(candidateUri),
       modulePath: (candidateUri) => this.importPathForUri(candidateUri),
       requireMainDiagnostic: this.requireMainDiagnosticFor(state),
     };
@@ -882,6 +892,17 @@ export class WorkspaceIndex {
     for (const dependency of state.analysis.dependencies) {
       if (!this.importDependenciesByUri.has(dependency.uri)) {
         this.analyzeFile(dependency.uri);
+      }
+    }
+    // The surface reaches each file of a probed folder with that file's own lookups: map them all
+    // first, or the surface would change with the order the workspace's files are analyzed in.
+    const attempted = new Set<string>();
+    for (let unmapped = this.outwardClosure(uri).unmapped; unmapped.some((candidate) => !attempted.has(candidate)); unmapped = this.outwardClosure(uri).unmapped) {
+      for (const candidate of unmapped) {
+        if (!attempted.has(candidate)) {
+          attempted.add(candidate);
+          this.analyzeFile(candidate);
+        }
       }
     }
     const surfaceFingerprint = this.semanticOutwardFingerprint(uri);
@@ -1040,6 +1061,19 @@ export class WorkspaceIndex {
     if (!root) {
       return fingerprint([]);
     }
+    const { nodes, edges } = this.outwardClosure(uri);
+    const result = fingerprint([
+      this.interfaceFingerprintsByUri.get(uri) ?? semanticInterfaceFingerprint(root),
+      [...nodes].sort(([left], [right]) => left.localeCompare(right)),
+      [...edges].sort(),
+    ]);
+    this.outwardClosureFingerprintCache.set(uri, result);
+    return result;
+  }
+
+  /** What importers of `uri` reach: the files, their outward interfaces, and the lookups between them; `unmapped` are the reached files never analyzed. */
+  private outwardClosure(uri: string): { nodes: Map<string, string>; edges: Set<string>; unmapped: string[] } {
+    const unmapped: string[] = [];
     const nodes = new Map<string, string>();
     const edges = new Set<string>();
     const visited = new Set<string>();
@@ -1056,6 +1090,9 @@ export class WorkspaceIndex {
         nodes.set(candidateUri, this.outwardDependencyFingerprintsByUri.get(candidateUri) ?? outwardDependencyInterfaceFingerprint(state));
       }
       const dependencies = this.importDependenciesByUri.get(candidateUri);
+      if (!dependencies) {
+        unmapped.push(candidateUri);
+      }
       for (const path of [...(dependencies?.paths ?? [])].sort()) {
         const dependencyPathKey = pathKey(path);
         const dependencyUri = this.pathToUri.get(dependencyPathKey);
@@ -1075,13 +1112,7 @@ export class WorkspaceIndex {
       }
     };
     visit(uri, false);
-    const result = fingerprint([
-      this.interfaceFingerprintsByUri.get(uri) ?? semanticInterfaceFingerprint(root),
-      [...nodes].sort(([left], [right]) => left.localeCompare(right)),
-      [...edges].sort(),
-    ]);
-    this.outwardClosureFingerprintCache.set(uri, result);
-    return result;
+    return { nodes, edges, unmapped };
   }
 
   /**
@@ -1124,7 +1155,32 @@ export class WorkspaceIndex {
    * `ModuleResolver._candidate_roots`: the project roots of `fromUri`, then the stdlib root for
    * a path that starts at `stdlib`.
    */
+  /** A file, a directory or nothing at `path`: asked once per path in an `indexWorkspace` pass. */
+  private pathKind(path: string): PathKind {
+    const key = this.passAnswers ? pathKey(path) : undefined;
+    const known = key === undefined ? undefined : this.passAnswers!.pathKinds.get(key);
+    if (known) {
+      return known;
+    }
+    const kind = statPathKind(path);
+    if (key !== undefined) {
+      this.passAnswers!.pathKinds.set(key, kind);
+    }
+    return kind;
+  }
+
   private importRoots(segments: string[], fromUri: string): string[] {
+    const key = `${fromUri}\u0000${segments[0] === "stdlib"}`;
+    const known = this.passAnswers?.importRoots.get(key);
+    if (known) {
+      return [...known];
+    }
+    const roots = this.computeImportRoots(segments, fromUri);
+    this.passAnswers?.importRoots.set(key, roots);
+    return [...roots];
+  }
+
+  private computeImportRoots(segments: string[], fromUri: string): string[] {
     const roots = uniquePaths(this.projectRootsForUri(fromUri));
     const stdlibRoot = normalize(dirname(this.stdlibDirectory()));
     if (segments[0] === "stdlib" && !roots.some((root) => pathKey(root) === pathKey(stdlibRoot))) {
@@ -1160,6 +1216,15 @@ export class WorkspaceIndex {
       return resolve(this.serverRoot, "..", "..");
     }
     return this.workspaceFolders[0] ?? resolve(this.serverRoot, "..", "..");
+  }
+
+  private isDefaultLibraryUri(uri: string): boolean {
+    let inside = this.defaultLibraryByUri.get(uri);
+    if (inside === undefined) {
+      inside = this.isDefaultLibraryPath(uriToPath(uri));
+      this.defaultLibraryByUri.set(uri, inside);
+    }
+    return inside;
   }
 
   private isDefaultLibraryPath(path: string): boolean {
@@ -1198,20 +1263,15 @@ export class WorkspaceIndex {
   }
 }
 
-function isFilePath(path: string): boolean {
+type PathKind = "file" | "directory" | "none";
+
+function statPathKind(path: string): PathKind {
   try {
     // A missing path is the common answer for lookups: no exception for it.
-    return statSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
+    const stats = statSync(path, { throwIfNoEntry: false });
+    return stats?.isFile() ? "file" : stats?.isDirectory() ? "directory" : "none";
   } catch {
-    return false;
-  }
-}
-
-function isDirectoryPath(path: string): boolean {
-  try {
-    return statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false;
-  } catch {
-    return false;
+    return "none";
   }
 }
 
@@ -1353,10 +1413,7 @@ function outwardDependencyInterfaceFingerprint(state: FileState): string {
         case "FunctionDecl":
           return { kind: declaration.kind, name: declaration.name, documentation: declaration.documentation, tags: declaration.tags };
         case "VarDecl":
-          return {
-            kind: declaration.kind, name: declaration.name, documentation: declaration.documentation, tags: declaration.tags,
-            staticDeclaration: declaration.tags.includes("static") ? variableInterface(declaration) : undefined,
-          };
+          return { kind: declaration.kind, name: declaration.name, documentation: declaration.documentation, tags: declaration.tags };
         default:
           return declarationInterface(declaration);
       }
@@ -1386,23 +1443,27 @@ function declarationInterface(declaration: DeclNode): unknown {
         documentation: declaration.documentation,
         targetType: typeInterface(declaration.targetType),
       };
+    case "PrimitiveDecl":
+      return { kind: declaration.kind, name: declaration.name, tags: declaration.tags, documentation: declaration.documentation, genericParams: genericInterface(declaration.genericParams) };
     case "VarDecl":
       return variableInterface(declaration);
     case "FunctionDecl":
-      return functionInterface(declaration);
+      // A generic body is checked again for each instance an importer names.
+      return declaration.genericParams.length ? sourceExpressionInterface(declaration) : functionInterface(declaration);
     case "ClassDecl":
+      if (declaration.genericParams.length) {
+        return sourceExpressionInterface({ ...declaration, methods: declaration.methods.filter((method) => !method.generated) });
+      }
       return {
         kind: declaration.kind,
         name: declaration.name,
         tags: declaration.tags,
         documentation: declaration.documentation,
-        parent: declaration.parent,
-        fields: declaration.fields.filter((field) => !field.generated).map(variableInterface),
+        parent: declaration.parent && typeInterface(declaration.parent),
+        fields: declaration.fields.map(variableInterface),
         methods: declaration.methods.filter((method) => !method.generated).map(functionInterface),
-        onAlloc: declaration.onAlloc && !declaration.onAlloc.generated ? functionInterface(declaration.onAlloc) : undefined,
-        // A one-statement OnAlloc is what proves a static object of the class canonically true.
-        onAllocBody: declaration.onAlloc?.body.length === 1 ? sourceExpressionInterface(declaration.onAlloc.body) : undefined,
-        onFree: declaration.onFree && !declaration.onFree.generated ? functionInterface(declaration.onFree) : undefined,
+        onAlloc: declaration.onAlloc && functionInterface(declaration.onAlloc),
+        onFree: declaration.onFree && functionInterface(declaration.onFree),
       };
     case "TypeDecl":
       return {
@@ -1410,11 +1471,12 @@ function declarationInterface(declaration: DeclNode): unknown {
         name: declaration.name,
         tags: declaration.tags,
         documentation: declaration.documentation,
-        parent: declaration.parent,
-        methods: declaration.methods.filter((method) => !method.generated).map(functionInterface),
+        parent: declaration.parent && typeInterface(declaration.parent),
+        methods: declaration.methods.map(functionInterface),
       };
   }
 }
+
 function variableInterface(variable: VarDeclNode): unknown {
   return {
     kind: variable.kind,
@@ -1422,14 +1484,14 @@ function variableInterface(variable: VarDeclNode): unknown {
     documentation: variable.documentation,
     type: typeInterface(variable.typeExpr),
     tags: variable.tags,
-    initializer: variable.tags.includes("static") ? sourceExpressionInterface(variable.initializer) : undefined,
   };
 }
 
 function sourceExpressionInterface(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sourceExpressionInterface);
+  if (value instanceof Map) return [...value].map(([key, child]) => [key, sourceExpressionInterface(child)]);
   if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.entries(value).filter(([key]) => !["range", "nameRange", "classNameRange", "inferredType", "declaredType"].includes(key))
+  return Object.fromEntries(Object.entries(value).filter(([key]) => !["range", "nameRange", "inferredType", "declaredType"].includes(key) && !key.endsWith("Range") && !key.endsWith("Ranges"))
     .map(([key, child]) => [key, sourceExpressionInterface(child)]));
 }
 
@@ -1439,24 +1501,23 @@ function functionInterface(fn: FunctionDeclNode): unknown {
     name: fn.name,
     tags: fn.tags,
     documentation: fn.documentation,
-    returnType: typeInterface(fn.returnType),
+    returnType: fn.returnType && typeInterface(fn.returnType),
     params: fn.params.map((param) => ({
       name: param.name,
       type: typeInterface(param.typeExpr),
     })),
     isSkeleton: fn.isSkeleton,
+    hasBody: fn.hasBody,
+    variadic: fn.variadic,
   };
 }
 
+function genericInterface(params: GenericParamNode[]): unknown {
+  return params.map((param) => ({ name: param.name, bound: param.bound && typeInterface(param.bound) }));
+}
+
 function typeInterface(type: TypeExprNode): unknown {
-  switch (type.kind) {
-    case "NamedType":
-      return { kind: type.kind, name: type.name };
-    case "PtrType":
-      return { kind: type.kind, inner: typeInterface(type.inner) };
-    case "MissingType":
-      return { kind: type.kind };
-  }
+  return type.kind === "NamedType" ? { kind: type.kind, name: type.name, args: type.args.map(typeInterface) } : { kind: type.kind };
 }
 
 function fingerprint(value: unknown): string {

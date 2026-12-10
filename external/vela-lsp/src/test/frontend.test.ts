@@ -5,10 +5,10 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DocumentHighlightKind, InsertTextFormat, SymbolKind } from "vscode-languageserver/node";
 import { Lexer } from "../vela/lexer.js";
-import { TokenKind, lspPositionToOffset, offsetToVelaPosition, typeToString, type VelaSymbol } from "../vela/model.js";
+import { TokenKind, lspPositionToOffset, offsetToVelaPosition, typeToString, type CallExprNode, type ExprStmtNode, type IfStmtNode, type StmtNode, type VelaSymbol } from "../vela/model.js";
 import { parseVela } from "../vela/parser.js";
 import { WorkspaceIndex } from "../workspace/workspaceIndex.js";
-import { BUILTIN_VIRTUAL_URI, builtinVirtualText, codeActions, completions, declaration, definition, documentLinks, documentSymbols, fileDeleteImportEdit, fileRenameImportEdit, foldingRanges, formatting, highlights, hover, implementation, inlayHints, incomingCalls, moniker, outgoingCalls, prepareCallHierarchy, prepareRename, prepareTypeHierarchy, references, rename, resolvableWorkspaceSymbols, resolveDocumentLink, resolveWorkspaceSymbol, selectionRanges, semanticTokenModifiers, semanticTokens, semanticTokenTypes, signatureHelp, subtypes, supertypes, typeDefinition, workspaceSymbols, workspaceSymbolsCooperative } from "../lsp/features.js";
+import { codeActions, completions, declaration, definition, documentLinks, documentSymbols, fileDeleteImportEdit, fileRenameImportEdit, foldingRanges, formatting, highlights, hover, implementation, inlayHints, incomingCalls, moniker, outgoingCalls, prepareCallHierarchy, prepareRename, prepareTypeHierarchy, references, rename, resolvableWorkspaceSymbols, resolveDocumentLink, resolveWorkspaceSymbol, selectionRanges, semanticTokenModifiers, semanticTokens, semanticTokenTypes, signatureHelp, subtypes, supertypes, typeDefinition, workspaceSymbols, workspaceSymbolsCooperative } from "../lsp/features.js";
 import { runCompiler } from "../compilerRunner.js";
 
 function parseText(source: string, uri = "file:///test.vl") {
@@ -131,7 +131,8 @@ const classFixture = `module app {
     I16 main() {
         Box b = Init<Box>(initial: 1, step: 2);
         Print(b.Inc(1));
-        Free(b);
+        Ptr<Box> heap = Init<Ptr<Box>>(initial: 3, step: 4);
+        Free(heap);
         ret 0;
     }
 }`;
@@ -141,7 +142,7 @@ describe("Vela lexer", () => {
     const result = new Lexer("module m { [[get, set]] I16 x = 0x10; // c\nPrint(x); }", "file:///test.vl").tokenize();
     expect(result.tokens.map((token) => token.kind)).toContain(TokenKind.KwModule);
     expect(result.tokens.map((token) => token.kind)).toContain(TokenKind.TagOpen);
-    expect(result.tokens.map((token) => token.kind)).toContain(TokenKind.BiPrint);
+    expect(result.tokens.find((token) => token.lexeme === "Print")?.kind).toBe(TokenKind.Identifier);
     expect(result.tokens.map((token) => token.kind)).toContain(TokenKind.IntLiteral);
     expect(result.allTokens.map((token) => token.kind)).toContain(TokenKind.Comment);
   });
@@ -172,10 +173,10 @@ describe("Vela lexer", () => {
 
   it("tokenizes the full prompt keyword, builtin, operator, and punctuation inventory", () => {
     const source = [
-      "alias class else for if import module OnAlloc OnFree ret skeleton type while ASM",
-      "U0 U8 I8 U16 I16 F16 Ptr Malloc Free Init SizeOf Cast Print true false null ident_123",
+      "alias class else for if import module OnAlloc OnFree ret skeleton type while ASM primitive",
+      "U0 Ptr Init Print true false null ident_123",
       "+ - * / % == != < > <= >= && || ! & = ++ -- += -= *= /= <-",
-      "( ) { } [ ] ; , : . :: [[ ]]",
+      "( ) { } [ ] ; , : . :: [[ ]] ...",
       "// slash comment",
     ].join("\n");
     const result = new Lexer(source, "file:///tokens.vl").tokenize();
@@ -195,21 +196,14 @@ describe("Vela lexer", () => {
       TokenKind.KwType,
       TokenKind.KwWhile,
       TokenKind.KwAsm,
-      TokenKind.TyU0,
-      TokenKind.TyU8,
-      TokenKind.TyI8,
-      TokenKind.TyU16,
-      TokenKind.TyI16,
-      TokenKind.TyF16,
-      TokenKind.TyPtr,
-      TokenKind.BiMalloc,
-      TokenKind.BiFree,
-      TokenKind.BiInit,
-      TokenKind.BiSizeOf,
-      TokenKind.BiCast,
-      TokenKind.BiPrint,
+      TokenKind.KwPrimitive,
+      // Prelude names are ordinary identifiers.
       TokenKind.Identifier,
       TokenKind.Identifier,
+      TokenKind.Identifier,
+      TokenKind.Identifier,
+      TokenKind.TrueLiteral,
+      TokenKind.FalseLiteral,
       TokenKind.NullLiteral,
       TokenKind.Identifier,
       TokenKind.Plus,
@@ -248,6 +242,7 @@ describe("Vela lexer", () => {
       TokenKind.DoubleColon,
       TokenKind.TagOpen,
       TokenKind.TagClose,
+      TokenKind.Ellipsis,
       TokenKind.Eof,
     ]);
     expect(result.allTokens.filter((token) => token.kind === TokenKind.Comment).map((token) => token.lexeme)).toEqual([
@@ -430,7 +425,7 @@ describe("Vela parser", () => {
         } else if (total < 10) {
             total--;
         } else {
-            total = Cast<I16>(SizeOf(Ptr<I16>));
+            total = Cast<I16>(SizeOf<Ptr<I16>>());
         }
         while (total <= 20) {
             total = total + 1;
@@ -438,7 +433,7 @@ describe("Vela parser", () => {
         for (I16 i = 0; i < 3; i++) {
             ptr[i] = total % 2;
         }
-        Print(total, "fmt");
+        Print(total);
         ASM(
             [[in]] R0 = total;
             [[out]] R1 = total;
@@ -446,7 +441,7 @@ describe("Vela parser", () => {
             MOV R1, R0
         }
         {a, b}.Draw(total);
-        Free(a);
+        Free(Init<Ptr<Actor>>(initial: 2));
         ret Malloc(2)[0];
     }
 }`;
@@ -456,15 +451,16 @@ describe("Vela parser", () => {
     expect(module?.imports).toHaveLength(2);
     expect(module?.imports[1]?.items[0]?.glob).toBe(true);
 
+    // `Ptr<T>` is a generic type of the prelude: a named type with a type argument.
     const alias = module?.body.find((node) => node.kind === "AliasDecl") as any;
-    expect(alias?.targetType.kind).toBe("PtrType");
-    expect(alias?.targetType.inner.kind).toBe("PtrType");
+    expect(alias?.targetType).toMatchObject({ kind: "NamedType", name: "Ptr", args: [{ kind: "NamedType", name: "Ptr", args: [{ kind: "NamedType", name: "I16" }] }] });
 
     const drawable = module?.body.find((node) => node.kind === "TypeDecl" && node.name === "Drawable") as any;
     expect(drawable?.methods[0]).toMatchObject({ kind: "FunctionDecl", name: "Draw", isSkeleton: true });
 
     const actor = module?.body.find((node) => node.kind === "ClassDecl" && node.name === "Actor") as any;
-    expect(actor?.parent).toBe("Drawable");
+    // The parent is a written type, as any other type position.
+    expect(actor?.parent).toMatchObject({ kind: "NamedType", name: "Drawable" });
     expect(actor?.fields[0]?.tags).toEqual(["get", "set", "visible"]);
     expect(actor?.onAlloc?.params.map((param: any) => param.name)).toEqual(["initial"]);
     expect(actor?.onFree?.name).toBe("OnFree");
@@ -481,19 +477,26 @@ describe("Vela parser", () => {
       "IfStmt",
       "WhileStmt",
       "ForStmt",
-      "PrintStmt",
       "AsmBlock",
       "ExprStmt",
-      "FreeStmt",
       "ReturnStmt",
     ]));
+    // Print and Free are prelude functions: their statements are calls (one call form).
+    const calls = (statements as StmtNode[])
+      .filter((stmt): stmt is ExprStmtNode => stmt.kind === "ExprStmt")
+      .map((stmt) => stmt.expr)
+      .filter((expr): expr is CallExprNode => expr.kind === "CallExpr");
+    expect(calls.map((call) => call.callee.name)).toEqual(["Print", "Free"]);
+    expect(calls[1]?.args[0]?.value).toMatchObject({ kind: "CallExpr", callee: { name: "Init" }, typeArgs: [{ kind: "NamedType", name: "Ptr", args: [{ name: "Actor" }] }], args: [{ name: "initial" }] });
     const assignments = statements.filter((stmt: any) => stmt.kind === "Assignment");
     expect(assignments.map((stmt: any) => stmt.op)).toEqual(["=", "+=", "-=", "*=", "/="]);
 
     const ptrDecl = statements.find((stmt: any) => stmt.kind === "VarDecl" && stmt.name === "ptr");
     expect(ptrDecl?.initializer?.kind).toBe("AddressOfExpr");
     const actorInit = statements.find((stmt: any) => stmt.kind === "VarDecl" && stmt.name === "a");
-    expect(actorInit?.initializer).toMatchObject({ kind: "InitExpr", className: "Actor", kwargs: [{ name: "initial" }] });
+    expect(actorInit?.initializer).toMatchObject({ kind: "CallExpr", callee: { name: "Init" }, typeArgs: [{ kind: "NamedType", name: "Actor" }], args: [{ name: "initial", value: { kind: "IntLiteral" } }] });
+    const ifCondition = (statements as StmtNode[]).find((stmt): stmt is IfStmtNode => stmt.kind === "IfStmt")?.condition;
+    expect(ifCondition).toMatchObject({ right: { kind: "BoolLiteral", value: false } });
 
     expect(assignments[0]?.value.kind).toBe("BinaryExpr");
     const ifStmt = statements.find((stmt: any) => stmt.kind === "IfStmt");
@@ -502,8 +505,8 @@ describe("Vela parser", () => {
     expect(forStmt?.init?.kind).toBe("VarDecl");
     expect(forStmt?.update?.kind).toBe("ExprStmt");
     expect(forStmt?.body[0]).toMatchObject({ kind: "Assignment", target: { kind: "IndexExpr" } });
-    const printStmt = statements.find((stmt: any) => stmt.kind === "PrintStmt");
-    expect(printStmt?.fmt?.kind).toBe("StringLiteral");
+    const elseCast = ifStmt?.elseBody[0]?.elseBody[0]?.value;
+    expect(elseCast).toMatchObject({ kind: "CallExpr", callee: { name: "Cast" }, args: [{ value: { kind: "CallExpr", callee: { name: "SizeOf" }, typeArgs: [{ name: "Ptr" }], args: [] } }] });
     const asm = statements.find((stmt: any) => stmt.kind === "AsmBlock");
     expect(asm?.bindings.map((binding: any) => [binding.direction, binding.register, binding.variable])).toEqual([
       ["in", "R0", "total"],
@@ -636,17 +639,16 @@ describe("Vela parser", () => {
     }
   });
 
-  it("accepts reserved literal spelling in module and import module positions", () => {
-    const parsed = parseText("module null { alias NULL <- Ptr<U0>; } module app { import stdlib::types::{null}; }");
-    expect(parsed.program.modules.map((module) => module.name)).toEqual(["null", "app"]);
-    expect(parsed.program.modules[1]?.imports[0]?.items.map((item) => item.path.at(-1))).toEqual(["null"]);
-    expect(parsed.diagnostics).toEqual([]);
+  it("rejects the null literal as a module name and as a path segment", () => {
+    for (const source of ["module null {}", "module app { import stdlib::types::{null}; }", "module app { I16 main() { ret stdlib::types::null::x; } }"]) {
+      expect(parseText(source).diagnostics.some((diagnostic) => diagnostic.severity === 1), source).toBe(true);
+    }
   });
 
-  it.each(["true", "false"])("accepts ordinary %s spelling as a module name", (name) => {
+  it.each(["true", "false"])("rejects the %s literal as a module name, as the compiler does", (name) => {
+    // `true` and `false` are B8 literals, never names (PROMPT 3.6).
     const parsed = parseText(`module ${name} {}`);
-    expect(parsed.diagnostics).toEqual([]);
-    expect(parsed.program.modules[0]?.name).toBe(name);
+    expect(parsed.diagnostics.map((diagnostic) => [diagnostic.message, diagnostic.range.start.line, diagnostic.range.start.column])).toEqual([["expected module name", 1, 8]]);
   });
 
   it("keeps missing-token diagnostics clamped to a zero-width EOF range", () => {
@@ -740,12 +742,14 @@ describe("Workspace index and LSP features", () => {
     expect(print?.commitCharacters).toBeUndefined();
     expect(print?.insertText).toBe("Print(${1:value})");
     expect(print?.insertTextFormat).toBe(InsertTextFormat.Snippet);
+    // The prelude's functions complete like any function: one placeholder per parameter, and the type
+    // arguments a call cannot infer from its arguments (Init's `...` takes any arguments).
     const builtinSnippets = new Map([
       ["Malloc", "Malloc(${1:size})"],
       ["Free", "Free(${1:pointer})"],
-      ["Init", "Init<${1:Class}>(${2:name}: ${3:value})"],
-      ["SizeOf", "SizeOf(${1:I16})"],
-      ["Cast", "Cast<${1:I16}>(${2:expr})"],
+      ["Init", "Init<${1:T}>($2)"],
+      ["SizeOf", "SizeOf<${1:T}>()"],
+      ["Cast", "Cast<${1:T}>(${2:value})"],
       ["Print", "Print(${1:value})"],
     ]);
     for (const [label, snippet] of builtinSnippets) {
@@ -755,7 +759,8 @@ describe("Workspace index and LSP features", () => {
       expect(item?.commitCharacters, label).toBeUndefined();
     }
     const ptr = topLevelCompletions.find((item) => item.label === "Ptr");
-    expect(ptr?.insertText).toBe("Ptr<${1:I16}>");
+    // A generic type completes with its declared type parameters: `primitive Ptr<T>`.
+    expect(ptr?.insertText).toBe("Ptr<${1:T}>");
     expect(ptr?.commitCharacters).toBeUndefined();
     expect(topLevelCompletions.find((item) => item.label === "OnFree")).toBeUndefined();
     expect(hover(index, uri, { line: 2, character: 12 })?.contents).toBeDefined();
@@ -764,23 +769,32 @@ describe("Workspace index and LSP features", () => {
   });
 
   it("adds stdlib auto-import completion edits only when the import is missing", () => {
-    // Int is a prelude name and needs no import (§3.5); a stdlib element such as Clamp does.
+    // A prelude name such as I16 needs no import (PROMPT 3.1); the box classes Int, Bool and the generic
+    // Array are stdlib classes: completing one imports it, as does any stdlib element such as Clamp.
+    // One indexed workspace; each case edits the open document, as the editor does.
     const prelude = workspaceFixtureIndex(`module app {
     I16 main() {
         In
     }
 }`);
-    const preludeInt = completions(prelude.index, prelude.uri, positionAt(prelude.state.text, "In", "In".length)).find((item) => item.label === "Int");
-    expect(preludeInt).toBeDefined();
-    expect(preludeInt?.additionalTextEdits).toBeUndefined();
+    const preludeItems = completions(prelude.index, prelude.uri, positionAt(prelude.state.text, "In", "In".length));
+    expect(preludeItems.find((item) => item.label === "I16")?.additionalTextEdits).toBeUndefined();
+    for (const [label, edit] of [
+      ["Int", "    import stdlib::types::int::{Int};\n"],
+      ["Bool", "    import stdlib::types::bool::{Bool};\n"],
+      ["Array", "    import stdlib::types::array::{Array};\n"],
+    ]) {
+      expect(preludeItems.find((item) => item.label === label)?.additionalTextEdits?.map((textEdit) => textEdit.newText), label).toEqual([edit]);
+    }
 
     const missingImport = `module app {
     I16 main() {
         Cl
     }
 }`;
-    const missing = workspaceFixtureIndex(missingImport);
-    const missingClamp = completions(missing.index, missing.uri, positionAt(missingImport, "Cl", "Cl".length)).find((item) => item.label === "Clamp");
+    const { index, uri } = prelude;
+    index.updateOpenDocument(uri, missingImport);
+    const missingClamp = completions(index, uri, positionAt(missingImport, "Cl", "Cl".length)).find((item) => item.label === "Clamp");
     expect(missingClamp?.additionalTextEdits?.[0]?.newText).toBe("    import stdlib::math::{Clamp};\n");
 
     const samePackageImport = `module app {
@@ -790,10 +804,10 @@ describe("Workspace index and LSP features", () => {
         Cl
     }
 }`;
-    const samePackage = workspaceFixtureIndex(samePackageImport);
-    const samePackageClamp = completions(samePackage.index, samePackage.uri, positionAt(samePackageImport, "Cl", "Cl".length)).find((item) => item.label === "Clamp");
+    const samePackage = index.updateOpenDocument(uri, samePackageImport);
+    const samePackageClamp = completions(index, uri, positionAt(samePackageImport, "Cl", "Cl".length)).find((item) => item.label === "Clamp");
     expect(samePackageClamp?.additionalTextEdits).toHaveLength(1);
-    expect(applyEdit(samePackage.state.text, samePackageClamp?.additionalTextEdits?.[0]!)).toContain("    import stdlib::math::{Abs, Clamp};");
+    expect(applyEdit(samePackage.text, samePackageClamp?.additionalTextEdits?.[0]!)).toContain("    import stdlib::math::{Abs, Clamp};");
 
     const wildcardImport = `module app {
     import stdlib::math::{*};
@@ -802,8 +816,8 @@ describe("Workspace index and LSP features", () => {
         Cl
     }
 }`;
-    const wildcard = workspaceFixtureIndex(wildcardImport);
-    const wildcardClamp = completions(wildcard.index, wildcard.uri, positionAt(wildcardImport, "Cl", "Cl".length)).find((item) => item.label === "Clamp");
+    index.updateOpenDocument(uri, wildcardImport);
+    const wildcardClamp = completions(index, uri, positionAt(wildcardImport, "Cl", "Cl".length)).find((item) => item.label === "Clamp");
     expect(wildcardClamp).toBeDefined();
     expect(wildcardClamp?.additionalTextEdits).toBeUndefined();
 
@@ -814,8 +828,8 @@ describe("Workspace index and LSP features", () => {
         Cl
     }
 }`;
-    const explicit = workspaceFixtureIndex(explicitImport);
-    const explicitClamp = completions(explicit.index, explicit.uri, positionAt(explicitImport, "Cl", "Cl".length)).find((item) => item.label === "Clamp");
+    index.updateOpenDocument(uri, explicitImport);
+    const explicitClamp = completions(index, uri, positionAt(explicitImport, "Cl", "Cl".length)).find((item) => item.label === "Clamp");
     expect(explicitClamp).toBeDefined();
     expect(explicitClamp?.additionalTextEdits).toBeUndefined();
   });
@@ -1474,7 +1488,7 @@ module second {
 
     I16 main() {
         Child child = Init<Child>(inherited: 1);
-        Free(child);
+        Free(Init<Ptr<Child>>(inherited: 2));
         ret child.Ping();
     }
 }`;
@@ -1483,13 +1497,14 @@ module second {
 
     const initItems = completions(index, uri, positionAt(source, "Init<Child>(", "Init<Child>(".length));
     expect(initItems.map((item) => item.label)).toContain("inherited");
-    expect(signatureHelp(index, uri, positionAt(source, "Init<Child>(", "Init<Child>(".length))?.signatures[0]?.label).toBe("Ptr<Child> Init<Child>(inherited: I16)");
+    expect(signatureHelp(index, uri, positionAt(source, "Init<Child>(", "Init<Child>(".length))?.signatures[0]?.label).toBe("Child Init<Child>(I16 inherited)");
 
     const memberLabels = completions(index, uri, positionAt(source, "child.Ping", "child.".length)).map((item) => item.label);
     expect(memberLabels).toContain("Ping");
     expect(memberLabels).not.toContain("OnAlloc");
     expect(memberLabels).not.toContain("OnFree");
 
+    // Freeing the heap Child runs the OnFree it inherits: main's outgoing calls reach it.
     const [main] = prepareCallHierarchy(index, uri, positionAt(source, "main()"));
     const onFree = outgoingCalls(index, main!).filter((call) => call.to.name === "OnFree");
     expect(onFree).toHaveLength(1);
@@ -1504,12 +1519,15 @@ module second {
   it("returns signature help for Init<T> and builtins", () => {
     const { index, uri } = fixtureIndex(classFixture);
     const firstInitHelp = signatureHelp(index, uri, positionAt(classFixture, "initial: 1", "initial: ".length));
-    expect(firstInitHelp?.signatures[0]?.label).toContain("Ptr<Box> Init<Box>(initial: I16, step: I16)");
-    expect(firstInitHelp?.signatures[0]?.parameters?.map((param) => param.label)).toEqual(["initial: I16", "step: I16"]);
+    // Init<T> shows the OnAlloc parameters it binds, written like a function's (PROMPT 3.4).
+    expect(firstInitHelp?.signatures[0]?.label).toBe("Box Init<Box>(I16 initial, I16 step)");
+    expect(firstInitHelp?.signatures[0]?.parameters?.map((param) => param.label)).toEqual(["I16 initial", "I16 step"]);
     expect(firstInitHelp?.activeParameter).toBe(0);
 
     const initHelp = signatureHelp(index, uri, positionAt(classFixture, "step: 2"));
-    expect(initHelp?.signatures[0]?.label).toContain("Ptr<Box> Init<Box>");
+    expect(initHelp?.signatures[0]?.label).toBe("Box Init<Box>(I16 initial, I16 step)");
+    const heapInitHelp = signatureHelp(index, uri, positionAt(classFixture, "initial: 3", "initial: ".length));
+    expect(heapInitHelp?.signatures[0]?.label).toBe("Ptr<Box> Init<Ptr<Box>>(I16 initial, I16 step)");
     expect(initHelp?.activeParameter).toBe(1);
 
     const nestedSource = classFixture
@@ -1521,28 +1539,30 @@ module second {
     expect(nestedInitHelp?.activeParameter).toBe(1);
 
     const printHelp = signatureHelp(index, uri, positionAt(classFixture, "Print(", "Print(".length));
-    expect(printHelp?.signatures[0]?.label).toBe("U0 Print(value)");
+    // Print is the prelude's generic function: its type argument is inferred from the argument.
+    expect(printHelp?.signatures[0]?.label).toBe("U0 Print<I16>(I16 value)");
   });
 
-  it("resolves built-in definitions to a virtual builtins document", () => {
+  it("resolves prelude names to their declarations in stdlib::core::prelude", () => {
     const source = `module app {
     I16 main() {
-        Print(SizeOf(I16));
+        Print(SizeOf<I16>());
+        Ptr<U8> p = Malloc(1);
         ret 0;
     }
 }`;
     const { index, uri, state } = fixtureIndex(source);
     expect(state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
-    const [printDefinition] = definition(index, uri, positionAt(source, "Print("));
-    expect(printDefinition?.uri).toBe(BUILTIN_VIRTUAL_URI);
-    expect(rangeText(builtinVirtualText(), printDefinition!.range)).toBe("Print");
-    const [sizeOfDefinition] = definition(index, uri, positionAt(source, "SizeOf("));
-    expect(sizeOfDefinition?.uri).toBe(BUILTIN_VIRTUAL_URI);
-    expect(rangeText(builtinVirtualText(), sizeOfDefinition!.range)).toBe("SizeOf");
-    expect(builtinVirtualText()).toContain("Malloc(integer-size) -> Ptr<U0>");
+    const preludeUri = "vela-stdlib:/core/prelude.vl";
+    const preludeText = readFileSync(index.stdlibPathFromVirtualUri(preludeUri)!, "utf8");
+    for (const [needle, name] of [["Print(", "Print"], ["SizeOf<", "SizeOf"], ["I16>", "I16"], ["Ptr<", "Ptr"], ["U8>", "U8"], ["Malloc(", "Malloc"]] as const) {
+      const [target] = definition(index, uri, positionAt(source, needle));
+      expect(target?.uri, needle).toBe(preludeUri);
+      expect(rangeText(preludeText, target!.range), needle).toBe(name);
+    }
   });
 
-  it("does not fall back to enclosing declarations for built-in or non-symbol positions", () => {
+  it("does not fall back to enclosing declarations for prelude or non-symbol positions", () => {
     const source = `module app {
     I16 helper() {
         ret 1;
@@ -1558,10 +1578,10 @@ module second {
 
     const printPosition = positionAt(source, "Print(");
     const [printDefinition] = definition(index, uri, printPosition);
-    expect(printDefinition?.uri).toBe(BUILTIN_VIRTUAL_URI);
-    expect(moniker(index, uri, printPosition)).toEqual([]);
-    expect(references(index, uri, printPosition, true)).toEqual([]);
-    expect(highlights(index, uri, printPosition)).toEqual([]);
+    expect(printDefinition?.uri).toBe("vela-stdlib:/core/prelude.vl");
+    // Print is the prelude's: its uses are its references, and it is read-only.
+    expect(references(index, uri, printPosition, false).map((location) => rangeText(source, location.range))).toEqual(["Print"]);
+    expect(highlights(index, uri, printPosition).map((highlight) => rangeText(source, highlight.range))).toEqual(["Print"]);
     expect(prepareRename(index, uri, printPosition)).toBeNull();
     expect(rename(index, { textDocument: { uri }, position: printPosition, newName: "Other" })).toEqual({});
 
@@ -1748,21 +1768,28 @@ module second {
     I16 main() {
         Take(1);
         Ptr<U0> raw = Malloc(2);
-        Print(Cast<I16>(SizeOf(I16)));
+        Print(Cast<I16>(SizeOf<I16>()));
         Free(raw);
-        Ptr<Box> b = Init<Box>(value: 1, step: 2);
+        Ptr<Box> b = Init<Ptr<Box>>(1, step: 2);
+        Free(b);
         ret 0;
     }
 }`;
     const { index, state } = fixtureIndex(source);
+    expect(state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
     const hints = inlayHints(index, state);
     expect(hints.some((hint) => hint.label === "amount:" && hint.position.line === positionAt(source, "Take(1", "Take(".length).line)).toBe(true);
     expect(hints.some((hint) => hint.label === "size:" && hint.position.line === positionAt(source, "Malloc(2", "Malloc(".length).line)).toBe(true);
     expect(hints.some((hint) => hint.label === "value:" && hint.position.line === positionAt(source, "Print(Cast", "Print(".length).line)).toBe(true);
-    expect(hints.some((hint) => hint.label === "expr:" && hint.position.line === positionAt(source, "Cast<I16>(SizeOf", "Cast<I16>(".length).line)).toBe(true);
-    expect(hints.some((hint) => hint.label === "type:" && hint.position.line === positionAt(source, "SizeOf(I16", "SizeOf(".length).line)).toBe(true);
-    expect(hints.some((hint) => hint.label === "value:" && hint.position.line === positionAt(source, "Free(raw", "Free(".length).line)).toBe(true);
-    expect(hints.some((hint) => hint.label === "initial:" && hint.position.line === positionAt(source, "value: 1", "value: ".length).line)).toBe(true);
+    // The hints name the prelude's declared parameters: Cast(value), Free(pointer); SizeOf<T>() has none.
+    const at = (needle: string, prefix: string) => positionAt(source, needle, prefix.length);
+    expect(hints.filter((hint) => hint.position.line === at("Print(Cast", "").line).map((hint) => [hint.label, hint.position.character])).toEqual([
+      ["value:", at("Print(Cast", "Print(").character],
+      ["value:", at("Cast<I16>(SizeOf", "Cast<I16>(").character],
+    ]);
+    expect(hints.some((hint) => hint.label === "pointer:" && hint.position.line === at("Free(raw", "Free(").line)).toBe(true);
+    // Init<T> names its positional arguments after OnAlloc's parameters; a named argument needs no hint.
+    expect(hints.some((hint) => hint.label === "initial:" && hint.position.line === at("(1, step", "(").line && hint.position.character === at("(1, step", "(").character)).toBe(true);
     expect(hints.some((hint) => hint.label === "step:")).toBe(false);
   });
 
@@ -2024,7 +2051,7 @@ module app {
 
     I16 main() {
         Box box;
-        Free(box);
+        Free(Init<Ptr<Box>>());
         ret box.Read() + box.value;
     }
 }`;
@@ -2034,7 +2061,7 @@ module app {
       index.configure([tempRoot], { projectRoot: tempRoot, requireMainDiagnostic: "off" });
       index.indexWorkspace();
       const state = index.updateOpenDocument(uri, source);
-      expect(state.analysis.diagnostics.some((diagnostic) => diagnostic.code === "vela.sem.unknownIdentifier")).toBe(false);
+      expect(state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
 
       const [methodTarget] = definition(index, uri, positionAt(source, "Read() +"));
       expect(methodTarget?.uri).toBe(boxUri);
@@ -2180,14 +2207,15 @@ module app {
     expect(documentationText(storeableCompletions.find((item) => item.label === "GetSize")?.documentation)).toContain(sizeDocs!.split("\n")[0]);
 
     const intSource = `module app {
-    import stdlib::types::{int};
+    import stdlib::types::int::{Int};
 
     I16 main() {
         Int i = Init<Int>(val: 1);
         ret i.GetValue();
     }
     }`;
-    const { index: intIndex, uri: intUri } = workspaceFixtureIndex(intSource);
+    const { index: intIndex, uri: intUri, state: intState } = workspaceFixtureIndex(intSource);
+    expect(intState.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
     const getterDocs = intIndex.allSymbols().find((symbol) => symbol.defaultLibrary && symbol.kind === "method" && symbol.className === "Int" && symbol.name === "GetValue")?.documentation;
     expect(getterDocs).toBeDefined();
     const intCompletions = completions(intIndex, intUri, positionAt(intSource, "i.GetValue", "i.".length));
@@ -2247,24 +2275,19 @@ module app {
       expect(index.importableElements(name, uri), `${name} import module`).toContainEqual([...packageSegments, moduleName]);
       const completion = completions(index, uri, positionAt(source, "ret 0", "ret ".length)).find((item) => item.label === name);
       expect(completion, `${name} completion`).toBeDefined();
-      // Prelude names (the stdlib classes, `true`, `false`, `NULL`) resolve without an import (§3.5).
-      if (PRELUDE_NAMES.includes(name)) {
-        expect(completion?.additionalTextEdits, `${name} is a prelude name`).toBeUndefined();
-      } else {
-        expect(completion?.additionalTextEdits, `${name} completion should add a missing import`).toBeDefined();
-      }
+      // The prelude holds only primitives and intrinsics (PROMPT 3.1): every stdlib element is imported.
+      expect(completion?.additionalTextEdits, `${name} completion should add a missing import`).toBeDefined();
     };
-    const PRELUDE_NAMES = ["Bool", "Int", "Char", "Float", "String", "Array", "Matrix", "NULL", "Storeable"];
     const mathFunctions: ExpectedCallable[] = [
       { name: "Abs", returns: "I16", params: ["I16 x"] },
       { name: "Min", returns: "I16", params: ["I16 a", "I16 b"] },
       { name: "Max", returns: "I16", params: ["I16 a", "I16 b"] },
       { name: "Square", returns: "I16", params: ["I16 x"] },
       { name: "Cube", returns: "I16", params: ["I16 x"] },
-      { name: "IsEven", returns: "Bool", params: ["I16 x"] },
-      { name: "IsOdd", returns: "Bool", params: ["I16 x"] },
+      { name: "IsEven", returns: "B8", params: ["I16 x"] },
+      { name: "IsOdd", returns: "B8", params: ["I16 x"] },
       { name: "AbsDiff", returns: "I16", params: ["I16 a", "I16 b"] },
-      { name: "InRange", returns: "Bool", params: ["I16 x", "I16 lo", "I16 hi"] },
+      { name: "InRange", returns: "B8", params: ["I16 x", "I16 lo", "I16 hi"] },
       { name: "Clamp", returns: "I16", params: ["I16 x", "I16 lo", "I16 hi"] },
       { name: "Pow", returns: "I16", params: ["I16 base", "I16 exp"] },
       { name: "Gcd", returns: "I16", params: ["I16 a", "I16 b"] },
@@ -2276,10 +2299,9 @@ module app {
         className: "Storeable",
         methods: [
           { name: "OnAlloc", returns: "U0", params: [] },
-          { name: "OnFree", returns: "U0", params: [] },
           { name: "GetSize", returns: "I16", params: [] },
-          { name: "Pointer", returns: "I16", params: [] },
-          { name: "Reference", returns: "I16", params: [] },
+          { name: "Pointer", returns: "Ptr<Self>", params: [] },
+          { name: "Reference", returns: "Ref<Self>", params: [] },
         ],
       },
       {
@@ -2290,26 +2312,26 @@ module app {
           { name: "GetValue", returns: "I16", params: [] },
           { name: "Abs", returns: "I16", params: [] },
           { name: "Negate", returns: "I16", params: [] },
-          { name: "IsPositive", returns: "Bool", params: [] },
-          { name: "IsNegative", returns: "Bool", params: [] },
-          { name: "IsZero", returns: "Bool", params: [] },
+          { name: "IsPositive", returns: "B8", params: [] },
+          { name: "IsNegative", returns: "B8", params: [] },
+          { name: "IsZero", returns: "B8", params: [] },
           { name: "Add", returns: "I16", params: ["I16 other"] },
           { name: "Sub", returns: "I16", params: ["I16 other"] },
           { name: "Mul", returns: "I16", params: ["I16 other"] },
           { name: "Div", returns: "I16", params: ["I16 other"] },
           { name: "Mod", returns: "I16", params: ["I16 other"] },
           { name: "Square", returns: "I16", params: [] },
-          { name: "IsEven", returns: "Bool", params: [] },
-          { name: "IsOdd", returns: "Bool", params: [] },
-          { name: "Equals", returns: "Bool", params: ["I16 other"] },
-          { name: "LessThan", returns: "Bool", params: ["I16 other"] },
-          { name: "GreaterThan", returns: "Bool", params: ["I16 other"] },
+          { name: "IsEven", returns: "B8", params: [] },
+          { name: "IsOdd", returns: "B8", params: [] },
+          { name: "Equals", returns: "B8", params: ["I16 other"] },
+          { name: "LessThan", returns: "B8", params: ["I16 other"] },
+          { name: "GreaterThan", returns: "B8", params: ["I16 other"] },
           { name: "Compare", returns: "I16", params: ["I16 other"] },
           { name: "AbsDiff", returns: "I16", params: ["I16 other"] },
           { name: "MinWith", returns: "I16", params: ["I16 other"] },
           { name: "MaxWith", returns: "I16", params: ["I16 other"] },
           { name: "Clamp", returns: "I16", params: ["I16 lo", "I16 hi"] },
-          { name: "Between", returns: "Bool", params: ["I16 lo", "I16 hi"] },
+          { name: "Between", returns: "B8", params: ["I16 lo", "I16 hi"] },
           { name: "GcdWith", returns: "I16", params: ["I16 other"] },
         ],
       },
@@ -2319,20 +2341,20 @@ module app {
         methods: [
           { name: "OnAlloc", returns: "U0", params: ["F16 val"] },
           { name: "GetValue", returns: "F16", params: [] },
-          { name: "IsPositive", returns: "Bool", params: [] },
-          { name: "IsNegative", returns: "Bool", params: [] },
-          { name: "IsZero", returns: "Bool", params: [] },
+          { name: "IsPositive", returns: "B8", params: [] },
+          { name: "IsNegative", returns: "B8", params: [] },
+          { name: "IsZero", returns: "B8", params: [] },
           { name: "Abs", returns: "F16", params: [] },
           { name: "Negate", returns: "F16", params: [] },
           { name: "Add", returns: "F16", params: ["F16 other"] },
           { name: "Sub", returns: "F16", params: ["F16 other"] },
           { name: "Mul", returns: "F16", params: ["F16 other"] },
           { name: "Div", returns: "F16", params: ["F16 other"] },
-          { name: "Equals", returns: "Bool", params: ["F16 other"] },
-          { name: "GreaterThan", returns: "Bool", params: ["F16 other"] },
-          { name: "LessThan", returns: "Bool", params: ["F16 other"] },
-          { name: "GreaterOrEqual", returns: "Bool", params: ["F16 other"] },
-          { name: "LessOrEqual", returns: "Bool", params: ["F16 other"] },
+          { name: "Equals", returns: "B8", params: ["F16 other"] },
+          { name: "GreaterThan", returns: "B8", params: ["F16 other"] },
+          { name: "LessThan", returns: "B8", params: ["F16 other"] },
+          { name: "GreaterOrEqual", returns: "B8", params: ["F16 other"] },
+          { name: "LessOrEqual", returns: "B8", params: ["F16 other"] },
           { name: "MinWith", returns: "F16", params: ["F16 other"] },
           { name: "MaxWith", returns: "F16", params: ["F16 other"] },
           { name: "Clamp", returns: "F16", params: ["F16 lo", "F16 hi"] },
@@ -2342,20 +2364,19 @@ module app {
         module: "bool",
         className: "Bool",
         methods: [
-          { name: "OnAlloc", returns: "U0", params: ["I8 val"] },
-          { name: "GetValue", returns: "I8", params: [] },
-          { name: "Not", returns: "Bool", params: [] },
-          { name: "IsTrue", returns: "Bool", params: [] },
-          { name: "IsFalse", returns: "Bool", params: [] },
-          { name: "Normalize", returns: "Bool", params: [] },
-          { name: "And", returns: "Bool", params: ["Bool other"] },
-          { name: "Or", returns: "Bool", params: ["Bool other"] },
-          { name: "Xor", returns: "Bool", params: ["Bool other"] },
-          { name: "Nand", returns: "Bool", params: ["Bool other"] },
-          { name: "Nor", returns: "Bool", params: ["Bool other"] },
-          { name: "Implies", returns: "Bool", params: ["Bool other"] },
+          { name: "OnAlloc", returns: "U0", params: ["B8 val"] },
+          { name: "GetValue", returns: "B8", params: [] },
+          { name: "Not", returns: "B8", params: [] },
+          { name: "IsTrue", returns: "B8", params: [] },
+          { name: "IsFalse", returns: "B8", params: [] },
+          { name: "And", returns: "B8", params: ["Bool other"] },
+          { name: "Or", returns: "B8", params: ["Bool other"] },
+          { name: "Xor", returns: "B8", params: ["Bool other"] },
+          { name: "Nand", returns: "B8", params: ["Bool other"] },
+          { name: "Nor", returns: "B8", params: ["Bool other"] },
+          { name: "Implies", returns: "B8", params: ["Bool other"] },
           { name: "ToInt", returns: "I16", params: [] },
-          { name: "Equals", returns: "Bool", params: ["Bool other"] },
+          { name: "Equals", returns: "B8", params: ["Bool other"] },
         ],
       },
       {
@@ -2364,39 +2385,39 @@ module app {
         methods: [
           { name: "OnAlloc", returns: "U0", params: ["U8 val"] },
           { name: "GetValue", returns: "U8", params: [] },
-          { name: "IsAlpha", returns: "Bool", params: [] },
-          { name: "IsDigit", returns: "Bool", params: [] },
-          { name: "IsAlnum", returns: "Bool", params: [] },
-          { name: "IsHexDigit", returns: "Bool", params: [] },
-          { name: "IsUpper", returns: "Bool", params: [] },
-          { name: "IsLower", returns: "Bool", params: [] },
-          { name: "IsSpace", returns: "Bool", params: [] },
-          { name: "IsWhitespace", returns: "Bool", params: [] },
-          { name: "IsAscii", returns: "Bool", params: [] },
-          { name: "IsControl", returns: "Bool", params: [] },
-          { name: "IsPrintable", returns: "Bool", params: [] },
+          { name: "IsAlpha", returns: "B8", params: [] },
+          { name: "IsDigit", returns: "B8", params: [] },
+          { name: "IsAlnum", returns: "B8", params: [] },
+          { name: "IsHexDigit", returns: "B8", params: [] },
+          { name: "IsUpper", returns: "B8", params: [] },
+          { name: "IsLower", returns: "B8", params: [] },
+          { name: "IsSpace", returns: "B8", params: [] },
+          { name: "IsWhitespace", returns: "B8", params: [] },
+          { name: "IsAscii", returns: "B8", params: [] },
+          { name: "IsControl", returns: "B8", params: [] },
+          { name: "IsPrintable", returns: "B8", params: [] },
           { name: "ToUpper", returns: "U8", params: [] },
           { name: "ToLower", returns: "U8", params: [] },
           { name: "ToInt", returns: "I16", params: [] },
           { name: "HexValue", returns: "I16", params: [] },
-          { name: "Equals", returns: "Bool", params: ["U8 other"] },
+          { name: "Equals", returns: "B8", params: ["U8 other"] },
         ],
       },
       {
         module: "string",
         className: "String",
         methods: [
-          { name: "OnAlloc", returns: "U0", params: ["Ptr<U8> p", "I16 length"] },
+          { name: "OnAlloc", returns: "U0", params: ["Ptr<U8> value"] },
           { name: "GetPtr", returns: "Ptr<U8>", params: [] },
           { name: "GetLen", returns: "I16", params: [] },
-          { name: "IsEmpty", returns: "Bool", params: [] },
+          { name: "IsEmpty", returns: "B8", params: [] },
           { name: "CharAt", returns: "U8", params: ["I16 index"] },
           { name: "First", returns: "U8", params: [] },
           { name: "Last", returns: "U8", params: [] },
-          { name: "Equals", returns: "Bool", params: ["Ptr<U8> otherPtr", "I16 otherLen"] },
-          { name: "StartsWith", returns: "Bool", params: ["Ptr<U8> otherPtr", "I16 otherLen"] },
-          { name: "EndsWith", returns: "Bool", params: ["Ptr<U8> otherPtr", "I16 otherLen"] },
-          { name: "Contains", returns: "Bool", params: ["U8 ch"] },
+          { name: "Equals", returns: "B8", params: ["String other"] },
+          { name: "StartsWith", returns: "B8", params: ["String prefix"] },
+          { name: "EndsWith", returns: "B8", params: ["String suffix"] },
+          { name: "Contains", returns: "B8", params: ["U8 ch"] },
           { name: "Count", returns: "I16", params: ["U8 ch"] },
           { name: "IndexOf", returns: "I16", params: ["U8 ch"] },
           { name: "IndexOfFrom", returns: "I16", params: ["U8 ch", "I16 start"] },
@@ -2411,31 +2432,29 @@ module app {
           { name: "OnAlloc", returns: "U0", params: ["I16 cap"] },
           { name: "OnFree", returns: "U0", params: [] },
           { name: "GetLength", returns: "I16", params: [] },
-          { name: "Get", returns: "I16", params: ["I16 index"] },
+          { name: "Get", returns: "T", params: ["I16 index"] },
+          { name: "At", returns: "Ptr<T>", params: ["I16 index"] },
           { name: "Capacity", returns: "I16", params: [] },
           { name: "Remaining", returns: "I16", params: [] },
-          { name: "Set", returns: "U0", params: ["I16 index", "I16 value"] },
-          { name: "Push", returns: "U0", params: ["I16 value"] },
-          { name: "TryPush", returns: "Bool", params: ["I16 value"] },
-          { name: "Pop", returns: "I16", params: [] },
-          { name: "TryPop", returns: "Bool", params: ["Ptr<I16> dest"] },
-          { name: "IsEmpty", returns: "Bool", params: [] },
-          { name: "IsFull", returns: "Bool", params: [] },
-          { name: "First", returns: "I16", params: [] },
-          { name: "Last", returns: "I16", params: [] },
-          { name: "Contains", returns: "Bool", params: ["I16 value"] },
-          { name: "Count", returns: "I16", params: ["I16 value"] },
-          { name: "IndexOf", returns: "I16", params: ["I16 value"] },
-          { name: "LastIndexOf", returns: "I16", params: ["I16 value"] },
-          { name: "Fill", returns: "U0", params: ["I16 value"] },
+          { name: "Set", returns: "U0", params: ["I16 index", "T value"] },
+          { name: "Push", returns: "U0", params: ["T value"] },
+          { name: "TryPush", returns: "B8", params: ["T value"] },
+          { name: "Pop", returns: "T", params: [] },
+          { name: "TryPop", returns: "B8", params: ["Ptr<T> dest"] },
+          { name: "IsEmpty", returns: "B8", params: [] },
+          { name: "IsFull", returns: "B8", params: [] },
+          { name: "First", returns: "T", params: [] },
+          { name: "Last", returns: "T", params: [] },
+          { name: "Contains", returns: "B8", params: ["T value"] },
+          { name: "Count", returns: "I16", params: ["T value"] },
+          { name: "IndexOf", returns: "I16", params: ["T value"] },
+          { name: "LastIndexOf", returns: "I16", params: ["T value"] },
+          { name: "Fill", returns: "U0", params: ["T value"] },
           { name: "Clear", returns: "U0", params: [] },
           { name: "Swap", returns: "U0", params: ["I16 a", "I16 b"] },
           { name: "Reverse", returns: "U0", params: [] },
-          { name: "Insert", returns: "Bool", params: ["I16 index", "I16 value"] },
-          { name: "RemoveAt", returns: "Bool", params: ["I16 index"] },
-          { name: "Min", returns: "I16", params: [] },
-          { name: "Max", returns: "I16", params: [] },
-          { name: "Sum", returns: "I16", params: [] },
+          { name: "Insert", returns: "B8", params: ["I16 index", "T value"] },
+          { name: "RemoveAt", returns: "B8", params: ["I16 index"] },
         ],
       },
       {
@@ -2449,10 +2468,10 @@ module app {
           { name: "Get", returns: "I16", params: ["I16 row", "I16 col"] },
           { name: "Set", returns: "U0", params: ["I16 row", "I16 col", "I16 value"] },
           { name: "Size", returns: "I16", params: [] },
-          { name: "IsSquare", returns: "Bool", params: [] },
+          { name: "IsSquare", returns: "B8", params: [] },
           { name: "Fill", returns: "U0", params: ["I16 value"] },
           { name: "Sum", returns: "I16", params: [] },
-          { name: "MulWith", returns: "I16", params: ["I16 otherData", "I16 otherRows", "I16 otherCols"] },
+          { name: "MulWith", returns: "Matrix", params: ["Ref<Matrix> other"] },
           { name: "Trace", returns: "I16", params: [] },
           { name: "AddScalar", returns: "U0", params: ["I16 value"] },
           { name: "Scale", returns: "U0", params: ["I16 factor"] },
@@ -2465,6 +2484,10 @@ module app {
       expectCallable("math", expected);
       expectImport(expected.name, ["stdlib"], "math");
     }
+    // Reductions over an Array<I16> are module functions of stdlib::types::array (PROMPT 3.3).
+    for (const name of ["Min", "Max", "Sum"]) {
+      expectCallable("array", { name, returns: "I16", params: ["Ref<Array<I16>> values"] });
+    }
     for (const expected of classes) {
       const classSymbol = findStdlibSymbol(modulePath(expected.module), "class", expected.className);
       expect(classSymbol, expected.className).toBeDefined();
@@ -2474,11 +2497,6 @@ module app {
         expectCallable(expected.module, method, expected.className);
       }
     }
-    const nullAlias = findStdlibSymbol(modulePath("null"), "alias", "NULL");
-    expect(nullAlias).toBeDefined();
-    expect(typeToString(nullAlias!.type)).toBe("Ptr<U0>");
-    expectDocFor(nullAlias!, "NULL");
-    expectImport("NULL", ["stdlib", "types"], "null");
   });
 
   it("folds import groups and consecutive comment blocks", () => {
@@ -2631,6 +2649,51 @@ module app {
     expect(edit?.newText).not.toContain("* p");
   });
 
+  it("formats type arguments, named arguments and tag lines of the new model (PROMPT 3.10)", () => {
+    const source = `module app {
+    [[visible]]
+    class   Pair< A , B > {
+        A x; B y0;
+        [[get, set]]
+        I16 tagged;
+        OnAlloc(A x, B y0) { self.x = x; self.y0 = y0; }
+    }
+    [[visible]] I16 Two() { ret 2; }
+    I16 main() {
+        Array < I16 > a = Init< Array< I16 > >( 3 );
+        Pair<U8,I16> p = Init< Pair < U8, I16 > >(3, y0 : 4);
+        Ptr< Pair<U8, I16> > q = p.Pointer();
+        ret SizeOf< Pair<U8,I16> >() + Cast< I16 >(p.x);
+    }
+}`;
+    // A tag list on its own line stays there; one before the declaration stays before it. The file ends with a newline.
+    const expected = `module app {
+    [[visible]]
+    class Pair<A, B> {
+        A x;
+        B y0;
+        [[get, set]]
+        I16 tagged;
+        OnAlloc(A x, B y0) {
+            self.x = x;
+            self.y0 = y0;
+        }
+    }
+    [[visible]] I16 Two() {
+        ret 2;
+    }
+    I16 main() {
+        Array<I16> a = Init<Array<I16>>(3);
+        Pair<U8, I16> p = Init<Pair<U8, I16>>(3, y0: 4);
+        Ptr<Pair<U8, I16>> q = p.Pointer();
+        ret SizeOf<Pair<U8, I16>>() + Cast<I16>(p.x);
+    }
+}
+`;
+    expect(formatSource(source)).toBe(expected);
+    expect(formatSource(expected)).toBe(expected);
+  });
+
   it("range-formats only the requested line span", () => {
     const source = `module app {
     I16 main() {
@@ -2780,7 +2843,7 @@ module app {
 
   it("offers safe refactors between explicit and wildcard imports", () => {
     const explicit = `module app {
-    import stdlib::types::{array, bool, char, float, int, matrix, null, string};
+    import stdlib::types::{array, bool, char, float, int, matrix, string};
 
     I16 main() {
         ret 0;
@@ -2802,7 +2865,7 @@ module app {
     const { index: wildcardIndex, state: wildcardState } = fixtureIndex(wildcard);
     const expand = codeActions(wildcardIndex, wildcardState, []).find((item) => item.title === "Expand wildcard import stdlib::types::{*}");
     const expandEdit = expand?.edit?.changes?.[wildcardState.uri]?.[0];
-    expect(applyEdit(wildcardState.text, expandEdit!)).toContain("    import stdlib::types::{array, bool, char, float, int, matrix, null, string};");
+    expect(applyEdit(wildcardState.text, expandEdit!)).toContain("    import stdlib::types::{array, bool, char, float, int, matrix, string};");
 
     const partial = `module app {
     import stdlib::types::{int, string};
@@ -2873,8 +2936,9 @@ module app {
       oldUri: literalOldUri,
       newUri: pathToFileURL(resolve("..", "..", "lib", "null.vl")).toString(),
     }]);
-    expect(applyEdits(literalState.text, literalEdit?.changes?.[literalState.uri] ?? [])).toContain("    import lib::{null};");
-    expect(applyEdits(literalIndex.get(literalOldUri)!.text, literalEdit?.changes?.[literalOldUri] ?? [])).toContain("module null {");
+    // `null` is a literal, not a module name: the rename leaves the imports and the module alone.
+    expect(applyEdits(literalState.text, literalEdit?.changes?.[literalState.uri] ?? [])).toContain("    import lib::{maybe};");
+    expect(applyEdits(literalIndex.get(literalOldUri)!.text, literalEdit?.changes?.[literalOldUri] ?? [])).toContain("module maybe {");
   });
 
   it("creates non-overlapping import edits for a batch of file moves", () => {
@@ -3089,12 +3153,12 @@ module app {
   });
 
   it("removes unused explicit import modules", () => {
-    // An import binds the module name: `int` is used through `int::Int`, not by the prelude's `Int`.
+    // An import binds the module name: `int` is used through `int::Int`.
     const source = `module app {
     import stdlib::types::{int, string};
 
     I16 main() {
-        int::Int value = null;
+        int::Int value = 1;
         ret 0;
     }
 }`;
@@ -3143,7 +3207,7 @@ module app {
     import stdlib::types::{*};
 
     I16 main() {
-        int::Int value = null;
+        int::Int value = 1;
         ret value.GetValue();
     }
 }`;
@@ -3165,7 +3229,7 @@ module second {
     import stdlib::types::{int};
 
     I16 main() {
-        Int value = null;
+        int::Int value = 7;
         ret value.GetValue();
     }
 }`;
@@ -3230,7 +3294,7 @@ module second {
 
 module second {
     I16 main() {
-        Hidden value = null;
+        Hidden value;
         ret 0;
     }
 }`;
@@ -3252,8 +3316,9 @@ module second {
     }
 }`;
     const initScoped = fixtureIndex(initScopedSource);
-    const initHidden = initScoped.index.lspDiagnostics(initScoped.uri).find((diagnostic) => diagnostic.code === "vela.sem.unknownIdentifier" && typeof diagnostic.message === "string" && diagnostic.message.includes("class 'Hidden'"));
-    expect(initHidden).toBeDefined();
+    // Init's type argument is a type: an invisible class is an unknown type, as the compiler says.
+    const initHidden = initScoped.state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1);
+    expect(initHidden.map((diagnostic) => [diagnostic.code, diagnostic.message, diagnostic.range.start.line])).toEqual([["vela.sem.unknownType", "unknown type 'Hidden'", 10]]);
     const hiddenInitPosition = positionAt(initScopedSource, "Init<Hidden>(", "Init<Hidden>(".length);
     expect(completions(initScoped.index, initScoped.uri, hiddenInitPosition).some((item) => item.label === "secret")).toBe(false);
     expect(signatureHelp(initScoped.index, initScoped.uri, hiddenInitPosition)).toBeNull();
@@ -3769,11 +3834,10 @@ module second {
     expect(accessorRenamed).toContain("box.SetAmount(2);");
     expect(accessorRenamed).toContain("ret box.GetAmount();");
     expect(rename(index, { textDocument: { uri }, position: getPosition, newName: "FetchAmount" })).toEqual({});
-    expect(rename(index, { textDocument: { uri }, position: getPosition, newName: "GetNull" })).toEqual({});
-    const truthNameEdit = rename(index, { textDocument: { uri }, position: getPosition, newName: "GetTrue" });
-    const truthNameSource = applyEdits(state.text, truthNameEdit.changes?.[uri] ?? []);
-    expect(truthNameSource).toContain("[[get, set]] I16 true;");
-    expect(truthNameSource).toContain("ret box.GetTrue();");
+    // `null`, `true` and `false` are literals (PROMPT 3.6): no field can take those names.
+    for (const newName of ["GetNull", "GetTrue", "GetFalse"]) {
+      expect(rename(index, { textDocument: { uri }, position: getPosition, newName }), newName).toEqual({});
+    }
   });
 
   it("renames generated accessors for the selected class when hidden classes share its name", () => {
@@ -3836,7 +3900,6 @@ module second {
     I16 main() {
         Box box = Init<Box>();
         I16 size = box.GetSize();
-        Free(box);
         ret size;
     }
 }`;
@@ -4015,8 +4078,8 @@ module mirror {
     const pkgDir = join(tempRoot, "pkg");
     const appPath = join(tempRoot, "main.vl");
     const bPath = join(pkgDir, "b.vl");
-    const appSource = "module app { import pkg::{a, b}; I16 main() { a::A x = Init<a::A>(); ret b::Read(x); } }";
-    const bSource = "module b { import pkg::{a}; [[visible]] class B { [[visible]] I16 Value() { ret 1; } } [[visible]] I16 Read(a::A x) { B up = x; ret up.Value(); } }";
+    const appSource = "module app { import pkg::{a, b}; I16 main() { a::A x = Init<a::A>(); ret b::Read(x.Reference()); } }";
+    const bSource = "module b { import pkg::{a}; [[visible]] class B { [[visible]] I16 Value() { ret 1; } } [[visible]] I16 Read(Ref<a::A> x) { Ref<B> up = x; ret up.Value(); } }";
     try {
       mkdirSync(pkgDir, { recursive: true });
       writeFileSync(join(pkgDir, "a.vl"), "module a { import pkg::{b}; [[visible]] class A : b::B { [[visible]] I16 Value() { ret 7; } } }");
@@ -4220,13 +4283,13 @@ module second {
     expect(rename(index, { textDocument: { uri }, position: positionAt(source, "inherited;"), newName: "childOnly" })).toEqual({});
     expect(rename(index, { textDocument: { uri }, position: positionAt(source, "count ="), newName: "total" })).toEqual({});
     expect(rename(index, { textDocument: { uri }, position: positionAt(source, "count ="), newName: "if" })).toEqual({});
-    expect(rename(index, { textDocument: { uri }, position: positionAt(source, "count ="), newName: "Print" })).toEqual({});
+    // Print is a prelude function, not a keyword: a local may shadow it (compiler-verified) where no call needs it.
+    expect(rename(index, { textDocument: { uri }, position: positionAt(source, "count ="), newName: "Print" }).changes?.[uri]?.map((edit) => edit.newText)).toEqual(["Print", "Print"]);
+    // A local named I16 hides the type from the next declaration (compiler: "unknown type 'I16'").
     expect(rename(index, { textDocument: { uri }, position: positionAt(source, "count ="), newName: "I16" })).toEqual({});
-    expect(rename(index, { textDocument: { uri }, position: positionAt(source, "count ="), newName: "null" })).toEqual({});
-    for (const newName of ["true", "false"]) {
-      const truthNameEdit = rename(index, { textDocument: { uri }, position: positionAt(source, "count ="), newName });
-      const truthNameSource = applyEdits(state.text, truthNameEdit.changes?.[uri] ?? []);
-      expect(truthNameSource).toContain(`I16 ${newName} = helper();`);
+    // `null`, `true` and `false` are literals (PROMPT 3.6), never names.
+    for (const newName of ["null", "true", "false"]) {
+      expect(rename(index, { textDocument: { uri }, position: positionAt(source, "count ="), newName }), newName).toEqual({});
     }
 
     const validRename = rename(index, { textDocument: { uri }, position: positionAt(source, "helper() {"), newName: "calculate" });
@@ -4488,41 +4551,42 @@ module second {
     expect(diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.addressOfNonAddressable")).toEqual([]);
   });
 
-  it("allows pointer-compatible stdlib Bool values without allowing integer Bool coercion", () => {
-    const pointerCompatible = `module app {
-    import stdlib::types::{bool};
+  // Bool is an ordinary box class of B8 (PROMPT 3.6): a B8 autoboxes into it, a pointer or an integer
+  // does not, and a condition takes the B8 itself. Each verdict, text and position is the compiler's.
+  it("treats stdlib Bool as an ordinary box class of B8", () => {
+    const accepted = `module app {
+    import stdlib::types::bool::{Bool};
 
     U0 Take(Bool flag) {
         ret;
     }
 
     I16 main() {
-        Bool flag = null;
-        Bool other = Init<Bool>(val: 1);
-        flag = null;
-        Take(null);
-        if (flag && true) {
-            ret other.GetValue();
+        Bool flag = true;
+        Bool other = Init<Bool>(val: false);
+        flag = other;
+        Take(false);
+        if (flag.GetValue() && true) {
+            ret 1;
         }
         ret 0;
     }
 }`;
-    const ok = workspaceFixtureIndex(pointerCompatible);
+    const ok = fixtureIndex(accepted);
     expect(ok.state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
 
-    const integerCoercion = `module app {
-    import stdlib::types::{bool};
-
-    I16 main() {
-        Bool flag = 1;
-        flag = 1;
-        ret 0;
+    const rejections: [string, string, string, number, number][] = [
+      ["Bool flag = true;", "Bool flag = null;", "cannot initialise Bool from Ptr<U0>", 9, 21],
+      ["Bool flag = true;", "Bool flag = 1;", "cannot initialise Bool from I16", 9, 21],
+      ["flag = other;", "flag = 1;", "cannot assign I16 to Bool", 11, 16],
+      ["Take(false);", "Take(null);", "argument 1 of Take expects Bool, got Ptr<U0>", 12, 14],
+      ["if (flag.GetValue() && true)", "if (flag)", "condition must be B8, got Bool", 13, 13],
+    ];
+    for (const [from, to, message, line, column] of rejections) {
+      const rejected = fixtureIndex(accepted.replace(from, to));
+      const first = rejected.state.analysis.diagnostics.find((diagnostic) => diagnostic.severity === 1);
+      expect(first && [first.message, first.range.start.line, first.range.start.column], to).toEqual([message, line, column]);
     }
-}`;
-    const rejected = workspaceFixtureIndex(integerCoercion);
-    const diagnostics = rejected.index.lspDiagnostics(rejected.state.uri);
-    expect(diagnostics.some((diagnostic) => diagnostic.code === "vela.sem.boolInitializer")).toBe(true);
-    expect(diagnostics.some((diagnostic) => diagnostic.code === "vela.sem.boolAssignment")).toBe(true);
   });
 
   it("suggests close matches for unknown type and parent diagnostics", () => {
@@ -4572,8 +4636,11 @@ module second {
 }`;
     const { index, uri, state } = fixtureIndex(source);
     expect(state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
+    // `&&` yields the primitive B8 (PROMPT 3.6).
     const boolHover = hover(index, uri, positionAt(source, "&&"))?.contents as { value?: string } | undefined;
-    expect(boolHover?.value).toContain("Bool");
+    expect(boolHover?.value).toBe("`B8`");
+    const trueHover = hover(index, uri, positionAt(source, "true"))?.contents as { value?: string } | undefined;
+    expect(trueHover?.value).toBe("`B8`");
     const nullHover = hover(index, uri, positionAt(source, "null"))?.contents as { value?: string } | undefined;
     expect(nullHover?.value).toContain("Ptr<U0>");
   });
@@ -4663,10 +4730,14 @@ module second {
     expect(tokens.find((token) => token.line === aliasDecl.line && token.character === aliasDecl.character)).toMatchObject({ text: "Word", tokenType: "type" });
     expect(tokens.find((token) => token.line === aliasUse.line && token.character === aliasUse.character)).toMatchObject({ text: "Word", tokenType: "type" });
 
-    const nullPosition = positionAt(source, "null");
-    const truePosition = positionAt(source, "true");
-    expect(tokens.find((token) => token.line === nullPosition.line && token.character === nullPosition.character)).toBeUndefined();
-    expect(tokens.find((token) => token.line === truePosition.line && token.character === truePosition.character)).toMatchObject({ text: "true", tokenType: "variable", tokenModifiers: expect.arrayContaining(["readonly", "defaultLibrary"]) });
+    // `null`, `true` and `false` are literals (PROMPT 3.6): the grammar colours them, no semantic token does.
+    for (const literal of ["null", "true"]) {
+      const position = positionAt(source, literal);
+      expect(tokens.find((token) => token.line === position.line && token.character === position.character), literal).toBeUndefined();
+    }
+    // The prelude's primitives are default-library types.
+    const primitivePosition = positionAt(source, "I16;");
+    expect(tokens.find((token) => token.line === primitivePosition.line && token.character === primitivePosition.character)).toMatchObject({ text: "I16", tokenType: "type", tokenModifiers: expect.arrayContaining(["readonly", "defaultLibrary"]) });
 
     const intState = index.allFiles().find((file) => file.path.replaceAll("\\", "/").endsWith("stdlib/types/int.vl"));
     expect(intState).toBeDefined();
@@ -4719,7 +4790,7 @@ module second {
 
   it("marks stdlib semantic tokens as readonly default library symbols", () => {
     const source = `module app {
-    import stdlib::types::{int};
+    import stdlib::types::int::{Int};
 
     I16 main() {
         Int value = 1;
@@ -5310,7 +5381,9 @@ module second {
     expect(updated).toContain("module second {\n    import stdlib::math::{Abs};\n    I16 main()");
   });
 
-  it("offers precise quick fixes for unsupported Print format arguments and Init argument names", () => {
+  // Print takes one value (PROMPT 3.4): an extra argument is an ordinary arity error. A misspelled
+  // argument name is the compiler's "has no parameter named", fixed to the close parameter name.
+  it("offers precise quick fixes for misspelled Init argument names and reports Print's arity", () => {
     const source = `module app {
     class Box {
         OnAlloc(I16 value) {
@@ -5318,33 +5391,30 @@ module second {
     }
 
     I16 main() {
-        Ptr<Box> b = Init<Box>(valeu: 1);
+        Box b = Init<Box>(valeu: 1);
         Print(42, "hex");
         ret 0;
     }
 }`;
     const { index, state } = fixtureIndex(source);
+    const errors = state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1);
+    expect(errors.map((diagnostic) => [diagnostic.code, diagnostic.message, diagnostic.range.start.line, diagnostic.range.start.column])).toEqual([
+      ["vela.sem.unknownParameter", "Init<Box> has no parameter named 'valeu'", 8, 27],
+      ["vela.sem.arity", "Print expects 1 argument, got 2", 9, 9],
+    ]);
     const diagnostics = index.lspDiagnostics(state.uri);
-
-    const printDiagnostic = diagnostics.find((diagnostic) => diagnostic.code === "vela.sem.printArity");
-    expect(printDiagnostic).toBeDefined();
-    const printAction = codeActions(index, state, [printDiagnostic!]).find((item) => item.title === "Remove unsupported Print format argument");
-    const printEdit = printAction?.edit?.changes?.[state.uri]?.[0];
-    expect(printEdit?.newText).toBe("");
-    expect(applyEdit(state.text, printEdit!)).toContain("Print(42);");
-
-    const initDiagnostic = diagnostics.find((diagnostic) => diagnostic.code === "vela.sem.initArgName");
-    expect(initDiagnostic).toBeDefined();
-    const initAction = codeActions(index, state, [initDiagnostic!]).find((item) => item.title === "Rename Init argument to 'value'");
-    expect(initAction?.edit?.changes?.[state.uri]?.[0]?.newText).toBe("value");
+    const initDiagnostic = diagnostics.find((diagnostic) => diagnostic.code === "vela.sem.unknownParameter");
+    const initAction = codeActions(index, state, [initDiagnostic!]).find((item) => item.title === "Rename argument to 'value'");
+    expect(applyEdit(state.text, initAction?.edit?.changes?.[state.uri]?.[0]!)).toContain("Init<Box>(value: 1);");
   });
 
-  it("offers a quick fix to reorder Init arguments to match OnAlloc", () => {
+  it("offers a quick fix to put Init's positional arguments before its named ones", () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-init-reorder-"));
     try {
+      // A hidden same-named class must not decide the order: Init<Box> binds the visible Box's OnAlloc.
       writeFileSync(join(tempRoot, "aaa-hidden.vl"), `module hidden {
     class Box {
-        OnAlloc(I16 step, I16 initial) {
+        OnAlloc(I16 step, I16 initial, I16 extra) {
         }
     }
 }
@@ -5352,12 +5422,12 @@ module second {
 
       const source = `module app {
     class Box {
-        OnAlloc(I16 initial, I16 step) {
+        OnAlloc(I16 initial, I16 step, I16 extra) {
         }
     }
 
     I16 main() {
-        Box b = Init<Box>(step: 2, initial: 1);
+        Box b = Init<Box>(extra: 3, 1, step: 2);
         ret 0;
     }
 }`;
@@ -5366,12 +5436,13 @@ module second {
       index.configure([tempRoot], { projectRoot: tempRoot, requireMainDiagnostic: "off" });
       index.indexWorkspace();
       const state = index.updateOpenDocument(uri, source);
-      const diagnostics = index.lspDiagnostics(state.uri).filter((diagnostic) => diagnostic.code === "vela.sem.initArgName");
-      expect(diagnostics).toHaveLength(2);
-      const action = codeActions(index, state, [diagnostics[0]!]).find((item) => item.title === "Reorder Init<Box> arguments to match OnAlloc");
+      const diagnostics = index.lspDiagnostics(state.uri).filter((diagnostic) => diagnostic.code === "vela.sem.positionalAfterNamed");
+      expect(diagnostics).toHaveLength(1);
+      const action = codeActions(index, state, [diagnostics[0]!]).find((item) => item.title === "Reorder arguments: positional ones first");
       expect(action?.diagnostics).toEqual([diagnostics[0]]);
-      const edit = action?.edit?.changes?.[state.uri]?.[0];
-      expect(applyEdit(state.text, edit!)).toContain("Init<Box>(initial: 1, step: 2)");
+      const fixed = applyEdit(state.text, action?.edit?.changes?.[state.uri]?.[0]!);
+      expect(fixed).toContain("Init<Box>(1, step: 2, extra: 3)");
+      expect(index.updateOpenDocument(uri, fixed).analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -5432,15 +5503,18 @@ module second {
     }
 }`;
     const { index, state } = fixtureIndex(source);
-    const diagnostics = index.lspDiagnostics(state.uri);
-    const integerCondition = diagnostics.find((diagnostic) => diagnostic.code === "vela.sem.ifCondition");
-    expect(integerCondition).toBeDefined();
+    // A condition takes a B8 (PROMPT 3.6): the compiler's "condition must be B8, got T" for each.
+    expect(state.analysis.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message, diagnostic.range.start.line])).toEqual([
+      ["vela.sem.condition", "condition must be B8, got I16", 5],
+      ["vela.sem.condition", "condition must be B8, got Ptr<U0>", 8],
+    ]);
+    const diagnostics = index.lspDiagnostics(state.uri).filter((diagnostic) => diagnostic.code === "vela.sem.condition");
+    const integerCondition = diagnostics[0];
     const integerAction = codeActions(index, state, [integerCondition!]).find((item) => item.title === "Compare integer condition with zero");
     expect(integerAction?.diagnostics).toEqual([integerCondition]);
     expect(applyEdit(state.text, integerAction?.edit?.changes?.[state.uri]?.[0]!)).toContain("if (count != 0) {");
 
-    const pointerCondition = diagnostics.find((diagnostic) => diagnostic.code === "vela.sem.whileCondition");
-    expect(pointerCondition).toBeDefined();
+    const pointerCondition = diagnostics[1];
     expect(codeActions(index, state, [pointerCondition!]).some((item) => item.title === "Compare integer condition with zero")).toBe(false);
   });
 
@@ -5471,9 +5545,10 @@ module second {
       const action = codeActions(index, state, [primitiveMethod!]).find((item) => item.title === "Box primitive receiver as Int");
       expect(action?.diagnostics).toEqual([primitiveMethod]);
       const updated = applyEdits(state.text, action?.edit?.changes?.[state.uri] ?? []);
-      // Int is a prelude name (§3.5): boxing needs no import.
-      expect(updated).not.toContain("import ");
+      // Int is a stdlib class, not a prelude name (PROMPT 3.1): boxing imports it; the fixed program compiles.
+      expect(updated).toContain("    import stdlib::types::int::{Int};\n");
       expect(updated).toContain("ret Init<Int>(val: value).Abs();");
+      expect(index.updateOpenDocument(uri, updated).analysis.diagnostics.filter((diagnostic) => diagnostic.severity === 1)).toEqual([]);
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -5551,8 +5626,13 @@ module second {
 }`);
     expect(missing).toHaveLength(1);
 
-    const skeletonOnly = diagnosticsFor("skeleton-main.vl", "module application { I16 main(); }");
-    expect(skeletonOnly).toHaveLength(1);
+    // Only an intrinsic has no body (PROMPT 3.4): a bodiless main is the compiler's "has no body" at its start.
+    const skeletonIndex = new WorkspaceIndex(root);
+    skeletonIndex.configure([root], { requireMainDiagnostic: "currentFile" });
+    const skeletonUri = pathToFileURL(resolve("skeleton-main.vl")).toString();
+    const skeleton = skeletonIndex.updateOpenDocument(skeletonUri, "module application { I16 main(); }");
+    expect(skeleton.analysis.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message, diagnostic.range.start.line, diagnostic.range.start.column]))
+      .toEqual([["vela.sem.missingBody", "function 'main' has no body", 1, 22]]);
   });
 
   it("analyzes bundled examples and stdlib without false-positive errors", () => {
@@ -5600,6 +5680,7 @@ module second {
   });
 
   it("matches compiler rejection for representative errors", async () => {
+    const FIRST_COMPILER_ERROR = /error: (.*)\r?\n\s*--> .*:(\d+):\d+/u;
     const root = resolve("..", "..");
     const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-negative-parity-"));
     const cases = [
@@ -5620,12 +5701,12 @@ module second {
       },
       {
         name: "invalid Print arity",
-        code: "vela.sem.printArity",
+        code: "vela.sem.arity",
         source: "module app { I16 main() { Print(42, \"hex\"); ret 0; } }",
       },
       {
         name: "invalid Init argument",
-        code: "vela.sem.initArgName",
+        code: "vela.sem.unknownParameter",
         source: "module app { class Box { OnAlloc(I16 value) { } } I16 main() { Box box = Init<Box>(valeu: 1); ret 0; } }",
       },
       {
@@ -5726,10 +5807,11 @@ module second {
         index.configure([root], { requireMainDiagnostic: "off" });
         const uri = pathToFileURL(path).toString();
         const state = index.updateOpenDocument(uri, item.source);
-        const errorCodes = state.analysis.diagnostics
-          .filter((diagnostic) => diagnostic.severity === 1)
-          .map((diagnostic) => diagnostic.code);
-        expect(errorCodes, `${item.name}: ${compiled.stderr}`).toContain(item.code);
+        // The LSP's first error is the compiler's: same text, same line (PROMPT 3.10).
+        const first = state.analysis.diagnostics.find((diagnostic) => diagnostic.severity === 1);
+        const reported = FIRST_COMPILER_ERROR.exec(compiled.stderr);
+        expect(first?.code, `${item.name}: ${compiled.stderr}`).toBe(item.code);
+        expect(first && [first.message, first.range.start.line], item.name).toEqual(reported && [reported[1], Number(reported[2])]);
       }
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
@@ -5737,6 +5819,7 @@ module second {
   }, 15_000);
 
   it("matches representative Python semantic test corpus cases", async () => {
+    const FIRST_COMPILER_ERROR = /error: (.*)\r?\n\s*--> .*:(\d+):\d+/u;
     const root = resolve("..", "..");
     const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-python-corpus-"));
     const accepted = [
@@ -5778,11 +5861,11 @@ module second {
       },
       {
         name: "test_wrapper_autobox_initializer_allowed",
-        source: "module app { class Box { I16 value; OnAlloc(I16 v) { value = v; } } I16 main() { Box box = 7; I16 result = box.GetSize(); Free(box); ret result; } }",
+        source: "module app { class Box { I16 value; OnAlloc(I16 v) { value = v; } } I16 main() { Box box = 7; I16 result = box.GetSize(); ret result; } }",
       },
       {
         name: "test_multi_dispatch_checks_method_arguments_allowed",
-        source: "module app { type HasM { skeleton U0 M(I16 x); } class A : HasM { OnAlloc() {} U0 M(I16 x) { ret; } } class B : HasM { OnAlloc() {} U0 M(I16 x) { ret; } } I16 main() { A a = Init<A>(); B b = Init<B>(); {a, b}.M(1); Free(a); Free(b); ret 0; } }",
+        source: "module app { type HasM { skeleton U0 M(I16 x); } class A : HasM { OnAlloc() {} U0 M(I16 x) { ret; } } class B : HasM { OnAlloc() {} U0 M(I16 x) { ret; } } I16 main() { A a = Init<A>(); B b = Init<B>(); {a, b}.M(1); ret 0; } }",
       },
       {
         name: "test_user_class_named_storeable_shadows_the_prelude_name",
@@ -5832,6 +5915,11 @@ module second {
       {
         name: "test_free_accepts_null_pointer",
         source: "module app { I16 main() { Free(null); ret 0; } }",
+      },
+      {
+        // Malloc is an ordinary prelude function of I16 (PROMPT 3.4): a negative size is a run-time value.
+        name: "test_malloc_takes_any_i16_size_allowed",
+        source: "module app { I16 main() { Ptr<U0> p = Malloc(-1); ret 0; } }",
       },
     ];
     const rejected = [
@@ -5933,7 +6021,7 @@ module second {
       {
         name: "test_explicit_storeable_inheritance",
         code: "vela.sem.explicitStoreable",
-        source: "module app { class Bad : Storeable { OnAlloc() {} } I16 main() { ret 0; } }",
+        source: "module app { import stdlib::core::storeable::{Storeable}; class Bad : Storeable { OnAlloc() {} } I16 main() { ret 0; } }",
       },
       {
         name: "test_class_inheritance_cycle_rejected",
@@ -6012,12 +6100,12 @@ module second {
       },
       {
         name: "test_int_to_float_cast_rejected",
-        code: "vela.sem.floatCast",
+        code: "vela.sem.invalidCast",
         source: "module app { F16 main() { ret Cast<F16>(1); } }",
       },
       {
         name: "test_float_to_int_cast_rejected",
-        code: "vela.sem.floatCast",
+        code: "vela.sem.invalidCast",
         source: "module app { I16 main() { F16 x = 1.0; ret Cast<I16>(x); } }",
       },
       {
@@ -6027,7 +6115,7 @@ module second {
       },
       {
         name: "test_mixed_int_float_comparison_rejected",
-        code: "vela.sem.comparisonOperands",
+        code: "vela.sem.incompatibleNumericOperands",
         source: "module app { I16 main() { if (1.0 < 2) { ret 1; } ret 0; } }",
       },
       {
@@ -6052,13 +6140,8 @@ module second {
       },
       {
         name: "test_malloc_size_must_be_integer",
-        code: "vela.sem.mallocSize",
+        code: "vela.sem.argumentType",
         source: "module app { I16 main() { Ptr<I16> p = Malloc(null); ret 0; } }",
-      },
-      {
-        name: "test_malloc_negative_size_rejected",
-        code: "vela.sem.mallocNegative",
-        source: "module app { I16 main() { Ptr<I16> p = Malloc(-1); ret 0; } }",
       },
       {
         name: "test_free_rejects_non_pointer",
@@ -6127,7 +6210,7 @@ module second {
       },
       {
         name: "test_assignment_to_literal_rejected",
-        code: "vela.sem.invalidAssignmentTarget",
+        code: "vela.sem.assignmentTarget",
         source: "module app { I16 main() { 1 = 2; ret 0; } }",
       },
       {
@@ -6163,21 +6246,21 @@ module second {
       {
         name: "test_sizeof_unknown_type_rejected",
         code: "vela.sem.unknownType",
-        source: "module app { I16 main() { ret SizeOf(Missing); } }",
+        source: "module app { I16 main() { ret SizeOf<Missing>(); } }",
       },
       {
         name: "test_logical_and_requires_bool_operands",
-        code: "vela.sem.logicalOperand",
+        code: "vela.sem.condition",
         source: "module app { I16 main() { if (1 && true) { ret 1; } ret 0; } }",
       },
       {
         name: "test_not_requires_bool_operand",
-        code: "vela.sem.notOperand",
+        code: "vela.sem.condition",
         source: "module app { I16 main() { if (!1) { ret 1; } ret 0; } }",
       },
       {
         name: "test_bool_equality_rejects_integer",
-        code: "vela.sem.equalityOperands",
+        code: "vela.sem.comparisonOperands",
         source: "module app { I16 main() { if (true == 1) { ret 1; } ret 0; } }",
       },
       {
@@ -6187,12 +6270,12 @@ module second {
       },
       {
         name: "test_init_argument_type_rejected",
-        code: "vela.sem.initArgType",
+        code: "vela.sem.argumentType",
         source: "module app { class Box { OnAlloc(I16 value) {} } I16 main() { Box box = Init<Box>(value: null); Free(box); ret 0; } }",
       },
       {
         name: "test_init_unknown_class_rejected",
-        code: "vela.sem.unknownIdentifier",
+        code: "vela.sem.unknownType",
         source: "module app { I16 main() { Init<Missing>(); ret 0; } }",
       },
     ];
@@ -6217,10 +6300,11 @@ module second {
         const index = new WorkspaceIndex(resolve("."));
         index.configure([root], { requireMainDiagnostic: "off" });
         const state = index.updateOpenDocument(pathToFileURL(path).toString(), item.source);
-        const errorCodes = state.analysis.diagnostics
-          .filter((diagnostic) => diagnostic.severity === 1)
-          .map((diagnostic) => diagnostic.code);
-        expect(errorCodes, `${item.name}: ${compiled.stderr}`).toContain(item.code);
+        // The LSP's first error is the compiler's: same text, same line (PROMPT 3.10).
+        const first = state.analysis.diagnostics.find((diagnostic) => diagnostic.severity === 1);
+        const reported = FIRST_COMPILER_ERROR.exec(compiled.stderr);
+        expect(first?.code, `${item.name}: ${compiled.stderr}`).toBe(item.code);
+        expect(first && [first.message, first.range.start.line], item.name).toEqual(reported && [reported[1], Number(reported[2])]);
       }
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });

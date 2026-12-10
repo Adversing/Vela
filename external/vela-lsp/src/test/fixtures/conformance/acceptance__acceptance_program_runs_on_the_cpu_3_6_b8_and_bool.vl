@@ -1,0 +1,16 @@
+
+module app {
+    import stdlib::types::bool::{Bool};
+    B8 IsSmall(I16 v) { ret v < 10; }
+    I16 main() {
+        B8 a = IsSmall(3);
+        B8 b = !a || IsSmall(20);
+        Bool boxed = a;
+        I16 r = 0;
+        if (a && !b) { r = r + 1; }
+        if (boxed.GetValue() == true) { r = r + 10; }
+        if (boxed.Not() == false) { r = r + 100; }
+        Print(a);
+        ret r;
+    }
+}

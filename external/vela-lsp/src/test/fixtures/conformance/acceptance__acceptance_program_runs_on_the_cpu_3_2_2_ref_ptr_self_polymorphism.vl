@@ -1,0 +1,15 @@
+
+module app {
+    class Base { I16 Who() { ret 1; } }
+    class Derived : Base { I16 Who() { ret 2; } }
+    I16 Twice(Ref<Base> b) { ret b.Who() * 2; }
+    I16 Read(Ptr<Base> p) { ret p.Who(); }
+    I16 main() {
+        Derived d = Init<Derived>();
+        Ref<Derived> r = d.Reference();
+        Ptr<Base> p = d.Pointer();
+        I16 result = Twice(r) * 10 + Read(p);
+        if (p == r.Pointer()) { result = result + 100; }
+        ret result;
+    }
+}

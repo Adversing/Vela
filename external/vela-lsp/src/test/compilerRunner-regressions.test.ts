@@ -75,6 +75,7 @@ def compile_source(source, input_file, **_kwargs):
       "    pass",
     ].join("\n"));
     writeFileSync(join(stdinRoot, "src", "main.py"), "def compile_source(source, input_file, **kwargs): return source\n");
+    writeFileSync(join(stdinRoot, "src", "diagnostics.py"), FAKE_DIAGNOSTICS);
 
     const stdinFailure = await runCompiler(
       join(stdinRoot, "stdin.vl"),
@@ -112,9 +113,13 @@ def compile_source(source, input_file, **_kwargs):
     writeFileSync(join(root, "src", "__init__.py"), "");
     writeFileSync(join(root, "src", "errors.py"), "class VelaError(Exception):\n    pass\n");
     writeFileSync(join(root, "src", "main.py"), mainModule.trimStart());
+    writeFileSync(join(root, "src", "diagnostics.py"), FAKE_DIAGNOSTICS);
     return root;
   }
 });
+
+/** The compiler's warning collector, as the runner's script uses it: a fake compiler reports no warnings. */
+const FAKE_DIAGNOSTICS = "class DiagnosticCollector:\n    def __init__(self):\n        self.diagnostics = []\n\n    def dump(self):\n        return ''\n";
 
 async function expectProcessGone(pid: number): Promise<void> {
   expect(Number.isInteger(pid) && pid > 0).toBe(true);

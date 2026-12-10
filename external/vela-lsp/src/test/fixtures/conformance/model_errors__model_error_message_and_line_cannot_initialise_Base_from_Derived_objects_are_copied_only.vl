@@ -1,0 +1,7 @@
+module app {
+class Base {}
+class Derived : Base {}
+I16 main() { Derived d = Init<Derived>();
+Base b = d;
+ret 0; }
+}

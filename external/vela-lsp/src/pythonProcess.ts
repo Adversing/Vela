@@ -226,11 +226,14 @@ export function runProcess(
       timedOut = true;
       terminate();
     }, timeoutMs);
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString();
+    // Decoded as streams, so a UTF-8 character split between two chunks stays whole.
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
     });
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString();
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
     });
     child.on("error", (error) => {
       appendStderr(error.message);

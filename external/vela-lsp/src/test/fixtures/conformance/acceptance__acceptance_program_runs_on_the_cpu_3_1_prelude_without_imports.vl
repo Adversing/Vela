@@ -1,0 +1,11 @@
+
+module app {
+    I16 main() {
+        Ptr<I16> p = Malloc(4);
+        p[0] = 7;
+        Print(p[0]);
+        I16 r = p[0];
+        Free(p);
+        ret r;
+    }
+}

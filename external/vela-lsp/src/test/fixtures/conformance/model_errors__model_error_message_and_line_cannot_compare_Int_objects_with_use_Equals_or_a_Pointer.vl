@@ -1,0 +1,7 @@
+module app {
+import stdlib::types::int::{Int};
+I16 main() { Int a = 1;
+I16 b = 1;
+if (a == b) { ret 1; }
+ret 0; }
+}

@@ -13,8 +13,8 @@ const compilerRoot = resolve("..", "..");
 
 // PROMPT.md 3.3 reference program: compiles with both the compiler and the LSP.
 const REFERENCE_PROGRAM = `module app {
-    import stdlib::types::{int};
-    alias Handle <- Shape;
+    import stdlib::types::int::{Int};
+    alias Handle <- Ref<Shape>;
     alias Word <- I16;
     I16 counter = 0;
     class Shape {
@@ -32,13 +32,12 @@ const REFERENCE_PROGRAM = `module app {
     I16 main() {
         Shape s = Init<Shape>(w: 3);
         Square q = Init<Square>(w: 2);
-        Shape alias_view = Cast<Shape>(q);
+        Ref<Shape> alias_view = q.Reference();
         {s, alias_view}.Grow();
         s.SetWidth(4);
-        counter += Measure(s, s) + s.GetWidth() + Twice(2);
+        counter += Measure(alias_view, s.Pointer()) + s.GetWidth() + Twice(2);
         Int boxed = counter;
         I16 total = boxed.Abs();
-        Free(boxed);
         ret total;
     }
 }
@@ -168,7 +167,7 @@ describe("rename and references integrity (PROMPT 3.3)", () => {
   it("renames a method together with its overrides in other modules and every virtual call", () => {
     // A multi-dispatch method returns U0 (language.md, multi-dispatch).
     const base = "module shapes {\n    [[visible]] class Shape {\n        [[visible]] U0 Area() { ret; }\n    }\n}\n";
-    const app = "module app {\n    import lib::shapes::{Shape};\n    class Square : Shape {\n        U0 Area() { ret; }\n    }\n    I16 Measure(Shape shape) { shape.Area(); ret 0; }\n    I16 main() {\n        Square q = Init<Square>();\n        Shape s = Cast<Shape>(q);\n        {s, s}.Area();\n        q.Area();\n        ret Measure(s);\n    }\n}\n";
+    const app = "module app {\n    import lib::shapes::{Shape};\n    class Square : Shape {\n        U0 Area() { ret; }\n    }\n    I16 Measure(Ref<Shape> shape) { shape.Area(); ret 0; }\n    I16 main() {\n        Square q = Init<Square>();\n        Ref<Shape> s = q.Reference();\n        {s, s}.Area();\n        q.Area();\n        ret Measure(s);\n    }\n}\n";
     const { index, uriFor } = workspace({ "lib/shapes.vl": base, "app.vl": app });
     const libUri = uriFor("lib/shapes.vl");
     const appUri = uriFor("app.vl");

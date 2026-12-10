@@ -1,0 +1,11 @@
+
+        module app {
+            T F<T>(T v) { ret v; }
+            I16 main() {
+                I16 a = 1; I16 b = 2; I16 c = 3; I16 d = 2;
+                I16 r = F<I16>(3);
+                if (a < b && c > (d)) { r = r + 10; }
+                ret r;
+            }
+        }
+    

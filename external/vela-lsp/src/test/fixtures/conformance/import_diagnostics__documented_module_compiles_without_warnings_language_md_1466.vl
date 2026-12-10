@@ -1,0 +1,19 @@
+module app {
+    class Counter {
+        [[get, set]] I16 value;
+
+        OnAlloc(I16 initial) {
+            value = initial;
+        }
+
+        I16 Inc() {
+            value++;
+            ret value;
+        }
+    }
+
+    I16 main() {
+        Counter c = Init<Counter>(41);
+        ret c.Inc();
+    }
+}

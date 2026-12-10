@@ -1,0 +1,4 @@
+module app {
+[[intrinsic]] I16 Twice(I16 v);
+I16 main() { ret 0; }
+}

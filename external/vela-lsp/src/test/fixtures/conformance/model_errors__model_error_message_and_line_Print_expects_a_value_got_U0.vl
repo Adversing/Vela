@@ -1,0 +1,5 @@
+module app {
+U0 F() {}
+I16 main() { Print(F());
+ret 0; }
+}

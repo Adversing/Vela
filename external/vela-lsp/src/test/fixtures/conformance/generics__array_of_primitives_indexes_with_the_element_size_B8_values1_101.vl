@@ -1,0 +1,10 @@
+
+        module app {
+            import stdlib::types::array::{Array};
+            I16 main() {
+                Array<B8> items = Init<Array<B8>>(3);
+                items.Push(true); items.Push(false); items.Push(true);
+                ret Cast<I16>(items.Get(0)) + Cast<I16>(items.Get(1)) * 10 + Cast<I16>(items.Get(2)) * 100;
+            }
+        }
+    

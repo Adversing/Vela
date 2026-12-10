@@ -33,7 +33,7 @@ const MAIN = `module app {
     I16 main() {
         Point p = Init<Point>(x: 1);
         I16 a = pkg::geo::Area() + inner::Twice(2) + pkg::geo::shapes::Unit();
-        Free(p);
+        p.x = a;
         ret a;
     }
 }
@@ -112,10 +112,11 @@ describe("editor features on namespaces (PROMPT 3.7)", () => {
     const { index, uriFor, open } = workspace({ "main.vl": source, "pkg/geo.vl": GEO });
     open("main.vl");
     const header = (name: string) => hoverText(index, uriFor("main.vl"), positionOf(source, `class ${name}`, "class ".length)).split("\n")[1];
-    expect(header("Plain")).toMatch(/^class Plain \/\/ size \d+$/u);
-    expect(header("Square")).toMatch(/^class Square : Shape \/\/ size \d+$/u);
-    expect(header("Label")).toMatch(/^class Label : Point \/\/ size \d+$/u);
-    expect(header("Spot")).toMatch(/^class Spot : pkg::geo::Point \/\/ size \d+$/u);
+    // The header also tells the size and whether objects of the class can be copied.
+    expect(header("Plain")).toMatch(/^class Plain \/\/ size \d+, copyable$/u);
+    expect(header("Square")).toMatch(/^class Square : Shape \/\/ size \d+, copyable$/u);
+    expect(header("Label")).toMatch(/^class Label : Point \/\/ size \d+, copyable$/u);
+    expect(header("Spot")).toMatch(/^class Spot : pkg::geo::Point \/\/ size \d+, copyable$/u);
   });
 
   it("refuses F2 on a file's top module with the reason", () => {
@@ -148,7 +149,8 @@ describe("editor features on namespaces (PROMPT 3.7)", () => {
   });
 
   it("offers to mark a private element [[visible]] in the file that declares it", () => {
-    const source = MAIN.replace("I16 a = pkg::geo::Area()", "I16 a = p.secret + p.GetHidden() + pkg::geo::Area()");
+    // Each statement reports its first error, as the compiler does: one private access per statement.
+    const source = MAIN.replace("I16 a = pkg::geo::Area()", "I16 s = p.secret;\n        I16 h = p.GetHidden();\n        I16 a = pkg::geo::Area()");
     const files = { "main.vl": source, "pkg/geo.vl": GEO };
     const { index, uriFor, open } = workspace(files);
     const state = open("main.vl");
@@ -171,7 +173,9 @@ describe("editor features on namespaces (PROMPT 3.7)", () => {
 
   it("never offers [[visible]] for the read-only stdlib, nor for a field whose accessors it would publish", () => {
     const geo = GEO.replace("[[get]] I16 hidden;", "[[get]] I16 hidden;\n        [[visible]] I16 Peek() { ret hidden; }");
-    const source = MAIN.replace("I16 a = pkg::geo::Area()", "Int boxed = 4; I16 a = boxed.value + p.hidden + pkg::geo::Area()").replace("Free(p);", "Free(p);\n        Free(boxed);");
+    const source = MAIN
+      .replace("    module inner {", "    import stdlib::types::int::{Int};\n    module inner {")
+      .replace("I16 a = pkg::geo::Area()", "Int boxed = 4;\n        I16 v = boxed.value;\n        I16 h = p.hidden;\n        I16 a = pkg::geo::Area()");
     const { index, open } = workspace({ "main.vl": source, "pkg/geo.vl": geo });
     const state = open("main.vl");
     const privateErrors = state.analysis.diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.privateAccess");
@@ -204,7 +208,8 @@ describe("editor features on namespaces (PROMPT 3.7)", () => {
     const { index, uriFor, open } = workspace({ "main.vl": MAIN, "pkg/geo.vl": GEO });
     open("main.vl");
     const help = signatureHelp(index, uriFor("main.vl"), positionOf(MAIN, ": Point(x: s)", ": Point(x".length));
-    expect(help?.signatures.map((signature) => signature.label)).toEqual([": Point(x: I16)"]);
+    // One call form: the parameters read as declared, `I16 x`, as for every call.
+    expect(help?.signatures.map((signature) => signature.label)).toEqual([": Point(I16 x)"]);
     expect(help?.activeParameter).toBe(0);
   });
 
@@ -213,7 +218,7 @@ describe("editor features on namespaces (PROMPT 3.7)", () => {
     [[visible]] module shapes {
         [[visible]] I16 Look(Point inner) { ret inner.x; }
 `);
-    const source = MAIN.replace("Free(p);", "I16 probe = p.x;\n        Free(p);");
+    const source = MAIN.replace("p.x = a;", "I16 probe = p.x;\n        p.x = a;");
     const { index, uriFor, open } = workspace({ "main.vl": source, "pkg/geo.vl": geo });
     open("main.vl");
     open("pkg/geo.vl", geo);

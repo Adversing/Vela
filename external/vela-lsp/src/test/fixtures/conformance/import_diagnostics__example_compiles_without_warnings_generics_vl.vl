@@ -1,0 +1,40 @@
+module generics {
+    import stdlib::types::array::{Array, Sum};
+
+    // A generic class: one class per list of type arguments.
+    class Pair<A, B> {
+        [[get]] A first;
+        [[get]] B second;
+
+        OnAlloc(A a, B b) {
+            first = a;
+            second = b;
+        }
+    }
+
+    // A generic function; the type argument is inferred from the call.
+    T Choose<T>(B8 first, T a, T b) {
+        if (first) {
+            ret a;
+        }
+        ret b;
+    }
+
+    // Arrays own heap memory, so they are shared by reference, not copied.
+    U0 FillSquares(Ref<Array<I16>> values, I16 count) {
+        for (I16 i = 1; i <= count; i++) {
+            values.Push(i * i);
+        }
+    }
+
+    I16 main() {
+        Array<I16> squares = Init<Array<I16>>(8);
+        FillSquares(squares.Reference(), 4);
+        squares.Set(0, 10);
+
+        Pair<U8, I16> pair = Init<Pair<U8, I16>>('A', Sum(squares.Reference()));
+        I16 result = Choose(pair.GetFirst() == 'A', pair.GetSecond(), 0);
+        Print(result);
+        ret result;
+    }
+}

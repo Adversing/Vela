@@ -1,0 +1,20 @@
+
+        module app {
+            import stdlib::types::array::{Array};
+            class Stack<T> : Array<T> {
+                OnAlloc(I16 cap) : Array<T>(cap) {}
+                T Peek() { ret self.Last(); }
+            }
+            class Numbers : Array<I16> {
+                OnAlloc() : Array<I16>(4) {}
+                I16 Twice(I16 i) { ret self.Get(i) * 2; }
+            }
+            I16 main() {
+                Stack<I16> stack = Init<Stack<I16>>(2);
+                stack.Push(3); stack.Push(4);
+                Numbers numbers = Init<Numbers>();
+                numbers.Push(17);
+                ret stack.Peek() + numbers.Twice(0) * 1 + stack.GetLength();
+            }
+        }
+    

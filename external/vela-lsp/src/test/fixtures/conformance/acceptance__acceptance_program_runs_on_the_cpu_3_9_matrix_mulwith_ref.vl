@@ -1,0 +1,12 @@
+
+module app {
+    import stdlib::types::matrix::{Matrix};
+    I16 main() {
+        Matrix a = Init<Matrix>(2, 2);
+        Matrix b = Init<Matrix>(2, 2);
+        a.Set(0, 0, 1); a.Set(0, 1, 2); a.Set(1, 0, 3); a.Set(1, 1, 4);
+        b.Set(0, 0, 5); b.Set(0, 1, 6); b.Set(1, 0, 7); b.Set(1, 1, 8);
+        Matrix c = a.MulWith(b.Reference());
+        ret c.Get(0, 0) * 100 + c.Get(1, 1);
+    }
+}

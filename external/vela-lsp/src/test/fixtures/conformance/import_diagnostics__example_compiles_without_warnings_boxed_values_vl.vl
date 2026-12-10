@@ -1,0 +1,38 @@
+module boxed_values {
+    import stdlib::types::int::{Int};
+    import stdlib::types::bool::{Bool};
+
+    I16 main() {
+        Int x = -42;
+        I16 abs_x = x.Abs();
+        Print(abs_x);
+
+        Int a = 10;
+        I16 sum = a.Add(25);
+        Print(sum);
+
+        Int zero = 0;
+        // Predicates return a primitive B8, not an object.
+        B8 is_z = zero.IsZero();
+        I16 is_z_value = Cast<I16>(is_z);
+        Print(is_z_value);
+
+        Int p = 7;
+        I16 bigger = p.MaxWith(15);
+        Print(bigger);
+
+        Int val = 100;
+        I16 clamped = val.Clamp(0, 50);
+        Print(clamped);
+
+        // Bool boxes a B8; its operations return B8 values.
+        Bool flag = true;
+        B8 inv = flag.Not();
+        I16 inv_value = Cast<I16>(inv);
+        Print(inv_value);
+
+        I16 total = abs_x + sum + is_z_value + bigger + clamped + inv_value;
+        Print(total);
+        ret total;
+    }
+}

@@ -5,7 +5,7 @@ module app {
     class B : A { OnFree {} }
     class C : B { OnFree { log = log * 10 + 3; } }
     I16 main() {
-        C c = Init<C>();
+        Ptr<C> c = Init<Ptr<C>>();
         Free(c);
         ret log;
     }

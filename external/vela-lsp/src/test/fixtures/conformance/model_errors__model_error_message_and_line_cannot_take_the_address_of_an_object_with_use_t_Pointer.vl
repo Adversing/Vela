@@ -1,0 +1,6 @@
+module app {
+class T { I16 v; }
+I16 main() { T t = Init<T>();
+Ptr<T> p = &t;
+ret 0; }
+}

@@ -1,0 +1,4 @@
+module app {
+class P { I16 x; [[static]] Ptr<Self> Make() { ret null; } }
+I16 main() { ret 0; }
+}

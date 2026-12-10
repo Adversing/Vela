@@ -11,7 +11,7 @@ type DocumentedDeclaration = {
   moduleName: string;
   className?: string;
   name: string;
-  kind: "module" | "alias" | "global" | "function" | "class" | "type" | "field" | "method";
+  kind: "module" | "primitive" | "alias" | "global" | "function" | "class" | "type" | "field" | "method";
   documentation: string | undefined;
 };
 
@@ -34,6 +34,9 @@ function declaredDocumentation(state: FileState, modulePath: string): Documented
     result.push({ moduleName: modulePath, name: module.name, kind: "module", documentation: module.documentation });
     for (const declaration of module.body) {
       switch (declaration.kind) {
+        case "PrimitiveDecl":
+          result.push({ moduleName: modulePath, name: declaration.name, kind: "primitive", documentation: declaration.documentation });
+          break;
         case "AliasDecl":
           result.push({ moduleName: modulePath, name: declaration.name, kind: "alias", documentation: declaration.documentation });
           break;
@@ -111,6 +114,7 @@ describe("standard-library source documentation", () => {
     const { index, tempRoot, result } = stdlibIndex();
     try {
       expect(result.errors).toEqual([]);
+      // The nine library modules and the prelude.
       expect(index.allFiles()).toHaveLength(10);
       for (const state of index.allFiles()) {
         expect(state.parse.diagnostics, state.path).toEqual([]);
@@ -118,12 +122,14 @@ describe("standard-library source documentation", () => {
       }
 
       const declarations = index.allFiles().flatMap((state) => declaredDocumentation(state, index.importPathForUri(state.uri)!.join("::")));
-      expect(declarations).toHaveLength(176);
+      expect(declarations).toHaveLength(187);
       expect(declarations.filter((declaration) => !declaration.documentation?.trim())).toEqual([]);
 
       // Folders (`stdlib::types`) are symbols for import paths, not declarations.
       const symbols = index.allSymbols().filter((symbol) => symbol.defaultLibrary && symbol.kind !== "folder");
-      expect(symbols).toHaveLength(185);
+      // The declarations, the 9 generated getters and the 9 type parameters of the generic declarations.
+      expect(symbols).toHaveLength(declarations.length + 9 + 9);
+      expect(symbols.filter((symbol) => symbol.kind === "typeParam")).toHaveLength(9);
       for (const declaration of declarations) {
         const symbol = symbols.find((candidate) =>
           candidate.kind === declaration.kind
@@ -167,9 +173,10 @@ describe("standard-library source documentation", () => {
       expect(result.errors).toEqual([]);
       const source = `module app {
     import stdlib::math::{Clamp};
+    import stdlib::types::array::{Array};
 
     I16 main() {
-        Array values = Init<Array>(cap: 4);
+        Array<I16> values = Init<Array<I16>>(cap: 4);
         values.Push(1);
         I16 clamped = Clamp(values.GetLength(), 0, 2);
         ret clamped;
@@ -185,7 +192,7 @@ describe("standard-library source documentation", () => {
       const getterDocs = symbols.find((symbol) => symbol.defaultLibrary && symbol.kind === "method" && symbol.className === "Array" && symbol.name === "GetLength")!.documentation!;
       const clampDocs = symbols.find((symbol) => symbol.defaultLibrary && symbol.kind === "function" && symbol.name === "Clamp")!.documentation!;
 
-      expect(markdownText(hover(index, uri, positionAt(source, "Array values"))?.contents)).toContain(classDocs.split("\n")[0]);
+      expect(markdownText(hover(index, uri, positionAt(source, "Array<I16> values"))?.contents)).toContain(classDocs.split("\n")[0]);
       expect(markdownText(hover(index, uri, positionAt(source, "GetLength"))?.contents)).toContain(getterDocs.split("\n")[0]);
 
       const memberItems = completions(index, uri, positionAt(source, "values.Push", "values.".length));

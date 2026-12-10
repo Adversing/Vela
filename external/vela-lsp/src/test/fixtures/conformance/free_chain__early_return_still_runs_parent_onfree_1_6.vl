@@ -13,7 +13,7 @@ module app {
         }
     }
     I16 main() {
-        B b = Init<B>();
+        Ptr<B> b = Init<Ptr<B>>();
         Free(b);
         ret log;
     }

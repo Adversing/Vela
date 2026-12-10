@@ -1,0 +1,12 @@
+
+module app {
+    import stdlib::types::string::{String};
+    class Config {
+        [[visible, static]] String URL = "mongodb://db";
+        [[visible, static]] I16 PORT = 27017;
+    }
+    I16 main() {
+        if (Config::PORT != 27017 || !Config::URL.StartsWith("mongodb")) { ret 0; }
+        ret Config::URL.GetLen() * 100 + Cast<I16>(Config::URL.CharAt(0));
+    }
+}

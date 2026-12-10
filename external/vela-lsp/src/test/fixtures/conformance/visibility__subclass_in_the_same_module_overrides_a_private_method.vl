@@ -2,6 +2,6 @@
     module app {
         class Base { I16 Internal() { ret 3; } }
         class Sub : Base { I16 Internal() { ret 9; } }
-        I16 main() { Base b = Init<Sub>(); ret b.Internal(); }
+        I16 main() { Sub s = Init<Sub>(); Ref<Base> b = s.Reference(); ret b.Internal(); }
     }
     

@@ -1,0 +1,8 @@
+
+        module app {
+            class Box<T> { T value; OnAlloc(T v) { value = v; } T Get() { ret value; } }
+            I16 Unused() { Box<U8> b = Init<Box<U8>>(1); ret Cast<I16>(b.Get()); }
+            Ptr<Box<I16>> kept = null;
+            I16 main() { kept = Init<Ptr<Box<I16>>>(42); ret kept.Get(); }
+        }
+    

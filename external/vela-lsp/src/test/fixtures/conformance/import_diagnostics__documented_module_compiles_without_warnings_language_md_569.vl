@@ -1,0 +1,11 @@
+module app {
+    I16 main() {
+        U16 raw = 40000;
+        I16 bits = Cast<I16>(raw);
+        Ptr<I16> words = Cast<Ptr<I16>>(Malloc(8));
+        words[0] = bits;
+        I16 result = words[0];
+        Free(words);
+        ret result;
+    }
+}

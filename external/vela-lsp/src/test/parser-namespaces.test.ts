@@ -71,10 +71,10 @@ describe("namespace syntax (PROMPT 3.4)", () => {
   });
 
   it("parses every import tree form with a range per segment and per item", () => {
-    const source = "module app {\n  import pkg::geo;\n  import pkg::geo::*;\n  import pkg::{geo::{Point, Area}, shapes::*, *, util,};\n  import null::{Null};\n}\n";
+    const source = "module app {\n  import pkg::geo;\n  import pkg::geo::*;\n  import pkg::{geo::{Point, Area}, shapes::*, *, util,};\n}\n";
     const parsed = parseText(source);
     expect(errors(parsed)).toEqual([]);
-    const [plain, glob, list, nullPath] = parsed.program.modules[0]!.imports;
+    const [plain, glob, list] = parsed.program.modules[0]!.imports;
     expect(plain!.items.map((item) => [item.path, item.glob])).toEqual([[["pkg", "geo"], false]]);
     expect(plain!.items[0]!.pathRanges.map((range) => text(source, range))).toEqual(["pkg", "geo"]);
     expect(glob!.items.map((item) => [item.path, item.glob])).toEqual([[["pkg", "geo"], true]]);
@@ -93,7 +93,6 @@ describe("namespace syntax (PROMPT 3.4)", () => {
     expect(text(source, tree.listRange)).toBe("{geo::{Point, Area}, shapes::*, *, util,}");
     expect(tree.list!.map((child) => child.segments.join("::") || "*")).toEqual(["geo", "shapes", "*", "util"]);
     expect(text(source, tree.list![0]!.listRange)).toBe("{Point, Area}");
-    expect(nullPath!.items[0]!.path).toEqual(["null", "Null"]);
   });
 
   it("recovers locally from a malformed import tree", () => {
@@ -112,10 +111,11 @@ describe("namespace syntax (PROMPT 3.4)", () => {
     expect(got("'a'")).toBe("expected ';', got CHAR_LITERAL ('a')");
     expect(got("\"it's\"")).toBe("expected ';', got STRING_LITERAL (\"it's\")");
     expect(got("0x1F")).toBe("expected ';', got INT_LITERAL ('0x1F')");
-    expect(errors(parseText("module app { I16 main() { { I16 x = 1; } ret 0; } }"))[0]).toBe("unexpected token in expression: TY_I16 ('I16')");
+    // `{` opens a multi-dispatch target list in the compiler: `I16` is a target, then `}` is expected.
+    expect(errors(parseText("module app { I16 main() { { I16 x = 1; } ret 0; } }"))[0]).toBe("expected '}', got IDENTIFIER ('x')");
   });
 
-  it("parses paths in types, Ptr, Init, Cast, SizeOf, aliases, parents, calls and globals", () => {
+  it("parses paths in types, type arguments, generic calls, aliases, parents, calls and globals", () => {
     const source = [
       "module app {",
       "  alias P <- geo::Point;",
@@ -124,7 +124,7 @@ describe("namespace syntax (PROMPT 3.4)", () => {
       "  geo::Point F(Ptr<geo::Point> p) {",
       "    stdlib::math::Abs(-5);",
       "    geo::Origin;",
-      "    U16 s = SizeOf(geo::Point);",
+      "    U16 s = SizeOf<geo::Point>();",
       "    ret Cast<geo::Point>(Init<geo::Point>(x: 1));",
       "  }",
       "}",
@@ -134,24 +134,28 @@ describe("namespace syntax (PROMPT 3.4)", () => {
     const [alias, cls, type, fn] = parsed.program.modules[0]!.body;
     expect(alias).toMatchObject({ kind: "AliasDecl", targetType: { name: "geo::Point", segments: ["geo", "Point"] } });
     const parentClass = cls as ClassDeclNode;
-    expect(parentClass.parent).toBe("geo::Base");
-    expect(spelled(source, parentClass.parentPath!)).toEqual(["geo", "Base"]);
-    expect(text(source, parentClass.parentRange)).toBe("geo::Base");
-    expect(type).toMatchObject({ kind: "TypeDecl", parent: "geo::Shape", parentPath: { segments: ["geo", "Shape"] } });
+    expect(parentClass.parent).toMatchObject({ kind: "NamedType", name: "geo::Base", args: [] });
+    expect(spelled(source, parentClass.parent!)).toEqual(["geo", "Base"]);
+    expect(text(source, parentClass.parent!.range)).toBe("geo::Base");
+    expect(type).toMatchObject({ kind: "TypeDecl", parent: { name: "geo::Shape", segments: ["geo", "Shape"] } });
     const fnDecl = fn as FunctionDeclNode;
     expect(fnDecl.returnType).toMatchObject({ kind: "NamedType", name: "geo::Point" });
     expect(text(source, (fnDecl.returnType as PathSegments & { nameRange: VelaRange }).nameRange)).toBe("geo::Point");
-    expect(fnDecl.params[0]!.typeExpr).toMatchObject({ kind: "PtrType", inner: { name: "geo::Point", segments: ["geo", "Point"] } });
+    expect(fnDecl.params[0]!.typeExpr).toMatchObject({ kind: "NamedType", name: "Ptr", args: [{ kind: "NamedType", name: "geo::Point", segments: ["geo", "Point"] }] });
     const call = (fnDecl.body[0] as ExprStmtNode).expr;
     expect(call).toMatchObject({ kind: "CallExpr", callee: { kind: "IdentifierExpr", name: "stdlib::math::Abs" } });
     const global = (fnDecl.body[1] as ExprStmtNode).expr as IdentifierExprNode;
     expect(spelled(source, global)).toEqual(["geo", "Origin"]);
-    expect((fnDecl.body[2] as VarDeclNode).initializer).toMatchObject({ kind: "SizeOfExpr", targetType: { name: "geo::Point" } });
+    expect((fnDecl.body[2] as VarDeclNode).initializer).toMatchObject({ kind: "CallExpr", callee: { name: "SizeOf" }, typeArgs: [{ name: "geo::Point" }], args: [] });
     const ret = (fnDecl.body[3] as ReturnStmtNode).value;
     expect(ret).toMatchObject({
-      kind: "CastExpr",
-      targetType: { name: "geo::Point" },
-      operand: { kind: "InitExpr", className: "geo::Point", classPath: { segments: ["geo", "Point"] } },
+      kind: "CallExpr",
+      callee: { name: "Cast" },
+      typeArgs: [{ name: "geo::Point" }],
+      args: [{
+        kind: "Argument",
+        value: { kind: "CallExpr", callee: { name: "Init" }, typeArgs: [{ name: "geo::Point", segments: ["geo", "Point"] }], args: [{ kind: "Argument", name: "x", value: { kind: "IntLiteral" } }] },
+      }],
     });
   });
 
@@ -184,10 +188,10 @@ describe("namespace syntax (PROMPT 3.4)", () => {
     const parsed = parseText(source);
     expect(errors(parsed)).toEqual([]);
     const onAlloc = (parsed.program.modules[0]!.body[0] as ClassDeclNode).onAlloc!;
-    expect(onAlloc.baseInit).toMatchObject({ kind: "BaseInit", className: "geo::Base", segments: ["geo", "Base"] });
-    expect(onAlloc.baseInit!.kwargs.map((arg) => [arg.name, arg.value.kind])).toEqual([["v", "BinaryExpr"], ["w", "IntLiteral"]]);
+    expect(onAlloc.baseInit).toMatchObject({ kind: "BaseInit", parentType: { name: "geo::Base", segments: ["geo", "Base"] } });
+    expect(onAlloc.baseInit!.args.map((arg) => [arg.name, arg.value.kind])).toEqual([["v", "BinaryExpr"], ["w", "IntLiteral"]]);
     expect(text(source, onAlloc.baseInit!.range)).toBe(": geo::Base(v: v * 2, w: 1)");
-    expect(text(source, onAlloc.baseInit!.classNameRange)).toBe("geo::Base");
+    expect(text(source, onAlloc.baseInit!.parentType.range)).toBe("geo::Base");
   });
 
   it("parses every stdlib and example file without errors", () => {

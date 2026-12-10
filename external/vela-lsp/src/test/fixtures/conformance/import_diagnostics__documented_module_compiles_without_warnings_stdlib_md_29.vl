@@ -1,0 +1,12 @@
+module app {
+    import stdlib::math::{InRange};
+    import stdlib::types::int::{Int};
+
+    I16 main() {
+        Int boxed = 5;
+        if (InRange(12, 0, 10)) {
+            ret 0;
+        }
+        ret boxed.GetValue() + stdlib::math::Abs(-2);
+    }
+}

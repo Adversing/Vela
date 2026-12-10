@@ -1,0 +1,11 @@
+
+        module app {
+            import stdlib::types::array::{Array};
+            import lib::stats::{Total};
+            I16 main() {
+                Array<I16> values = Init<Array<I16>>(3);
+                values.Push(20); values.Push(22);
+                ret Total(values.Reference());
+            }
+        }
+    

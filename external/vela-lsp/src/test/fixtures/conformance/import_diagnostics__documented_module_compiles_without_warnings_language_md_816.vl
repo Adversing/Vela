@@ -1,0 +1,20 @@
+module app {
+    I16 add(I16 a, I16 b) {
+        ret a + b;
+    }
+
+    T Pick<T>(B8 first, T a, T b) {
+        if (first) { ret a; }
+        ret b;
+    }
+
+    U0 printSum(I16 a, I16 b) {
+        Print(add(a, b));
+        ret;
+    }
+
+    I16 main() {
+        printSum(1, 2);
+        ret Pick(true, 40, 0) + Pick<I16>(false, 0, 2);
+    }
+}

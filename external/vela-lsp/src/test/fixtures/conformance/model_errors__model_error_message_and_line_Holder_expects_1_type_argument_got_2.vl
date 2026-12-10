@@ -1,0 +1,5 @@
+module app {
+class Holder<T> { T item; }
+I16 main() { Holder<I16, I16> h = Init<Holder<I16, I16>>();
+ret 0; }
+}

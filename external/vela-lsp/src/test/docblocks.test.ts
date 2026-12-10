@@ -232,9 +232,11 @@ module app {
     const tempRoot = mkdtempSync(join(tmpdir(), "vela-lsp-source-docs-"));
     try {
       mkdirSync(join(tempRoot, "external", "vela-lsp"), { recursive: true });
-      // Every class has Storeable as its root, so the stdlib needs it (as for the compiler).
+      // Every module uses the prelude, and every class has Storeable as its root: the stdlib needs both (as for the compiler).
       mkdirSync(join(tempRoot, "stdlib", "core"), { recursive: true });
-      copyFileSync(resolve("..", "..", "stdlib", "core", "storeable.vl"), join(tempRoot, "stdlib", "core", "storeable.vl"));
+      for (const core of ["prelude.vl", "storeable.vl"]) {
+        copyFileSync(resolve("..", "..", "stdlib", "core", core), join(tempRoot, "stdlib", "core", core));
+      }
       if (externalDocs === "conflicting") {
         mkdirSync(join(tempRoot, "docs"));
         writeFileSync(join(tempRoot, "docs", "stdlib.md"), [
@@ -358,7 +360,7 @@ module app {
         expect(signatureInfo?.documentation).toEqual(docs === undefined ? undefined : { kind: MarkupKind.Markdown, value: docs });
       }
       const constructorInfo = signatureHelp(index, uri, positionAt(source, "Init<Box>(", "Init<Box>(".length))?.signatures[0];
-      expect(constructorInfo?.label).toBe("Ptr<Box> Init<Box>()");
+      expect(constructorInfo?.label).toBe("Box Init<Box>()");
       expect(constructorInfo?.documentation).toBeUndefined();
 
       index.updateOpenDocument(libraryUri, librarySource.replace("/*@docs Source field docs. */", "// Ordinary field comment."), 2);

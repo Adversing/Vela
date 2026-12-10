@@ -30,8 +30,10 @@ describe("packaged source-only documentation", () => {
     try {
       mkdirSync(join(tempRoot, "external", "vela-lsp"), { recursive: true });
       mkdirSync(join(tempRoot, "stdlib", "core"), { recursive: true });
-      // Every class implicitly extends Storeable, which the stdlib must provide.
-      copyFileSync(join(root, "stdlib", "core", "storeable.vl"), join(tempRoot, "stdlib", "core", "storeable.vl"));
+      // Every module sees the prelude, and every class implicitly extends Storeable: the stdlib must provide both.
+      for (const file of ["prelude.vl", "storeable.vl"]) {
+        copyFileSync(join(root, "stdlib", "core", file), join(tempRoot, "stdlib", "core", file));
+      }
       if (externalDocs === "contradictory") {
         mkdirSync(join(tempRoot, "docs"));
         writeFileSync(join(tempRoot, "docs", "stdlib.md"), [

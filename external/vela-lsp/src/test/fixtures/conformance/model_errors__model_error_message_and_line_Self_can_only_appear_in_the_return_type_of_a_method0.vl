@@ -1,0 +1,4 @@
+module app {
+class P { I16 x; U0 Take(Self s) {} }
+I16 main() { ret 0; }
+}

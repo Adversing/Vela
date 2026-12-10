@@ -1,6 +1,6 @@
 module app {
     I16 Loop() {
-        Bool flag = true;
+        B8 flag = true;
         while (flag) {
             ret 1;
         }

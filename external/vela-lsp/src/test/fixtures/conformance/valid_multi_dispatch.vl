@@ -14,9 +14,6 @@ module app {
         Shape a = Init<Shape>();
         Label b = Init<Label>();
         {a, b}.Grow();
-        I16 total = a.width + b.size;
-        Free(a);
-        Free(b);
-        ret total;
+        ret a.width + b.size;
     }
 }

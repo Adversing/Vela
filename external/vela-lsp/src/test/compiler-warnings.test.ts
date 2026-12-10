@@ -9,14 +9,39 @@ import { WorkspaceIndex } from "../workspace/workspaceIndex.js";
 import { lspRoot, velaRoot } from "./conformance.js";
 import { findPythonCommand } from "./python.js";
 
-// The LSP must report exactly the compiler's warnings: an explicit Init<Bool> outside
-// stdlib/types/bool.vl, an ignored non-U0 call result, and a statement with no effect.
-// Each program's name ends with the number of warnings the compiler reports for it.
+// The LSP must report exactly the compiler's warnings: redundant, duplicate and unused imports
+// (a `*` none of whose names is used included), an ignored non-U0 call result, and a statement
+// with no effect. Each program's name ends with the number of warnings the compiler reports for it.
 const PROGRAMS: Record<string, string> = {
-  "local heap Bool: 1": "module app {\n    import stdlib::types::{bool};\n    I16 main() {\n        Bool owned = Init<Bool>(val: 2);\n        Free(owned);\n        ret 0;\n    }\n}\n",
-  "static Bool: 1": "module app {\n    import stdlib::types::{bool};\n    [[static]] Bool ready = Init<Bool>(val: 1);\n    I16 main() {\n        if (ready) {\n            ret 1;\n        }\n        ret 0;\n    }\n}\n",
-  "canonical values: 0": "module app {\n    import stdlib::types::{bool};\n    I16 main() {\n        Bool flag = true;\n        I16 x = 1;\n        if (flag && x < 2) {\n            ret 1;\n        }\n        ret 0;\n    }\n}\n",
-  "same-named class: 0": "module app {\n    class Bool {\n        I8 v;\n    }\n    I16 main() {\n        Bool b = Init<Bool>();\n        Free(b);\n        ret 0;\n    }\n}\n",
+  "import warnings: 4": [
+    "module app {",
+    "    import stdlib::core::prelude::{I16};",
+    "    import stdlib::types::bool::{Bool};",
+    "    import stdlib::types::bool::{Bool};",
+    "    import stdlib::types::int::{Int};",
+    "    import stdlib::types::char::*;",
+    "    I16 main() {",
+    "        Bool flag = true;",
+    "        ret 0;",
+    "    }",
+    "}",
+    "",
+  ].join("\n"),
+  "redundant glob: 1": [
+    "module app {",
+    "    import stdlib::types::bool::{Bool};",
+    "    import stdlib::types::bool::*;",
+    "    import stdlib::types::int::*;",
+    "    I16 main() {",
+    "        Bool flag = true;",
+    "        Int n = 2;",
+    "        ret n.Abs();",
+    "    }",
+    "}",
+    "",
+  ].join("\n"),
+  "boxed values: 0": "module app {\n    import stdlib::types::bool::{Bool};\n    I16 main() {\n        Bool flag = true;\n        I16 x = 1;\n        if (flag.IsTrue() && x < 2) {\n            ret 1;\n        }\n        ret 0;\n    }\n}\n",
+  "same-named class: 0": "module app {\n    class Bool {\n        I8 v;\n    }\n    I16 main() {\n        Bool b = Init<Bool>();\n        ret 0;\n    }\n}\n",
   "ignored call results: 4": [
     "module app {",
     "    class Persona {",
@@ -27,7 +52,7 @@ const PROGRAMS: Record<string, string> = {
     "    I16 Doppio(I16 x) { ret x + x; }",
     "    U0 main() {",
     "        Persona mario = Init<Persona>();",
-    "        Ptr<Persona> p = mario;",
+    "        Ptr<Persona> p = mario.Pointer();",
     "        mario.GetEta();",
     "        p.GetEta();",
     "        mario.Saluta();",
@@ -44,7 +69,7 @@ const PROGRAMS: Record<string, string> = {
     "    I16 Doppio(I16 x) { ret x + x; }",
     "    U0 main() {",
     "        I16 i = 0;",
-    "        Ptr<I16> cell = Malloc(2);",
+    "        Ptr<I16> cell = Cast<Ptr<I16>>(Malloc(2));",
     "        i + 1;",
     "        i;",
     "        *cell;",

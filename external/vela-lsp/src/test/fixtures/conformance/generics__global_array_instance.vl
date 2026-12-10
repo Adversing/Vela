@@ -1,0 +1,11 @@
+
+        module app {
+            import stdlib::types::array::{Array};
+            Array<I16> history = Init<Array<I16>>(4);
+            U0 Record(I16 v) { history.Push(v); }
+            I16 main() {
+                Record(40); Record(2);
+                ret history.Get(0) + history.Get(1) + history.GetLength() * 100;
+            }
+        }
+    

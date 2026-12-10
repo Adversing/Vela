@@ -1,0 +1,8 @@
+module app {
+class P { I16 x; }
+T Pick<T>(B8 f, T a, T b) { ret a; }
+I16 main() { P p = Init<P>();
+I16 n = 1;
+P v = Pick(true, n, p);
+ret 0; }
+}

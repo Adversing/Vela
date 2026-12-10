@@ -1,0 +1,4 @@
+module app {
+import stdlib::types::string::*;
+I16 main() { ret 0; }
+}

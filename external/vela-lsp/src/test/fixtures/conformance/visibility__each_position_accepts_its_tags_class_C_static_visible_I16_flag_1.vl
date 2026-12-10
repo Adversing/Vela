@@ -1,0 +1,4 @@
+module app {
+class C { [[static, visible]] I16 flag = 1; }
+I16 main() { ret 0; }
+}

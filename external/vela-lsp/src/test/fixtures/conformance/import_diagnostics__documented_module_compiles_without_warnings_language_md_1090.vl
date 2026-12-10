@@ -1,0 +1,14 @@
+module app {
+    import stdlib::types::int::{Int};
+
+    Int Make(I16 v) { ret v; }
+    I16 Read(Int n) { ret n.GetValue(); }
+
+    I16 main() {
+        Int a = 5;
+        Int b = a;      // a copy: b is independent of a
+        b = 6;
+        Int m = Make(7);
+        ret a.GetValue() * 1000 + b.GetValue() * 100 + m.GetValue() * 10 + Read(8);
+    }
+}

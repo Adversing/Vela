@@ -40,8 +40,9 @@ describe("unknown tags", () => {
   });
 
   it("accepts, completes and colours visible", () => {
-    const source = "module app {\n    class Box {\n        [[visible]] I16 value;\n        [[get, ]] I16 other;\n    }\n    [[visible]] I16 shared = 1;\n    [[static]] Box box = Init<Box>();\n    I16 main() { ret shared; }\n}\n";
+    const source = "module app {\n    class Box {\n        [[visible]] I16 value;\n        [[get, ]] I16 other;\n    }\n    [[visible]] I16 shared = 1;\n    class Counter { [[static]] I16 created = 0; }\n    I16 main() { ret shared + Counter::created; }\n}\n";
     const { index, uri, state, tagDiagnostics } = analyze(source);
+    // `static` marks class members; on a module global it is an error, as in the compiler.
     expect(tagDiagnostics).toEqual([]);
 
     const completion = completions(index, uri, { line: 3, character: "        [[get, ".length });

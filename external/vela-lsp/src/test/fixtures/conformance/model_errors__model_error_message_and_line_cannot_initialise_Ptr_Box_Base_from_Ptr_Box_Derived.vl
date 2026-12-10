@@ -1,0 +1,8 @@
+module app {
+class Base { I16 x; }
+class Derived : Base {}
+class Box<T> { T v; }
+I16 main() { Ptr<Box<Derived>> d = Init<Ptr<Box<Derived>>>();
+Ptr<Box<Base>> b = d;
+ret 0; }
+}

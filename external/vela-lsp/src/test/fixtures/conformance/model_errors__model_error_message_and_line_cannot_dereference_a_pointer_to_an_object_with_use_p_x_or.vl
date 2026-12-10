@@ -1,0 +1,7 @@
+module app {
+class P { I16 x; }
+I16 main() { P t = Init<P>();
+Ptr<P> p = t.Pointer();
+P q = *p;
+ret 0; }
+}

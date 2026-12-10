@@ -1,0 +1,16 @@
+module app {
+
+    class Base { I16 v; I16 Who() { ret 1; } }
+    class Derived : Base { I16 Who() { ret 2; } }
+    I16 main() {
+        Ptr<Derived> slots = Malloc(SizeOf<Derived>());
+        Derived source = Init<Derived>();
+        source.v = 9;
+        slots[0] = source;
+        Ptr<Base> seen = slots;
+        I16 result = seen.Who() * 10 + seen.v;
+        Free<U0>(slots);
+        ret result;
+    }
+    
+}

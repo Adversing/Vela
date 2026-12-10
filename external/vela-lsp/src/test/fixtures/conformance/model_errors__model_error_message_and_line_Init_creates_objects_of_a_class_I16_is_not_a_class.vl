@@ -1,0 +1,4 @@
+module app {
+I16 main() { I16 x = Init<I16>();
+ret x; }
+}

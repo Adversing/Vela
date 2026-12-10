@@ -1,0 +1,11 @@
+module globals {
+    import stdlib::types::int::{Int};
+
+    I16 counter = 0;
+    U8 letter = 'A';
+    B8 ready = true;
+    Ptr<I16> ptr = null;
+    Int limit = 5;
+
+    I16 main() { ret limit.GetValue() + counter; }
+}

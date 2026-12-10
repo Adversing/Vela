@@ -161,7 +161,7 @@ describe("parser progress guards", () => {
       ["type body", "module app { type Broken { , } I16 tail; }"],
       ["function block", "module app { I16 main() { , ret 0; } }"],
       ["call arguments", "module app { I16 take(I16 value) { ret value; } I16 main() { ret take(,); } }"],
-      ["Init arguments", "module app { class Box { OnAlloc() {} } I16 main() { Box box = Init<Box>(5); ret 0; } }"],
+      ["named arguments", "module app { class Box { OnAlloc(I16 x) {} } I16 main() { Box box = Init<Box>(x: ); ret 0; } }"],
       ["multi-dispatch targets", "module app { I16 main() { {,}.Draw(); ret 0; } }"],
       ["truncated delimiters at EOF", "module app { I16 main(I16 value { ASM([[in]] R0 = value;"],
     ] as const;
@@ -275,5 +275,135 @@ describe("inline ASM hash shift amounts", () => {
   ])("keeps # invalid for %s", (_name, source) => {
     const lexed = new Lexer(source, "file:///invalid-hash.vl").tokenize();
     expect(lexed.diagnostics).toContainEqual(expect.objectContaining({ code: "vela.lex.unexpectedCharacter" }));
+  });
+});
+
+describe("name positions", () => {
+  // The compiler's first error for a token that is no name where one is expected: its text and 1-based position.
+  it.each([
+    ["module app { [[1]] I16 x = 0; }", "expected identifier, got INT_LITERAL ('1')", 16],
+    ["module app { alias 1 <- I16; }", "expected identifier, got INT_LITERAL ('1')", 20],
+    ["module app { primitive 1; }", "expected identifier, got INT_LITERAL ('1')", 24],
+    ["module app { I16 F<1>() { ret 0; } }", "expected identifier, got INT_LITERAL ('1')", 20],
+    ["module app { class 1 {} }", "expected identifier, got INT_LITERAL ('1')", 20],
+    ["module app { class A { I16 1; } }", "unexpected token in class body: 'I16'", 24],
+    ["module app { type 1 {} }", "expected identifier, got INT_LITERAL ('1')", 19],
+    ["module app { type T { skeleton I16 1(); } }", "expected identifier, got INT_LITERAL ('1')", 36],
+    ["module app { I16 true = 1; }", "expected identifier, got TRUE_LITERAL ('true')", 18],
+    ["module app { I16 F(I16 1) { ret 0; } }", "expected identifier, got INT_LITERAL ('1')", 24],
+    ["module app { U0 main() { I16 1 = 0; } }", "expected ';', got INT_LITERAL ('1')", 30],
+    ["module app { U0 main() { for (I16 1 = 0; true; ) {} } }", "expected ';', got INT_LITERAL ('1')", 35],
+    ["module app { U0 main() { {main, main}.1(); } }", "expected identifier, got INT_LITERAL ('1')", 39],
+    ["module app { U0 main() { I16 x = 0; x = x.2; } }", "expected identifier, got INT_LITERAL ('2')", 43],
+    ["module app { U0 main() { I16 x = 0; ASM([[in]] 1 = x) {} } }", "expected identifier, got INT_LITERAL ('1')", 48],
+    ["module app { U0 main() { I16 x = 0; ASM([[in]] R0 = 1) {} } }", "expected identifier, got INT_LITERAL ('1')", 53],
+    ["module app { import ::x; }", "expected an import path segment", 21],
+    ["module app { I16 x = 1::y; }", "expected ';', got DOUBLE_COLON ('::')", 23],
+  ])("reports the compiler's error for %s", (source, message, column) => {
+    const first = parseText(source, "names.vl").diagnostics[0];
+    expect([first?.message, first?.range.start.line, first?.range.start.column]).toEqual([message, 1, column]);
+  });
+});
+
+describe("forms of the new model, with their ranges", () => {
+  const source = `module app {
+    [[visible]] primitive Box<T>;
+    [[intrinsic, visible]] T Make<T : Storeable>(...);
+    class Pair<A, B> {
+        A first;
+        Ptr<Self> Me() { ret self.Pointer(); }
+    }
+    I16 main() {
+        Pair<I16, U8> pair = Init<Pair<I16, U8>>(4, b: 5);
+        B8 flags = true && !false;
+        Ptr<U0> nothing = null;
+        ret lib::Make<I16>(x: 1) + Counter::Count();
+    }
+}`;
+  const parsed = parseText(source, "forms.vl");
+  const text = (range: { start: { offset: number }; end: { offset: number } } | undefined) => range ? source.slice(range.start.offset, range.end.offset) : undefined;
+  const module = parsed.program.modules[0]!;
+
+  it("parses without errors", () => {
+    expect(parsed.diagnostics).toEqual([]);
+  });
+
+  it("parses a primitive declaration and its type parameters", () => {
+    const primitive = module.body[0]!;
+    expect(primitive.kind).toBe("PrimitiveDecl");
+    if (primitive.kind !== "PrimitiveDecl") return;
+    expect([text(primitive.range), text(primitive.nameRange), primitive.genericParams.map((param) => [param.name, text(param.nameRange)])])
+      .toEqual(["primitive Box<T>;", "Box", [["T", "T"]]]);
+  });
+
+  it("parses a bodiless variadic intrinsic with a bounded type parameter", () => {
+    const intrinsic = module.body[1]!;
+    expect(intrinsic.kind).toBe("FunctionDecl");
+    if (intrinsic.kind !== "FunctionDecl") return;
+    expect([intrinsic.hasBody, intrinsic.variadic, text(intrinsic.nameRange), intrinsic.tags]).toEqual([false, true, "Make", ["intrinsic", "visible"]]);
+    const [param] = intrinsic.genericParams;
+    expect([param?.name, text(param?.range), text(param?.bound?.range)]).toEqual(["T", "T : Storeable", "Storeable"]);
+  });
+
+  it("parses a generic class and Self", () => {
+    const pair = module.body[2]!;
+    expect(pair.kind).toBe("ClassDecl");
+    if (pair.kind !== "ClassDecl") return;
+    expect(pair.genericParams.map((param) => [param.name, text(param.nameRange)])).toEqual([["A", "A"], ["B", "B"]]);
+    const me = pair.methods[0]!;
+    expect(me.returnType?.kind).toBe("NamedType");
+    if (me.returnType?.kind !== "NamedType") return;
+    expect([text(me.returnType.range), me.returnType.args.map((arg) => text(arg.range))]).toEqual(["Ptr<Self>", ["Self"]]);
+  });
+
+  it("parses type arguments, positional and named arguments of a call", () => {
+    const main = module.body[3]!;
+    if (main.kind !== "FunctionDecl") throw new Error("main");
+    const declaration = main.body[0]!;
+    if (declaration.kind !== "VarDecl" || declaration.initializer?.kind !== "CallExpr") throw new Error("Init");
+    const init = declaration.initializer;
+    expect([text(declaration.typeExpr.range), text(init.callee.range), init.typeArgs.map((arg) => text(arg.range)), text(init.argsRange)])
+      .toEqual(["Pair<I16, U8>", "Init", ["Pair<I16, U8>"], "(4, b: 5)"]);
+    const [built] = init.typeArgs;
+    if (built?.kind !== "NamedType") throw new Error("type argument");
+    expect(built.args.map((arg) => text(arg.range))).toEqual(["I16", "U8"]);
+    expect(init.args.map((arg) => [arg.name, text(arg.nameRange), text(arg.value.range), text(arg.range)])).toEqual([
+      [undefined, undefined, "4", "4"],
+      ["b", "b", "5", "b: 5"],
+    ]);
+  });
+
+  it("parses B8 and null literals", () => {
+    const main = module.body[3]!;
+    if (main.kind !== "FunctionDecl") throw new Error("main");
+    const [, flags, nothing] = main.body;
+    if (flags?.kind !== "VarDecl" || flags.initializer?.kind !== "BinaryExpr" || nothing?.kind !== "VarDecl") throw new Error("literals");
+    const { left, right } = flags.initializer;
+    expect([left.kind, text(left.range), right.kind, text(right.range)]).toEqual(["BoolLiteral", "true", "UnaryExpr", "!false"]);
+    expect([nothing.initializer?.kind, text(nothing.initializer?.range)]).toEqual(["NullLiteral", "null"]);
+  });
+
+  it("parses generic and static calls through paths", () => {
+    const main = module.body[3]!;
+    if (main.kind !== "FunctionDecl") throw new Error("main");
+    const returned = main.body[3]!;
+    if (returned.kind !== "ReturnStmt" || returned.value?.kind !== "BinaryExpr") throw new Error("ret");
+    const { left, right } = returned.value;
+    if (left.kind !== "CallExpr" || right.kind !== "CallExpr") throw new Error("calls");
+    expect([left.callee.name, left.callee.segmentRanges.map(text), left.typeArgs.map((arg) => text(arg.range)), left.args.map((arg) => arg.name)])
+      .toEqual(["lib::Make", ["lib", "Make"], ["I16"], ["x"]]);
+    expect([right.callee.name, right.callee.segmentRanges.map(text), text(right.range)]).toEqual(["Counter::Count", ["Counter", "Count"], "Counter::Count()"]);
+  });
+
+  // As the compiler: `<` opens type arguments only before a closed list followed by `(`.
+  it.each([
+    ["F<I16>(3)", "CallExpr"],
+    ["a < b && c > (d)", "BinaryExpr"],
+    ["a < b > (c)", "CallExpr"],
+  ])("reads %s as a %s", (expression, kind) => {
+    const program = parseText(`module app { I16 main() { ret ${expression}; } }`, "less-than.vl");
+    const main = program.program.modules[0]!.body[0]!;
+    if (main.kind !== "FunctionDecl" || main.body[0]?.kind !== "ReturnStmt") throw new Error("ret");
+    expect(main.body[0].value?.kind).toBe(kind);
   });
 });

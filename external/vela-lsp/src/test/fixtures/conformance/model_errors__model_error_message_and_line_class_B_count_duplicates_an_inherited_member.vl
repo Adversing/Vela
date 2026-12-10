@@ -1,0 +1,5 @@
+module app {
+class A { [[static]] I16 count = 0; }
+class B : A { I16 count; }
+I16 main() { ret 0; }
+}

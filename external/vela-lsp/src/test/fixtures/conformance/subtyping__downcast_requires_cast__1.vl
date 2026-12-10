@@ -9,6 +9,6 @@ module app {
         I16 Who() { ret 2; }
     }
 
-    I16 main() { Base b = Init<Derived>(); Derived d = b; ret 0; }
+    I16 main() { Derived x = Init<Derived>(); Ref<Base> b = x.Reference(); Ref<Derived> d = b; ret 0; }
     
 }

@@ -1,0 +1,11 @@
+
+        module app {
+            import stdlib::types::{array};
+            import util;
+            I16 main() {
+                array::Array<I16> values = Init<stdlib::types::array::Array<I16>>(1);
+                values.Push(40);
+                ret util::Pick<I16>(false, 0, values.Get(0)) + util::Pick(true, 2, 9);
+            }
+        }
+    

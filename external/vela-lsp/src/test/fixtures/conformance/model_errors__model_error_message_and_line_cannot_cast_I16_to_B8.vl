@@ -1,0 +1,5 @@
+module app {
+I16 main() { I16 x = 1;
+B8 b = Cast<B8>(x);
+ret 0; }
+}

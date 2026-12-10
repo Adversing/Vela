@@ -1,0 +1,4 @@
+module app {
+I16 main() { Free(3);
+ret 0; }
+}

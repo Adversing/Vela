@@ -27,8 +27,10 @@ function markdownText(value: unknown): string {
   return "";
 }
 
-describe("standard-library Bool signatures", () => {
-  it("resolves math's Bool dependency through the prelude, without import-order coupling or element leakage", () => {
+// PROMPT 3.6: the stdlib's predicates return the primitive B8, and Bool is the ordinary box class of
+// stdlib::types::bool, reached by import like any class.
+describe("standard-library B8 predicates and the Bool class", () => {
+  it("resolves math's B8 predicates without import-order coupling or element leakage", () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "vela-stdlib-bool-api-"));
     const uri = pathToFileURL(join(tempRoot, "app.vl")).toString();
     const index = new WorkspaceIndex(resolve("."));
@@ -43,19 +45,18 @@ describe("standard-library Bool signatures", () => {
     import stdlib::{math};
 
     I16 main() {
-        Bool result = math::IsEven(4);
-        I16 value = result.ToInt();
+        B8 result = math::IsEven(4);
+        I16 value = Cast<I16>(result);
         ret value + math::Abs(-9);
     }
 }`,
       `module app {
     import stdlib::math::{IsEven};
-    import stdlib::types::{bool};
+    import stdlib::types::bool::{Bool};
 
     I16 main() {
         Bool result = IsEven(4);
         I16 value = result.ToInt();
-        Free(result);
         ret value;
     }
 }`,
@@ -64,9 +65,8 @@ describe("standard-library Bool signatures", () => {
     import stdlib::math::{IsEven};
 
     I16 main() {
-        Bool result = IsEven(4);
+        bool::Bool result = IsEven(4);
         I16 value = result.ToInt();
-        Free(result);
         ret value;
     }
 }`,
@@ -82,7 +82,7 @@ describe("standard-library Bool signatures", () => {
 
         const callStart = positionAt(source, "IsEven(4)");
         const argumentStart = positionAt(source, "IsEven(4)", "IsEven(".length);
-        const expectedSignature = "Bool IsEven(I16 x)";
+        const expectedSignature = "B8 IsEven(I16 x)";
         expect(signatureHelp(index, uri, argumentStart)?.signatures[0]?.label).toBe(expectedSignature);
         expect(markdownText(hover(index, uri, callStart)?.contents)).toContain(expectedSignature);
         expect(completions(index, uri, callStart).find((item) => item.label === "IsEven")?.detail).toBe(expectedSignature);
@@ -99,7 +99,7 @@ describe("standard-library Bool signatures", () => {
     }
   });
 
-  it("exposes the complete shared-static Bool API and source documentation", () => {
+  it("exposes the complete B8 predicate API, the Bool box and their source documentation", () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "vela-stdlib-bool-surface-"));
     const uri = pathToFileURL(join(tempRoot, "app.vl")).toString();
     const index = new WorkspaceIndex(resolve("."));
@@ -109,21 +109,17 @@ describe("standard-library Bool signatures", () => {
       { useRepoRootFallback: false },
     );
     const source = `module app {
-    import stdlib::types::{int, bool};
+    import stdlib::types::{int};
 
     I16 main() {
-        Int number = 0;
-        Bool zero = number.IsZero();
-        Bool inverted = zero.Not();
-        I16 value = inverted.ToInt();
-        Free(inverted);
-        Free(zero);
-        Free(number);
+        int::Int number = 0;
+        B8 zero = number.IsZero();
+        I16 value = Cast<I16>(!zero);
         ret value;
     }
 }`;
     const methodGroups = [
-      ["bool", "Bool", ["Not", "IsTrue", "IsFalse", "Normalize", "And", "Or", "Xor", "Nand", "Nor", "Implies", "Equals"]],
+      ["bool", "Bool", ["Not", "IsTrue", "IsFalse", "And", "Or", "Xor", "Nand", "Nor", "Implies", "Equals"]],
       ["int", "Int", ["IsPositive", "IsNegative", "IsZero", "IsEven", "IsOdd", "Equals", "LessThan", "GreaterThan", "Between"]],
       ["float", "Float", ["IsPositive", "IsNegative", "IsZero", "Equals", "GreaterThan", "LessThan", "GreaterOrEqual", "LessOrEqual"]],
       ["char", "Char", ["IsAlpha", "IsDigit", "IsAlnum", "IsHexDigit", "IsUpper", "IsLower", "IsSpace", "IsWhitespace", "IsAscii", "IsControl", "IsPrintable", "Equals"]],
@@ -143,7 +139,7 @@ describe("standard-library Bool signatures", () => {
           && symbol.className === className
           && symbol.kind === "method"
           && symbol.name === name);
-      const boolResults = [
+      const predicates = [
         ...functionNames.map((name) => symbols.find((symbol) => symbol.moduleName === "stdlib::math"
           && symbol.kind === "function"
           && symbol.name === name)),
@@ -151,19 +147,22 @@ describe("standard-library Bool signatures", () => {
           names.map((name) => findMethod(moduleName, className, name))),
       ];
 
-      expect(boolResults).toHaveLength(56);
-      for (const symbol of boolResults) {
+      // The former Bool.Normalize is gone with the static Bool objects (PROMPT 3.0).
+      expect(predicates).toHaveLength(55);
+      expect(findMethod("bool", "Bool", "Normalize")).toBeUndefined();
+      for (const symbol of predicates) {
         expect(symbol).toBeDefined();
-        expect(typeToString(symbol!.returnType ?? symbol!.type), symbol!.id).toBe("Bool");
-        expect(symbol!.documentation?.toLowerCase(), symbol!.id).toContain("shared static");
-        expect(symbol!.documentation?.toLowerCase(), symbol!.id).toContain("no allocation or `free`");
+        expect(typeToString(symbol!.returnType ?? symbol!.type), symbol!.id).toBe("B8");
+        expect(symbol!.documentation, symbol!.id).toContain("`true`");
+        expect(symbol!.documentation, symbol!.id).toContain("`false`");
+        expect(symbol!.documentation?.toLowerCase(), symbol!.id).not.toContain("shared static");
       }
 
       const boolOnAlloc = findMethod("bool", "Bool", "OnAlloc")!;
       const boolGetter = findMethod("bool", "Bool", "GetValue")!;
       const boolToInt = findMethod("bool", "Bool", "ToInt")!;
-      expect(boolOnAlloc.params?.map((param) => typeToString(param.type))).toEqual(["I8"]);
-      expect(typeToString(boolGetter.returnType ?? boolGetter.type)).toBe("I8");
+      expect(boolOnAlloc.params?.map((param) => typeToString(param.type))).toEqual(["B8"]);
+      expect(typeToString(boolGetter.returnType ?? boolGetter.type)).toBe("B8");
       expect(typeToString(boolToInt.returnType ?? boolToInt.type)).toBe("I16");
       for (const name of ["And", "Or", "Xor", "Nand", "Nor", "Implies", "Equals"] as const) {
         expect(findMethod("bool", "Bool", name)?.params?.map((param) => typeToString(param.type))).toEqual(["Bool"]);
@@ -172,12 +171,12 @@ describe("standard-library Bool signatures", () => {
       const isZero = findMethod("int", "Int", "IsZero")!;
       const firstDocLine = isZero.documentation!.split("\n")[0]!;
       const callPosition = positionAt(source, "IsZero()", "IsZero(".length);
-      expect(signatureHelp(index, uri, callPosition)?.signatures[0]?.label).toBe("Bool Int.IsZero()");
+      expect(signatureHelp(index, uri, callPosition)?.signatures[0]?.label).toBe("B8 Int.IsZero()");
       expect(markdownText(signatureHelp(index, uri, callPosition)?.signatures[0]?.documentation)).toContain(firstDocLine);
       expect(markdownText(hover(index, uri, positionAt(source, "IsZero"))?.contents)).toContain(firstDocLine);
       const completion = completions(index, uri, positionAt(source, "number.IsZero", "number.".length))
         .find((item) => item.label === "IsZero");
-      expect(completion?.detail).toBe("Bool IsZero()");
+      expect(completion?.detail).toBe("B8 IsZero()");
       expect(markdownText(completion?.documentation)).toContain(firstDocLine);
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });

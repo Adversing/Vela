@@ -1,7 +1,8 @@
 module app {
+    import stdlib::types::bool::{Bool};
     I16 main() {
         Bool flag = true;
-        if (flag && !false || flag.Not()) {
+        if (flag.GetValue() && !false || flag.Not()) {
             ret 1;
         }
         ret 0;

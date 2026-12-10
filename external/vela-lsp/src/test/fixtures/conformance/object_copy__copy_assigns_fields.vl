@@ -5,7 +5,7 @@ module app {
         A x = Init<A>();
         A y = Init<A>();
         x.a = 5;
-        *y = *x;
+        y = x;
         ret y.a;
     }
     

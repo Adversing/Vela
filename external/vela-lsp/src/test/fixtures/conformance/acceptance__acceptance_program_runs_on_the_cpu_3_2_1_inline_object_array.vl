@@ -1,0 +1,12 @@
+
+module app {
+    class P { I16 x; OnAlloc(I16 v) { x = v; } }
+    I16 main() {
+        Ptr<P> slots = Malloc(3 * SizeOf<P>());
+        I16 i = 0;
+        while (i < 3) { slots[i] = Init<P>(i + 1); i++; }
+        I16 sum = slots[0].x + slots[1].x * 10 + slots[2].x * 100 + SizeOf<P>() * 1000;
+        Free<U0>(slots);
+        ret sum;
+    }
+}

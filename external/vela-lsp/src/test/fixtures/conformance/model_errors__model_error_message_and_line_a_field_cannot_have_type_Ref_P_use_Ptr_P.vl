@@ -1,0 +1,5 @@
+module app {
+class P { I16 x; }
+class Q { Ref<P> r; }
+I16 main() { ret 0; }
+}

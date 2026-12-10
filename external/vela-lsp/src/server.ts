@@ -41,8 +41,6 @@ import type {
 } from "vscode-languageserver/node";
 import { TextDocument } from "vscode-languageserver-textdocument";
 import {
-  BUILTIN_VIRTUAL_URI,
-  builtinVirtualText,
   codeActions,
   completions,
   declaration,
@@ -248,7 +246,7 @@ connection.onInitialize((params: InitializeParams): InitializeResult => {
         },
         ...(advertisedFileOperations(fileOperationSupport) ? { fileOperations: advertisedFileOperations(fileOperationSupport) } : {}),
         ...(textDocumentContentSupported ? { textDocumentContent: {
-          schemes: ["vela-asm", "vela-stdlib", "vela-builtin"],
+          schemes: ["vela-asm", "vela-stdlib"],
         } } : {}),
       },
     },
@@ -307,7 +305,7 @@ function isFileVelaUri(uri: string): boolean {
 }
 
 function isReadOnlyVirtualSourceUri(uri: string): boolean {
-  return uri.startsWith("vela-stdlib:") || uri.startsWith("vela-builtin:");
+  return uri.startsWith("vela-stdlib:");
 }
 
 function isReadOnlySourceUri(uri: string): boolean {
@@ -1637,9 +1635,6 @@ function virtualDocumentContent(uri: unknown): { text: string } | undefined {
   const cached = virtualDocuments.get(uri) ?? cachedAssemblyDocument(uri);
   if (cached) {
     return { text: cached.text };
-  }
-  if (uri === BUILTIN_VIRTUAL_URI) {
-    return { text: builtinVirtualText() };
   }
   const stdlibPath = index.stdlibPathFromVirtualUri(uri);
   const stdlibStats = stdlibPath ? statForPath(stdlibPath) : undefined;

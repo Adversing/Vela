@@ -1,0 +1,5 @@
+module app {
+class Node<T> { Ptr<Node<Ptr<T>>> next; }
+I16 main() { Node<I16> n = Init<Node<I16>>();
+ret 0; }
+}

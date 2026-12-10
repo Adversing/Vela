@@ -33,6 +33,16 @@
     "body": "import stdlib::${1:math}::{${2:Abs}};",
     "description": "Import elements of a standard library module"
   },
+  "import Int": {
+    "prefix": "importint",
+    "body": "import stdlib::types::int::{Int};",
+    "description": "Import the Int box class of I16"
+  },
+  "import Array": {
+    "prefix": "importarray",
+    "body": "import stdlib::types::array::{Array};",
+    "description": "Import the generic Array class"
+  },
   "nested module": {
     "prefix": "modvisible",
     "body": [
@@ -55,6 +65,16 @@
       "}"
     ],
     "description": "Create a Vela function or method"
+  },
+  "generic function": {
+    "prefix": "fngeneric",
+    "body": [
+      "${1:T} ${2:name}<${1:T}>(${1:T} ${3:value}) {",
+      "    $0",
+      "    ret ${3:value};",
+      "}"
+    ],
+    "description": "Create a generic function with a type parameter"
   },
   "ret": {
     "prefix": "ret",
@@ -117,6 +137,16 @@
     ],
     "description": "Create a class with a parent class or type"
   },
+  "generic class": {
+    "prefix": "classgeneric",
+    "body": [
+      "class ${1:Box}<${2:T}> {",
+      "    ${2:T} ${3:value};",
+      "    $0",
+      "}"
+    ],
+    "description": "Create a generic class with a type parameter"
+  },
   "OnAlloc": {
     "prefix": "onalloc",
     "body": [
@@ -166,21 +196,26 @@
   "Init": {
     "prefix": "init",
     "body": "Init<${1:Class}>(${2:name: value})",
-    "description": "Initialize a Vela class instance"
+    "description": "Construct an object of a class in place"
+  },
+  "Init on the heap": {
+    "prefix": "initheap",
+    "body": "Init<Ptr<${1:Class}>>(${2:name: value})",
+    "description": "Construct an object on the heap; release it with Free"
   },
   "Malloc": {
     "prefix": "malloc",
     "body": "Cast<Ptr<${1:U8}>>(Malloc(${2:size}))",
-    "description": "Allocate memory and cast the pointer"
+    "description": "Allocate raw heap memory and cast the pointer"
   },
   "Free": {
     "prefix": "free",
-    "body": "Free(${1:value});",
-    "description": "Free a pointer or class value"
+    "body": "Free(${1:pointer});",
+    "description": "Destroy and release what a heap pointer holds; a local object is destroyed at the end of its scope"
   },
   "SizeOf": {
     "prefix": "sizeof",
-    "body": "SizeOf(${1:I16})",
+    "body": "SizeOf<${1:I16}>()",
     "description": "Get the size of a Vela type"
   },
   "Cast": {

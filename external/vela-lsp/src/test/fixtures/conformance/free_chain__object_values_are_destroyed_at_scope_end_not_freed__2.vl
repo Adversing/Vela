@@ -1,0 +1,16 @@
+module app {
+
+    I16 log = 0;
+    class Base { OnFree { log = log + 1; } }
+    class Derived : Base { OnFree { log = log + 10; } }
+
+    I16 Scoped() {
+        Derived local = Init<Derived>();
+        ret log;
+    }
+    I16 main() {
+        I16 during = Scoped();
+        ret during * 100 + log;
+    }
+    
+}

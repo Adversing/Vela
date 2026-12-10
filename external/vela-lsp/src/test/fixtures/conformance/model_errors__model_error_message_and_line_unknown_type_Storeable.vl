@@ -1,0 +1,4 @@
+module app {
+I16 main() { Ptr<Storeable> a = null;
+ret 0; }
+}

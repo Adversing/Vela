@@ -47,13 +47,12 @@ import {
   ASM_TAG_NAMES,
   AddressOfExprNode,
   AliasDeclNode,
+  ArgumentNode,
   AssignmentStmtNode,
   AsmBlockNode,
   AsmBindingNode,
-  BUILTIN_NAMES,
   KEYWORD_NAMES,
   MODULE_TAG_NAMES,
-  PRIMITIVE_NAMES,
   TAG_NAMES,
   BaseInitNode,
   BaseNode,
@@ -63,31 +62,28 @@ import {
   BinaryExprNode,
   CallExprNode,
   ClassDeclNode,
-  CastExprNode,
   DeclNode,
   DerefExprNode,
   ExprNode,
   ExprStmtNode,
   FieldAccessExprNode,
   ForStmtNode,
-  FreeStmtNode,
   FunctionDeclNode,
+  GenericParamNode,
+  IdentifierExprNode,
   IfStmtNode,
   ImportDeclNode,
   ImportTreeNode,
-  InitExprNode,
   IndexExprNode,
-  MallocExprNode,
   MethodCallExprNode,
   ModuleDeclNode,
   ModuleScope,
+  NamedTypeNode,
+  PrimitiveDeclNode,
   MultiDispatchExprNode,
   ParamDeclNode,
   ParseResult,
-  PrintStmtNode,
-  PtrTypeNode,
   ReturnStmtNode,
-  SizeOfExprNode,
   StmtNode,
   Token,
   TokenKind,
@@ -108,9 +104,11 @@ import {
   offsetToVelaPosition,
   rangeLength,
   sourceTypeToString,
+  toLspDiagnostic,
+  typeExprText,
   typeToString,
 } from "../vela/model.js";
-import { elementId, PRELUDE } from "../vela/semantic.js";
+import { INIT_KEY, elementId } from "../vela/semantic.js";
 import { FileState, WorkspaceIndex } from "../workspace/workspaceIndex.js";
 import { documentationMarkdown } from "./documentation.js";
 import {
@@ -144,6 +142,7 @@ export const semanticTokenTypes = [
   SemanticTokenTypes.comment,
   SemanticTokenTypes.macro,
   SemanticTokenTypes.enumMember,
+  SemanticTokenTypes.typeParameter,
 ];
 
 export const semanticTokenModifiers = [
@@ -154,32 +153,13 @@ export const semanticTokenModifiers = [
   SemanticTokenModifiers.defaultLibrary,
 ];
 
-const RESERVED_LITERAL_NAMES = ["null"] as const;
 /** Declarations that carry `[[tags]]`. */
-const TAGGED_DECL_KINDS = new Set(["ModuleDecl", "AliasDecl", "VarDecl", "FunctionDecl", "ClassDecl", "TypeDecl"]);
+const TAGGED_DECL_KINDS = new Set(["ModuleDecl", "AliasDecl", "VarDecl", "FunctionDecl", "ClassDecl", "TypeDecl", "PrimitiveDecl"]);
 /** The indentation code actions write per nesting level. */
 const IMPORT_INDENT = "    ";
-export const BUILTIN_VIRTUAL_URI = "vela-builtin:/builtins.vl";
 
 function isLifecycleName(name: string): name is "OnAlloc" | "OnFree" {
   return name === "OnAlloc" || name === "OnFree";
-}
-
-const BUILTIN_DEFINITION_SIGNATURES: Record<string, string> = {
-  Malloc: "Malloc(integer-size) -> Ptr<U0>",
-  Free: "Free(Ptr<T> value) -> U0",
-  Init: "Init<Class>(name: value, ...) -> Ptr<Class>",
-  SizeOf: "SizeOf(Type) -> U16",
-  Cast: "Cast<T>(expr) -> T",
-  Print: "Print(value) -> U0",
-};
-
-export function builtinVirtualText(): string {
-  return [
-    "// Vela built-in definitions",
-    ...BUILTIN_NAMES.map((name) => `// ${BUILTIN_DEFINITION_SIGNATURES[name] ?? name}`),
-    "",
-  ].join("\n");
 }
 
 export function completions(index: WorkspaceIndex, uri: string, position: { line: number; character: number }): CompletionItem[] {
@@ -197,12 +177,9 @@ export function completions(index: WorkspaceIndex, uri: string, position: { line
   if (inImport) {
     return [];
   }
-  const initExpr = innermostNodeAt<InitExprNode>(state.parse.program, offset, "InitExpr");
-  if (initExpr && offset > initExpr.classNameRange.end.offset) {
-    const context = initNamedArgContext(state.parse.allTokens, initExpr, offset);
-    if (context) {
-      return finalizeCompletions(initNamedArgCompletions(index, state, initExpr, context.activeName, lookups));
-    }
+  const namedArgument = namedArgumentContext(index, state, offset, lookups);
+  if (namedArgument?.activeName !== undefined) {
+    return finalizeCompletions(namedArgument.items);
   }
   if (insideTag(state.parse.allTokens, offset)) {
     const asmBlock = innermostNodeAt<AsmBlockNode>(state.parse.program, offset, "AsmBlock");
@@ -232,9 +209,8 @@ export function completions(index: WorkspaceIndex, uri: string, position: { line
   const declarationScope = scope === "module" || scope === "class" || scope === "type" || scope === "signature";
   const items: CompletionItem[] = [
     ...classBodyCompletions(index, state, offset, lookups),
+    ...(namedArgument?.items ?? []),
     ...keywordsForCompletionScope(scope).map(keywordCompletion),
-    ...(scope === "document" ? [] : PRIMITIVE_NAMES.map(primitiveCompletion)),
-    ...(scope === "statement" ? BUILTIN_NAMES.map(builtinCompletion) : []),
     ...(scope === "statement"
       ? visibleSymbolCompletions(index, state, offset, lookups)
       : declarationScope
@@ -264,9 +240,6 @@ export function hover(index: WorkspaceIndex, uri: string, position: { line: numb
   if (!token) {
     return null;
   }
-  if (BUILTIN_NAMES.includes(token.value as (typeof BUILTIN_NAMES)[number])) {
-    return { contents: documentationMarkdown(builtinMarkdown(token.value)), range: lspRange(token.range) };
-  }
   const asmHover = state ? asmHoverForToken(state, token) : undefined;
   if (asmHover) {
     return { contents: documentationMarkdown(asmHover), range: lspRange(token.range) };
@@ -274,7 +247,8 @@ export function hover(index: WorkspaceIndex, uri: string, position: { line: numb
   if (isSymbolHoverToken(token)) {
     const symbols = symbolsAtPosition(index, uri, position);
     if (symbols.length > 0) {
-      return { contents: documentationMarkdown(symbolHoverMarkdown(index, symbols, lookups)), range: lspRange(token.range) };
+      const substitution = state ? substitutionAt(index, state, token.range.start.offset, lookups) : new Map<string, VelaType>();
+      return { contents: documentationMarkdown(symbolHoverMarkdown(index, symbols, lookups, substitution)), range: lspRange(token.range) };
     }
   }
   const expressionType = state ? expressionTypeAtOffset(state, offset ?? token.range.start.offset) : undefined;
@@ -294,14 +268,14 @@ export function signatureHelp(index: WorkspaceIndex, uri: string, position: { li
     return null;
   }
   const offset = lspPositionToOffset(state.text, position);
-  const call = nearestCall(state.parse.program, state.parse.allTokens, offset);
+  const call = nearestCall(state.parse.program, offset);
   if (call) {
     const signature = signatureForCall(index, state, call.node, lookups);
     if (signature) {
       return {
         signatures: [signature.info()],
         activeSignature: 0,
-        activeParameter: activeParameterForCall(call.node, signature.params, state.parse.allTokens, call.openParenOffset, offset),
+        activeParameter: activeParameterForCall(signature.params, state.parse.allTokens, call.openParenOffset, offset),
       };
     }
   }
@@ -324,11 +298,6 @@ export function definition(index: WorkspaceIndex, uri: string, position: { line:
     if (importTarget && importTarget.targets.length > 0) {
       return importTarget.targets.map((target) => Location.create(navigationUri(index, target.uri), lspRange(target.parse.program.modules[0]?.nameRange ?? target.parse.program.range)));
     }
-    const token = navigationTokenAtOffset(state.parse.allTokens, offset!);
-    if (token && BUILTIN_NAMES.includes(token.value as (typeof BUILTIN_NAMES)[number])) {
-      const location = builtinDefinitionLocation(token.value);
-      return location ? [location] : [];
-    }
   }
   const symbols = symbolsAtPosition(index, uri, position);
   return symbols.map((symbol) => symbolLocation(index, symbol));
@@ -349,29 +318,16 @@ export function declaration(index: WorkspaceIndex, uri: string, position: { line
 }
 
 export function typeDefinition(index: WorkspaceIndex, uri: string, position: { line: number; character: number }): Location[] {
-  const lookups = new RequestLookups();
   const symbol = symbolsAtPosition(index, uri, position)[0];
   if (symbol) {
-    const declaredType = declaredTypeSymbol(index, uri, symbol, position, lookups);
-    if (declaredType) {
-      return [symbolLocation(index, declaredType)];
-    }
-    const typeName = symbol.type.kind === "ptr" && symbol.type.inner.kind === "class"
-      ? symbol.type.inner.name
-      : symbol.type.kind === "class" || symbol.type.kind === "interface"
-        ? symbol.type.name
-        : undefined;
-    if (!typeName) {
-      return [];
-    }
-    const typeSymbol = typeSymbolByName(index, uri, typeName, position, lookups);
-    return typeSymbol ? [symbolLocation(index, typeSymbol)] : [];
+    const declaredType = declaredTypeSymbol(index, symbol);
+    return declaredType ? [symbolLocation(index, declaredType)] : [];
   }
   const state = index.get(uri);
   const offset = state ? lspPositionToOffset(state.text, position) : undefined;
   const token = state && offset !== undefined ? navigationTokenAtOffset(state.parse.allTokens, offset) : index.tokenAt(uri, position);
   if (token?.kind === TokenKind.Identifier) {
-    const tokenTypeSymbol = typeSymbolByName(index, uri, token.value, position, lookups);
+    const tokenTypeSymbol = typeSymbolByName(index, uri, token.value, position);
     if (tokenTypeSymbol) {
       return [symbolLocation(index, tokenTypeSymbol)];
     }
@@ -399,12 +355,25 @@ export function implementation(index: WorkspaceIndex, uri: string, position: { l
     .map((candidate) => symbolLocation(index, candidate));
 }
 
-function declaredTypeSymbol(index: WorkspaceIndex, uri: string, symbol: VelaSymbol, position: { line: number; character: number } | undefined, lookups: RequestLookups): VelaSymbol | undefined {
-  if (["alias", "class", "type"].includes(symbol.kind)) {
+function declaredTypeSymbol(index: WorkspaceIndex, symbol: VelaSymbol): VelaSymbol | undefined {
+  if (["alias", "class", "type", "primitive", "typeParam"].includes(symbol.kind)) {
     return symbol;
   }
-  const typeName = typeExprReferenceName(typeExprForSymbol(symbol));
-  return typeName ? typeSymbolByName(index, uri, typeName, position, lookups) : undefined;
+  // An alias spelling goes to the alias; any other type to the class or `type` it is, through Ptr and Ref.
+  const declared = typeExprForSymbol(symbol);
+  const state = index.get(symbol.uri);
+  const written = declared?.kind === "NamedType" && state ? referencedSymbol(index, state, declared.nameRange) : undefined;
+  if (written?.kind === "alias") {
+    return written;
+  }
+  let type = symbol.kind === "function" || symbol.kind === "method" ? symbol.returnType : symbol.type;
+  while (type?.kind === "ptr" || type?.kind === "ref") {
+    type = type.inner;
+  }
+  if (type?.kind !== "class" && type?.kind !== "interface") {
+    return undefined;
+  }
+  return symbolForTypeKey(index, type.kind === "class" ? type.template ?? type.key : type.key);
 }
 
 function typeExprForSymbol(symbol: VelaSymbol): TypeExprNode | undefined {
@@ -424,20 +393,10 @@ function typeExprForSymbol(symbol: VelaSymbol): TypeExprNode | undefined {
   return undefined;
 }
 
-function typeExprReferenceName(typeExpr: TypeExprNode | undefined): string | undefined {
-  if (!typeExpr) {
-    return undefined;
-  }
-  if (typeExpr.kind === "PtrType") {
-    return typeExprReferenceName(typeExpr.inner);
-  }
-  return typeExpr.kind === "NamedType" && !PRIMITIVE_NAMES.includes(typeExpr.name as (typeof PRIMITIVE_NAMES)[number]) ? typeExpr.name : undefined;
-}
-
-function typeSymbolByName(index: WorkspaceIndex, uri: string, name: string, position: { line: number; character: number } | undefined, lookups: RequestLookups): VelaSymbol | undefined {
+function typeSymbolByName(index: WorkspaceIndex, uri: string, name: string, position: { line: number; character: number } | undefined): VelaSymbol | undefined {
   const state = index.get(uri);
   if (state && position) {
-    return visibleTopLevelSymbolByName(index, state, lspPositionToOffset(state.text, position), name, new Set(["alias", "class", "type"]));
+    return visibleTopLevelSymbolByName(state, lspPositionToOffset(state.text, position), name, new Set(["alias", "class", "type"]));
   }
   return index.visibleSymbols(uri).find((symbol) => ["alias", "class", "type"].includes(symbol.kind) && symbol.name === name)
     ?? index.allSymbols().find((symbol) => ["alias", "class", "type"].includes(symbol.kind) && symbol.name === name);
@@ -748,7 +707,7 @@ export function fileRenameImportEdit(index: WorkspaceIndex, files: FileRenameEdi
   const renames = files.flatMap((file) => {
     const oldPath = index.importPathForUri(file.oldUri);
     const newPath = index.importPathForUri(file.newUri);
-    return oldPath && newPath && !sameStringArray(oldPath, newPath) && validModuleName(newPath.at(-1)!)
+    return oldPath && newPath && !sameStringArray(oldPath, newPath) && validIdentifier(newPath.at(-1)!)
       ? [{ uri: index.canonicalUri(file.oldUri), oldPath, newPath }]
       : [];
   });
@@ -968,14 +927,15 @@ export function formatting(state: FileState, range?: Range, options?: Formatting
   ];
   const printedImports = imports.filter((imp) => !commented(imp));
   const prefixOffsets = prefixOperatorOffsets(nodes);
+  const genericAngles = genericAngleOffsets(nodes, state.parse.allTokens);
   const indentUnit = formattingIndentUnit(options);
   if (!range) {
     const eol = sourceEol(state.text);
-    const formatted = normalizeEol(formatTokens(state.text, state.parse.allTokens, preservedRanges, prefixOffsets, 0, indentUnit, printedImports), eol);
+    const formatted = normalizeEol(formatTokens(state.text, state.parse.allTokens, preservedRanges, prefixOffsets, genericAngles, 0, indentUnit, printedImports), eol);
     const fullRange = fullDocumentRange(state.text);
     return formatted === state.text ? [] : [TextEdit.replace(fullRange, formatted)];
   }
-  const edit = rangeFormattingEdit(state.text, state.parse.allTokens, range, preservedRanges, prefixOffsets, indentUnit, printedImports);
+  const edit = rangeFormattingEdit(state.text, state.parse.allTokens, range, preservedRanges, prefixOffsets, genericAngles, indentUnit, printedImports);
   return edit ? [edit] : [];
 }
 
@@ -987,7 +947,7 @@ export function codeActions(index: WorkspaceIndex, state: FileState, diagnostics
     actions.push(organize);
   }
   actions.push(...importRefactorActions(index, state));
-  actions.push(...unusedImportActions(index, state));
+  actions.push(...unusedImportActions(state));
   actions.push(...overrideMethodActions(index, state, lookups));
   actions.push(...fieldTagActions(state));
   for (const diagnostic of diagnostics) {
@@ -1022,14 +982,17 @@ export function codeActions(index: WorkspaceIndex, state: FileState, diagnostics
     if (renameAction) {
       actions.push(renameAction);
     }
-    if (diagnostic.code === "vela.sem.printArity") {
-      const action = removePrintFormatAction(state, diagnostic);
+    if (diagnostic.code === "vela.sem.unknownParameter") {
+      const action = fixArgumentNameAction(state, diagnostic);
       if (action) {
         actions.push(action);
       }
     }
-    if (diagnostic.code === "vela.sem.initArgName") {
-      actions.push(...fixInitArgumentActions(index, state, diagnostic, lookups));
+    if (diagnostic.code === "vela.sem.positionalAfterNamed") {
+      const action = reorderArgumentsAction(index, state, diagnostic, lookups);
+      if (action) {
+        actions.push(action);
+      }
     }
     if (diagnostic.code === "vela.sem.missingSkeleton") {
       const action = implementSkeletonAction(index, state, diagnostic, lookups);
@@ -1040,6 +1003,7 @@ export function codeActions(index: WorkspaceIndex, state: FileState, diagnostics
     if (diagnostic.code === "vela.sem.missingReturn" || diagnostic.code === "vela.sem.returnMissingValue") {
       actions.push(...missingReturnActions(state, diagnostic));
     }
+    actions.push(...objectModelActions(index, state, diagnostic, lookups));
     const castAction = castExpressionAction(state, diagnostic);
     if (castAction) {
       actions.push(castAction);
@@ -1123,7 +1087,7 @@ function markVisibleAction(index: WorkspaceIndex, diagnostic: Diagnostic): CodeA
 export function prepareRename(index: WorkspaceIndex, uri: string, position: { line: number; character: number }): PrepareRenameResult | null {
   const lookups = new RequestLookups();
   const symbol = singleSymbolAtPosition(index, uri, position);
-  if (!symbol || symbol.kind === "builtin" || symbol.kind === "folder" || symbol.defaultLibrary) {
+  if (!symbol || symbol.kind === "folder" || symbol.defaultLibrary) {
     return null;
   }
   if (isFileModule(index, symbol)) {
@@ -1152,9 +1116,6 @@ export function rename(index: WorkspaceIndex, params: RenameParams): WorkspaceEd
   }
   if (symbol.generated) {
     return generatedAccessorRenameEdit(index, symbol, params.newName, lookups) ?? {};
-  }
-  if (symbol.kind === "builtin") {
-    return {};
   }
   if (!renameFamilyEditable(index, symbol, lookups) || !canRenameTo(index, symbol, params.newName, lookups)) {
     return {};
@@ -1210,82 +1171,61 @@ function referenceSymbolsForSymbol(index: WorkspaceIndex, symbol: VelaSymbol, lo
  * Inlay hints positioned in `range` (the whole file when omitted). Only the AST nodes that intersect the range are
  * visited, so a request for the visible lines costs what those lines contain.
  */
+const inlayHintsByAnalysis = new WeakMap<FileState["analysis"], { settings: InlayHintSettings; hints: InlayHint[] }>();
+
+/**
+ * The file's inlay hints, in `range` when given. They are computed once per analysis and settings: an analysis never
+ * changes, and a change of what it depends on (a callee's parameters, a parent's OnAlloc) makes a new one.
+ */
 export function inlayHints(index: WorkspaceIndex, state: FileState, range?: Range): InlayHint[] {
   const settings = index.settingsSnapshot().inlayHints;
+  let cached = inlayHintsByAnalysis.get(state.analysis);
+  if (cached?.settings !== settings) {
+    cached = { settings, hints: fileInlayHints(index, state, settings) };
+    inlayHintsByAnalysis.set(state.analysis, cached);
+  }
+  return range ? cached.hints.filter((hint) => positionInRange(hint.position, range)) : [...cached.hints];
+}
+
+type InlayHintSettings = ReturnType<WorkspaceIndex["settingsSnapshot"]>["inlayHints"];
+
+function fileInlayHints(index: WorkspaceIndex, state: FileState, settings: InlayHintSettings): InlayHint[] {
   const hints: InlayHint[] = [];
   const lookups = new RequestLookups();
-  const startOffset = range ? lspPositionToOffset(state.text, range.start) : 0;
-  const endOffset = range ? lspPositionToOffset(state.text, range.end) : state.text.length;
-  const intersects = (candidate: VelaRange) => candidate.start.offset <= endOffset && candidate.end.offset >= startOffset;
-  const nodes = range ? allNodes(state.parse.program, (node) => intersects(node.range)) : allNodes(state.parse.program);
+  const nodes = settings.parameterNames || settings.inferredTypes
+    ? allNodes(state.parse.program).filter((node) => node.kind === "CallExpr" || node.kind === "MethodCallExpr" || node.kind === "BaseInit" || node.kind === "VarDecl")
+    : [];
   if (settings.parameterNames) {
     for (const node of nodes) {
-      if (node.kind !== "CallExpr" && node.kind !== "MethodCallExpr") {
+      if (node.kind !== "CallExpr" && node.kind !== "MethodCallExpr" && node.kind !== "BaseInit") {
         continue;
       }
-      const item = node as CallExprNode | MethodCallExprNode;
-      const params = calledSymbol(index, state, item, lookups)?.params;
+      const call = node as CallExprNode | MethodCallExprNode | BaseInitNode;
+      const params = callParameters(index, state, call, lookups);
       if (!params) {
         continue;
       }
-      item.args.forEach((arg, index) => {
-        const param = params[index];
-        if (param && !argumentAlreadyNamed(item, param.name)) {
-          hints.push(InlayHint.create(lspRange(arg.range).start, `${param.name}:`, InlayHintKind.Parameter));
+      // Positional arguments come first, one per parameter in order; a named one shows its name.
+      call.args.forEach((arg, position) => {
+        const param = params[position];
+        if (arg.name === undefined && param) {
+          hints.push(InlayHint.create(lspPosition(arg.value.range.start), `${param.name}:`, InlayHintKind.Parameter));
         }
       });
-    }
-    for (const node of nodes) {
-      if (node.kind !== "InitExpr") {
-        continue;
-      }
-      const item = node as InitExprNode;
-      if (!visibleClassSymbolForInit(index, state, item)) {
-        continue;
-      }
-      const params = visibleOnAllocSymbolForInit(index, state, item, lookups)?.params ?? [];
-      const namedParameters = new Set(params.map((param) => param.name));
-      const claimedParameters = new Set(item.kwargs.filter((arg) => namedParameters.has(arg.name)).map((arg) => arg.name));
-      item.kwargs.forEach((arg, index) => {
-        if (namedParameters.has(arg.name)) {
-          return;
-        }
-        const positional = params[index];
-        const param = positional && !claimedParameters.has(positional.name)
-          ? positional
-          : params.find((candidate) => !claimedParameters.has(candidate.name));
-        if (param) {
-          claimedParameters.add(param.name);
-          hints.push(InlayHint.create(lspRange(arg.value.range).start, `${param.name}:`, InlayHintKind.Parameter));
-        }
-      });
-    }
-    for (const item of nodes) {
-      if (item.kind === "MallocExpr") {
-        hints.push(InlayHint.create(lspRange((item as MallocExprNode).size.range).start, "size:", InlayHintKind.Parameter));
-      } else if (item.kind === "SizeOfExpr") {
-        hints.push(InlayHint.create(lspRange((item as SizeOfExprNode).targetType.range).start, "type:", InlayHintKind.Parameter));
-      } else if (item.kind === "CastExpr") {
-        hints.push(InlayHint.create(lspRange((item as CastExprNode).operand.range).start, "expr:", InlayHintKind.Parameter));
-      } else if (item.kind === "FreeStmt") {
-        hints.push(InlayHint.create(lspRange((item as FreeStmtNode).expr.range).start, "value:", InlayHintKind.Parameter));
-      } else if (item.kind === "PrintStmt") {
-        hints.push(InlayHint.create(lspRange((item as PrintStmtNode).value.range).start, "value:", InlayHintKind.Parameter));
-      }
     }
   }
   if (settings.inferredTypes) {
-    const usefulRanges = usefulInferredTypeRanges(nodes);
-    for (const item of state.analysis.expressionTypes) {
-      if (item.range.uri !== state.uri || usefulRanges.get(item.range.start.offset) !== item.range.end.offset || !isUsefulInlayType(item.type)) {
-        continue;
+    // The type of each variable initializer.
+    for (const node of nodes) {
+      const initializer = node.kind === "VarDecl" ? (node as VarDeclNode).initializer : undefined;
+      if (initializer && isUsefulInlayType(initializer.inferredType)) {
+        hints.push(InlayHint.create(lspPosition(initializer.range.end), `: ${typeToString(initializer.inferredType!)}`, InlayHintKind.Type));
       }
-      hints.push(InlayHint.create(lspRange(item.range).end, `: ${typeToString(item.type)}`, InlayHintKind.Type));
     }
   }
   if (settings.layout) {
     for (const symbol of state.analysis.symbols) {
-      if ((symbol.kind !== "class" && symbol.kind !== "field" && symbol.kind !== "method") || symbol.uri !== state.uri || !intersects(symbol.selectionRange)) {
+      if ((symbol.kind !== "class" && symbol.kind !== "field" && symbol.kind !== "method") || symbol.uri !== state.uri) {
         continue;
       }
       if (symbol.kind === "class" && symbol.type.kind === "class") {
@@ -1309,7 +1249,7 @@ export function inlayHints(index: WorkspaceIndex, state: FileState, range?: Rang
       }
     }
   }
-  return range ? hints.filter((hint) => positionInRange(hint.position, range)) : hints;
+  return hints;
 }
 
 /** `position` in the half-open `range` the client asked hints for. */
@@ -1328,18 +1268,6 @@ function isUsefulInlayType(type: VelaType | undefined): boolean {
     return false;
   }
   return type.kind !== "ptr" || type.inner.kind !== "unknown";
-}
-
-/** The end offset of each variable initializer of the file, by its start offset. */
-function usefulInferredTypeRanges(nodes: BaseNode[]): Map<number, number> {
-  const ranges = new Map<number, number>();
-  for (const node of nodes) {
-    const initializer = node.kind === "VarDecl" ? (node as VarDeclNode).initializer : undefined;
-    if (initializer) {
-      ranges.set(initializer.range.start.offset, initializer.range.end.offset);
-    }
-  }
-  return ranges;
 }
 
 export function foldingRanges(state: FileState): FoldingRange[] {
@@ -1543,7 +1471,7 @@ function keywordsForCompletionScope(scope: CompletionScope): (typeof KEYWORD_NAM
     case "signature":
       return [];
     case "statement":
-      return ["if", "else", "for", "while", "ret", "ASM"];
+      return ["if", "else", "for", "while", "ret", "ASM", "true", "false", "null"];
   }
 }
 
@@ -1564,7 +1492,7 @@ function isParentTypeCompletionContext(state: FileState, offset: number): boolea
 }
 
 function typeContextCompletions(index: WorkspaceIndex, state: FileState, offset: number, lookups: RequestLookups): CompletionItem[] {
-  const reachable = reachableNamesAt(index, state, offset);
+  const reachable = reachableNamesAt(state, offset);
   return completionVisibleSymbols(index, state, offset, false, lookups)
     .filter((symbol) => symbol.kind === "class" || symbol.kind === "type")
     .map((symbol) => visibleSymbolCompletion(state, offset, symbol, reachable));
@@ -1592,60 +1520,12 @@ function keywordCompletion(label: string): CompletionItem {
   };
 }
 
-function primitiveCompletion(label: string): CompletionItem {
-  if (label === "Ptr") {
-    return {
-      label,
-      kind: CompletionItemKind.TypeParameter,
-      detail: "Vela pointer type",
-      insertText: "Ptr<${1:I16}>",
-      insertTextFormat: InsertTextFormat.Snippet,
-      sortText: "1_Ptr",
-    };
-  }
-  return {
-    label,
-    kind: CompletionItemKind.TypeParameter,
-    detail: "Vela primitive type",
-    sortText: `1_${label}`,
-    commitCharacters: [" ", ",", ")", "]", ";"],
-  };
-}
-
-function builtinCompletion(label: string): CompletionItem {
-  const detail: Record<string, string> = {
-    Malloc: "Ptr<U0> Malloc(integer-size)",
-    Free: "Free(pointer-expression)",
-    Init: "Init<Class>(name: value, ...)",
-    SizeOf: "U16 SizeOf(Type)",
-    Cast: "Cast<T>(expr)",
-    Print: "Print(value)",
-  };
-  const snippets: Record<string, string> = {
-    Malloc: "Malloc(${1:size})",
-    Free: "Free(${1:pointer})",
-    Init: "Init<${1:Class}>(${2:name}: ${3:value})",
-    SizeOf: "SizeOf(${1:I16})",
-    Cast: "Cast<${1:I16}>(${2:expr})",
-    Print: "Print(${1:value})",
-  };
-  return {
-    label,
-    kind: CompletionItemKind.Function,
-    detail: detail[label],
-    documentation: documentationMarkdown(builtinMarkdown(label)),
-    sortText: `1_${label}`,
-    insertText: snippets[label],
-    insertTextFormat: InsertTextFormat.Snippet,
-  };
-}
-
 function tagCompletion(label: string, asm: boolean): CompletionItem {
   const docs: Record<string, string> = {
-    static: "Declares an immutable module-level object with static lifetime.",
+    static: "Makes a class member static: one per class, reached as `Class::member`.",
     get: "Generates a getter method for the field.",
     set: "Generates a setter method for the field.",
-    visible: "Marks the field as visible metadata without generating methods.",
+    visible: "Makes the declaration accessible from every module; with `get`/`set`, makes the generated methods visible.",
     in: "Binds a visible Vela value as an ASM input register.",
     out: "Binds a visible Vela variable or field as an ASM output register.",
   };
@@ -1671,15 +1551,18 @@ function asmRegisterCompletion(label: string): CompletionItem {
 }
 
 function visibleSymbolCompletions(index: WorkspaceIndex, state: FileState, offset: number, lookups: RequestLookups): CompletionItem[] {
-  const reachable = reachableNamesAt(index, state, offset);
+  const reachable = reachableNamesAt(state, offset);
   return completionVisibleSymbols(index, state, offset, false, lookups)
     .map((symbol) => visibleSymbolCompletion(state, offset, symbol, reachable));
 }
 
+/** Kinds of the symbols that name a type. */
+const TYPE_SYMBOL_KINDS = new Set(["alias", "class", "type", "primitive", "typeParam"]);
+
 function visibleTypeSymbolCompletions(index: WorkspaceIndex, state: FileState, offset: number, lookups: RequestLookups): CompletionItem[] {
-  const reachable = reachableNamesAt(index, state, offset);
+  const reachable = reachableNamesAt(state, offset);
   return completionVisibleSymbols(index, state, offset, false, lookups)
-    .filter((symbol) => symbol.kind === "alias" || symbol.kind === "class" || symbol.kind === "type")
+    .filter((symbol) => TYPE_SYMBOL_KINDS.has(symbol.kind))
     .map((symbol) => visibleSymbolCompletion(state, offset, symbol, reachable));
 }
 
@@ -1692,7 +1575,7 @@ function visibleSymbolCompletion(state: FileState, offset: number, symbol: VelaS
     documentation: symbol.documentation === undefined ? undefined : documentationMarkdown(symbol.documentation),
     sortText: `${symbol.defaultLibrary ? "4" : "2"}_${symbol.name}`,
     commitCharacters: symbolCompletionCommitCharacters(symbol.kind),
-    ...callCompletionInsert(symbol, state.text, offset),
+    ...symbolCompletionInsert(symbol, state.text, offset),
   };
   if (isTopLevelSymbol(symbol) && reachable.get(symbol.name)?.id !== symbol.id && symbol.moduleName) {
     const importEdit = importPathEdit(state, moduleAtOffset(state, offset), [...symbol.moduleName.split("::"), symbol.name]);
@@ -1711,7 +1594,7 @@ function visibleValueCompletions(index: WorkspaceIndex, state: FileState, offset
     documentation: symbol.documentation === undefined ? undefined : documentationMarkdown(symbol.documentation),
     sortText: `${symbol.kind === "field" ? "2" : "1"}_${symbol.name}`,
     commitCharacters: symbolCompletionCommitCharacters(symbol.kind),
-    ...callCompletionInsert(symbol, state.text, offset),
+    ...symbolCompletionInsert(symbol, state.text, offset),
   }));
 }
 
@@ -1723,7 +1606,7 @@ function visibleValueCompletions(index: WorkspaceIndex, state: FileState, offset
 function completionVisibleSymbols(index: WorkspaceIndex, state: FileState, offset: number, valuesOnly: boolean, lookups: RequestLookups): VelaSymbol[] {
   const currentFn = functionAtOffset(state, offset);
   const currentClass = classAtOffset(state, offset);
-  const reachable = reachableNamesAt(index, state, offset);
+  const reachable = reachableNamesAt(state, offset);
   const reachableIds = new Set([...reachable.values()].map((symbol) => symbol.id));
   const currentClassSymbol = currentClass ? classSymbolForDecl(state, currentClass) : undefined;
   const currentClassHierarchy = currentClassSymbol
@@ -1779,10 +1662,14 @@ function isCompletionVisibleSymbol(
   if (symbol.kind === "field") {
     return currentClassHierarchy.has(symbol.ownerId ?? "");
   }
+  if (symbol.kind === "typeParam") {
+    return !valuesOnly && genericDeclarationsAt(state, offset).some((decl) =>
+      decl.genericParams.some((param) => param.nameRange.start.offset === symbol.selectionRange.start.offset));
+  }
   if (valuesOnly && symbol.kind !== "global") {
     return false;
   }
-  if (!["alias", "class", "type", "function", "global", "module"].includes(symbol.kind)) {
+  if (!["alias", "class", "type", "primitive", "function", "global", "module"].includes(symbol.kind)) {
     return false;
   }
   return reachableIds.has(symbol.id) || !reachable.has(symbol.name) && isImportableLibraryElement(index, symbol);
@@ -1792,6 +1679,12 @@ function isCompletionVisibleSymbol(
 function isImportableLibraryElement(index: WorkspaceIndex, symbol: VelaSymbol): boolean {
   return !!symbol.defaultLibrary && symbol.visible === true && symbol.kind !== "module"
     && symbol.moduleName !== undefined && symbol.moduleName === index.importPathForUri(symbol.uri)?.join("::");
+}
+
+/** The generic classes and functions around `offset`, whose type parameters are in scope there. */
+function genericDeclarationsAt(state: FileState, offset: number): (ClassDeclNode | FunctionDeclNode)[] {
+  return allNodes(state.parse.program, (node) => containsOffset(node.range, offset))
+    .filter((node): node is ClassDeclNode | FunctionDeclNode => node.kind === "ClassDecl" || node.kind === "FunctionDecl");
 }
 
 function completionShadowRank(symbol: VelaSymbol): number {
@@ -1831,28 +1724,14 @@ function moduleScopeAt(state: FileState, offset: number): ModuleScope | undefine
   return lastWhere(state.analysis.moduleScopes, (scope) => containsOffset(scope.range, offset)) ?? state.analysis.moduleScopes[0];
 }
 
-/** Every name reaching an element unprefixed at `offset`: the module's names, then the prelude's. */
-function reachableNamesAt(index: WorkspaceIndex, state: FileState, offset: number): Map<string, VelaSymbol> {
-  const names = new Map(moduleScopeAt(state, offset)?.names);
-  for (const name of Object.keys(PRELUDE)) {
-    const symbol = names.has(name) ? undefined : preludeSymbol(index, name);
-    if (symbol) {
-      names.set(name, symbol);
-    }
-  }
-  return names;
-}
-
-/** The element a prelude name reaches, from the stdlib module the prelude takes it from. */
-function preludeSymbol(index: WorkspaceIndex, name: string): VelaSymbol | undefined {
-  const module = Object.hasOwn(PRELUDE, name) ? PRELUDE[name] : undefined;
-  const key = module ? [...module, name].join("::") : undefined;
-  return key ? index.symbolLookup().byName.get(name)?.find((symbol) => symbol.key === key) : undefined;
+/** Every name reaching an element unprefixed at `offset`: the module's names, the prelude's included. */
+function reachableNamesAt(state: FileState, offset: number): Map<string, VelaSymbol> {
+  return new Map(moduleScopeAt(state, offset)?.names);
 }
 
 /** The element `name` reaches unprefixed at `offset`, when it is one of `kinds`. */
-function visibleTopLevelSymbolByName(index: WorkspaceIndex, state: FileState, offset: number, name: string, kinds: Set<string>): VelaSymbol | undefined {
-  const symbol = moduleScopeAt(state, offset)?.names.get(name) ?? preludeSymbol(index, name);
+function visibleTopLevelSymbolByName(state: FileState, offset: number, name: string, kinds: Set<string>): VelaSymbol | undefined {
+  const symbol = moduleScopeAt(state, offset)?.names.get(name);
   return symbol && kinds.has(symbol.kind) ? symbol : undefined;
 }
 
@@ -1908,18 +1787,43 @@ class RequestLookups {
   }
 }
 
-/** The class an `Init<C>(...)` allocates, or the parent an OnAlloc initializer `: C(...)` initializes. */
-function visibleClassSymbolForInit(index: WorkspaceIndex, state: FileState, initExpr: InitExprNode | BaseInitNode): VelaSymbol | undefined {
-  const referenced = referencedSymbol(index, state, initExpr.classNameRange);
-  return referenced?.kind === "class"
-    ? referenced
-    : visibleTopLevelSymbolByName(index, state, initExpr.range.start.offset, initExpr.className, new Set(["class"]));
+/**
+ * The class a type names: `P`, and through a one-argument primitive such as `Ptr<P>` the class
+ * it points to, as `Init<Ptr<P>>(...)` allocates a P.
+ */
+function classSymbolForTypeExpr(index: WorkspaceIndex, state: FileState, typeExpr: TypeExprNode | undefined): VelaSymbol | undefined {
+  while (typeExpr?.kind === "NamedType") {
+    const referenced = referencedSymbol(index, state, typeExpr.nameRange);
+    if (referenced?.kind === "class") {
+      return referenced;
+    }
+    if (referenced?.kind !== "primitive" || typeExpr.args.length !== 1) {
+      return undefined;
+    }
+    typeExpr = typeExpr.args[0];
+  }
+  return undefined;
 }
 
-/** The OnAlloc an `Init` of the class runs: its own, else the nearest inherited one. */
-function visibleOnAllocSymbolForInit(index: WorkspaceIndex, state: FileState, initExpr: InitExprNode | BaseInitNode, lookups: RequestLookups): VelaSymbol | undefined {
-  const cls = visibleClassSymbolForInit(index, state, initExpr);
-  return cls ? effectiveOnAllocSymbol(index, cls, lookups) : undefined;
+/** The parameters a call's arguments bind: the callee's, the effective OnAlloc's for `Init<C>` and `: C(...)`. */
+function callParameters(index: WorkspaceIndex, state: FileState, call: CallExprNode | MethodCallExprNode | BaseInitNode, lookups: RequestLookups): SignatureParam[] | undefined {
+  return callTarget(index, state, call, lookups)?.params;
+}
+
+function callTarget(index: WorkspaceIndex, state: FileState, call: CallExprNode | MethodCallExprNode | BaseInitNode, lookups: RequestLookups):
+  { symbol?: VelaSymbol; cls?: VelaSymbol; params: SignatureParam[] } | undefined {
+  if (call.kind === "BaseInit") {
+    const cls = classSymbolForTypeExpr(index, state, call.parentType);
+    const onAlloc = cls ? effectiveOnAllocSymbol(index, cls, lookups) : undefined;
+    return cls ? { cls, symbol: onAlloc, params: onAlloc?.params ?? [] } : undefined;
+  }
+  const symbol = calledSymbol(index, state, call, lookups);
+  if (symbol?.key === INIT_KEY && call.kind === "CallExpr") {
+    const cls = classSymbolForTypeExpr(index, state, call.typeArgs[0]);
+    const onAlloc = cls ? effectiveOnAllocSymbol(index, cls, lookups) : undefined;
+    return cls ? { cls, symbol: onAlloc, params: onAlloc?.params ?? [] } : undefined;
+  }
+  return symbol ? { symbol, params: symbol.params ?? [] } : undefined;
 }
 
 function effectiveOnAllocSymbol(index: WorkspaceIndex, classSymbol: VelaSymbol, lookups: RequestLookups): VelaSymbol | undefined {
@@ -1987,12 +1891,12 @@ function classAtOffset(state: FileState, offset: number): ClassDeclNode | undefi
 }
 
 function memberCompletions(index: WorkspaceIndex, state: FileState, dotOffset: number, lookups: RequestLookups): CompletionItem[] {
-  const receiverType = memberReceiverTypeAtDot(index, state, dotOffset);
-  const actual = receiverType?.kind === "ptr" ? receiverType.inner : receiverType;
-  if (!actual || actual.kind !== "class") {
+  const actual = receiverClass(memberReceiverTypeAtDot(index, state, dotOffset));
+  if (!actual) {
     return [];
   }
   const classSymbol = classSymbolForResolvedType(index, state, actual, lookups);
+  const substitution = instanceSubstitution(classSymbol, actual);
   const fields = actual.fields.flatMap((field) => {
     const symbol = classSymbol ? fieldSymbolForClassSymbol(index, classSymbol, field.name, lookups) : undefined;
     if (symbol && !memberAccessibleAt(state, dotOffset, symbol)) {
@@ -2001,15 +1905,16 @@ function memberCompletions(index: WorkspaceIndex, state: FileState, dotOffset: n
     return [{
       label: field.name,
       kind: CompletionItemKind.Field,
-      detail: symbol ? symbolDetail(symbol) : sourceTypeToString(field.type, field.declaredType),
+      detail: symbol ? memberDetail(symbol, substitution) : `field ${field.name}: ${typeToString(field.type)}`,
       documentation: symbol?.documentation === undefined ? undefined : documentationMarkdown(symbol.documentation),
       sortText: `1_${field.name}`,
       commitCharacters: [".", ",", ";", ")", "]"],
     }];
   });
+  // After `.` only instance members: a static one is reached as `Class::member`.
   const methods = (classSymbol ? methodSymbolsForClassSymbol(index, classSymbol, lookups) : [])
-    .filter((method) => memberAccessibleAt(state, dotOffset, method))
-    .map((method) => ({ label: method.name, kind: CompletionItemKind.Method, detail: symbolDetail(method), documentation: method.documentation === undefined ? undefined : documentationMarkdown(method.documentation), sortText: `2_${method.name}`, ...callCompletionInsert(method, state.text, dotOffset + 1) }));
+    .filter((method) => !isStaticMember(method) && memberAccessibleAt(state, dotOffset, method))
+    .map((method) => ({ label: method.name, kind: CompletionItemKind.Method, detail: memberDetail(method, substitution), documentation: method.documentation === undefined ? undefined : documentationMarkdown(method.documentation), sortText: `2_${method.name}`, ...symbolCompletionInsert(method, state.text, dotOffset + 1) }));
   return [...fields, ...methods];
 }
 
@@ -2123,7 +2028,7 @@ function classParentSymbol(index: WorkspaceIndex, classSymbol: VelaSymbol): Vela
 /** The class or `type` a class or `type` declares as its parent. */
 function parentSymbolFor(index: WorkspaceIndex, symbol: VelaSymbol, lookups: RequestLookups): VelaSymbol | undefined {
   if (!lookups.parentBySymbol.has(symbol.id)) {
-    const declared = symbol.decl?.kind === "ClassDecl" ? symbol.decl.parentPath !== undefined : symbol.decl?.kind === "TypeDecl" && symbol.decl.parent !== undefined;
+    const declared = (symbol.decl?.kind === "ClassDecl" || symbol.decl?.kind === "TypeDecl") && symbol.decl.parent !== undefined;
     const parentId = declared ? symbol.superIds?.[0] : undefined;
     lookups.parentBySymbol.set(symbol.id, parentId ? index.symbolById(parentId) : undefined);
   }
@@ -2134,35 +2039,36 @@ function parentIsSymbol(index: WorkspaceIndex, child: VelaSymbol, parent: VelaSy
   return parentSymbolFor(index, child, lookups)?.id === parent.id;
 }
 
-function initNamedArgContext(tokens: Token[], initExpr: InitExprNode, offset: number): { activeName?: string } | undefined {
-  const activeArg = initExpr.kwargs.find((arg) =>
-    arg.nameRange.start.offset <= offset && offset <= arg.nameRange.end.offset);
-  if (activeArg) {
-    return { activeName: activeArg.name };
-  }
-  const previous = tokenBefore(tokens, offset);
-  if (!previous || previous.range.start.offset < initExpr.range.start.offset || previous.range.start.offset > initExpr.range.end.offset) {
+/**
+ * Parameter-name completions inside a call's parentheses, after `(` or `,` or on a name being
+ * written before `:`; `activeName` is that name, when the cursor is on one.
+ */
+function namedArgumentContext(index: WorkspaceIndex, state: FileState, offset: number, lookups: RequestLookups):
+  { activeName?: string; items: CompletionItem[] } | undefined {
+  const call = nearestCall(state.parse.program, offset);
+  if (!call || offset <= call.openParenOffset) {
     return undefined;
   }
-  if (previous.kind === TokenKind.LParen || previous.kind === TokenKind.Comma) {
-    return {};
+  const activeArg = call.node.args.find((arg) => arg.nameRange && arg.nameRange.start.offset <= offset && offset <= arg.nameRange.end.offset);
+  const previous = tokenBefore(state.parse.allTokens, offset);
+  const startsArgument = previous?.range.start.offset === call.openParenOffset
+    || (previous?.kind === TokenKind.Comma && callArgumentSlots(state.parse.allTokens, call.openParenOffset, offset).length > 1);
+  if (!activeArg && !startsArgument) {
+    return undefined;
   }
-  return undefined;
-}
-
-function initNamedArgCompletions(index: WorkspaceIndex, state: FileState, initExpr: InitExprNode, activeName: string | undefined, lookups: RequestLookups): CompletionItem[] {
-  const onAlloc = visibleOnAllocSymbolForInit(index, state, initExpr, lookups);
-  const used = new Set(initExpr.kwargs.map((arg) => arg.name));
-  return (onAlloc?.params ?? [])
-    .filter((param) => !used.has(param.name) || param.name === activeName)
-    .map((param, order) => ({
+  const params = callParameters(index, state, call.node, lookups) ?? [];
+  const used = new Set(call.node.args.flatMap((arg) => arg.name === undefined ? [] : [arg.name]));
+  const items = params
+    .filter((param) => !used.has(param.name) || param.name === activeArg?.name)
+    .map((param, order): CompletionItem => ({
       label: param.name,
       kind: CompletionItemKind.Property,
-      detail: `${sourceTypeToString(param.type, param.declaredType)} ${param.name}`,
+      detail: param.detail ?? `${sourceTypeToString(param.type, "declaredType" in param ? param.declaredType as TypeExprNode | undefined : undefined)} ${param.name}`,
       insertText: `${param.name}: $0`,
       insertTextFormat: InsertTextFormat.Snippet,
       sortText: `0_${order}_${param.name}`,
     }));
+  return { activeName: activeArg?.name, items };
 }
 
 /** What a path written so far reaches: a folder, or a module with its declaration. */
@@ -2214,7 +2120,7 @@ function pathTargetAt(index: WorkspaceIndex, state: FileState, offset: number, s
   if (first === undefined) {
     return undefined;
   }
-  const named = reachableNamesAt(index, state, offset).get(first);
+  const named = reachableNamesAt(state, offset).get(first);
   let target: PathTarget | undefined = named?.kind === "folder"
     ? { kind: "folder", path: named.key?.split("::") ?? [first] }
     : named?.kind === "module" && named.decl?.kind === "ModuleDecl"
@@ -2261,6 +2167,10 @@ function pathCompletions(index: WorkspaceIndex, state: FileState, offset: number
       .filter((name) => name !== ownPath)
       .map((name) => pathSegmentCompletion(index, state.uri, [name], listElement));
   }
+  const classSymbol = inImport ? undefined : pathClassAt(index, state, offset, prefix);
+  if (classSymbol) {
+    return staticMemberCompletions(index, state, offset, classSymbol);
+  }
   const target = pathTargetAt(index, state, offset, prefix);
   const items: CompletionItem[] = [];
   if (target?.kind === "folder") {
@@ -2277,7 +2187,7 @@ function pathCompletions(index: WorkspaceIndex, state: FileState, offset: number
         documentation: symbol.documentation === undefined ? undefined : documentationMarkdown(symbol.documentation),
         sortText: `1_${decl.name}`,
         commitCharacters: symbolCompletionCommitCharacters(symbol.kind),
-        ...callCompletionInsert(symbol, state.text, offset),
+        ...symbolCompletionInsert(symbol, state.text, offset),
       } : {
         label: decl.name,
         kind: decl.kind === "ModuleDecl" ? CompletionItemKind.Module : completionKind(declKindName(decl)),
@@ -2296,6 +2206,37 @@ function pathCompletions(index: WorkspaceIndex, state: FileState, offset: number
       commitCharacters: ["}"],
       sortText: "0_*",
     });
+  }
+  return items;
+}
+
+/** The class a written path such as `Counter` or `geo::Point` names, where `::` then reaches its static members. */
+function pathClassAt(index: WorkspaceIndex, state: FileState, offset: number, prefix: string[]): VelaSymbol | undefined {
+  const name = prefix.at(-1)!;
+  if (prefix.length === 1) {
+    const named = reachableNamesAt(state, offset).get(name);
+    return named?.kind === "class" ? named : undefined;
+  }
+  const owner = pathTargetAt(index, state, offset, prefix.slice(0, -1));
+  const key = owner?.kind === "module" ? [...owner.path, name].join("::") : undefined;
+  return key === undefined ? undefined : index.symbolLookup().byName.get(name)?.find((candidate) => candidate.kind === "class" && candidate.key === key);
+}
+
+/** After `Class::`: the static members of the class and of its ancestors that code at `offset` may use. */
+function staticMemberCompletions(index: WorkspaceIndex, state: FileState, offset: number, classSymbol: VelaSymbol): CompletionItem[] {
+  const seen = new Set<string>();
+  const items: CompletionItem[] = [];
+  for (const cls of classHierarchySymbolsForSymbol(index, classSymbol, new RequestLookups())) {
+    for (const member of classMembers(index, cls)) {
+      if ((member.kind !== "field" && member.kind !== "method") || !isStaticMember(member) || seen.has(member.name) || !memberAccessibleAt(state, offset, member)) {
+        continue;
+      }
+      seen.add(member.name);
+      const documentation = member.documentation === undefined ? undefined : documentationMarkdown(member.documentation);
+      items.push(member.kind === "field"
+        ? { label: member.name, kind: CompletionItemKind.Field, detail: symbolDetail(member), documentation, sortText: `1_${member.name}` }
+        : { label: member.name, kind: CompletionItemKind.Method, detail: symbolDetail(member), documentation, sortText: `2_${member.name}`, ...symbolCompletionInsert(member, state.text, offset) });
+    }
   }
   return items;
 }
@@ -2323,6 +2264,7 @@ function declKindName(decl: DeclNode): string {
     case "AliasDecl": return "alias";
     case "FunctionDecl": return "function";
     case "VarDecl": return "global";
+    case "PrimitiveDecl": return "primitive";
   }
 }
 
@@ -2406,7 +2348,10 @@ function completionKind(kind: string): CompletionItemKind {
     case "field":
       return CompletionItemKind.Field;
     case "alias":
+    case "typeParam":
       return CompletionItemKind.TypeParameter;
+    case "primitive":
+      return CompletionItemKind.Struct;
     case "param":
       return CompletionItemKind.Variable;
     default:
@@ -2415,17 +2360,50 @@ function completionKind(kind: string): CompletionItemKind {
 }
 
 /**
- * Functions and methods complete as a call snippet with one placeholder per parameter,
- * like the builtins. When the call's parentheses already follow the completed name
- * (`obj.Me|thod(x)`), only the name is inserted so editing a call never doubles them.
- * Callables carry no commit characters: committing with `(` would type a second one.
+ * Functions and methods complete as a call snippet with one placeholder per parameter, and a generic
+ * type as `Name<T>` with one placeholder per type parameter. When the parentheses or angle brackets
+ * already follow the completed name (`obj.Me|thod(x)`), only the name is inserted so editing never
+ * doubles them. Callables carry no commit characters: committing with `(` would type a second one.
  */
-function callCompletionInsert(symbol: VelaSymbol, text: string, offset: number): Pick<CompletionItem, "insertText" | "insertTextFormat"> {
+function symbolCompletionInsert(symbol: VelaSymbol, text: string, offset: number): Pick<CompletionItem, "insertText" | "insertTextFormat"> {
+  const generics = genericParamsOf(symbol);
+  if ((symbol.kind === "primitive" || symbol.kind === "class") && generics.length > 0 && !/^\w*\s*</.test(text.slice(offset))) {
+    return { insertText: `${symbol.name}<${generics.map((param, position) => `\${${position + 1}:${param.name}}`).join(", ")}>`, insertTextFormat: InsertTextFormat.Snippet };
+  }
   if ((symbol.kind !== "function" && symbol.kind !== "method") || /^\w*\s*\(/.test(text.slice(offset))) {
     return {};
   }
-  const params = (symbol.params ?? []).map((param, index) => `\${${index + 1}:${param.name}}`).join(", ");
-  return { insertText: `${symbol.name}(${params})`, insertTextFormat: InsertTextFormat.Snippet };
+  // Type arguments are positional: those up to the last one no parameter lets the call infer are written.
+  const inferred = new Set((symbol.params ?? []).flatMap((param) => typeParamNames(param.type)));
+  let writtenCount = 0;
+  generics.forEach((param, position) => {
+    if (!inferred.has(param.name)) {
+      writtenCount = position + 1;
+    }
+  });
+  const written = generics.slice(0, writtenCount);
+  let slot = 0;
+  const typeArgs = written.length > 0 ? `<${written.map((param) => `\${${++slot}:${param.name}}`).join(", ")}>` : "";
+  const params = (symbol.params ?? []).map((param) => `\${${++slot}:${param.name}}`);
+  if (symbol.decl?.kind === "FunctionDecl" && symbol.decl.variadic) {
+    params.push(`$${++slot}`);
+  }
+  return { insertText: `${symbol.name}${typeArgs}(${params.join(", ")})`, insertTextFormat: InsertTextFormat.Snippet };
+}
+
+/** The type parameters a type mentions. */
+function typeParamNames(type: VelaType): string[] {
+  switch (type.kind) {
+    case "typeParam":
+      return [type.name];
+    case "ptr":
+    case "ref":
+      return typeParamNames(type.inner);
+    case "class":
+      return type.args.flatMap(typeParamNames);
+    default:
+      return [];
+  }
 }
 
 function symbolCompletionCommitCharacters(kind: string): string[] | undefined {
@@ -2443,9 +2421,13 @@ function symbolDetail(symbol: VelaSymbol): string {
     // The full path tells apart same-named modules and folders.
     return `${symbol.kind} ${symbol.key ?? symbol.name}`;
   }
-  if (symbol.staticObject) return `[[static]] ${sourceTypeToString(symbol.type, symbol.declaredType)} ${symbol.name}`;
   if (symbol.kind === "function" || symbol.kind === "method") {
-    return `${sourceTypeToString(symbol.returnType ?? symbol.type, symbol.declaredType)} ${symbol.name}(${symbol.params?.map((param) => `${sourceTypeToString(param.type, param.declaredType)} ${param.name}`).join(", ") ?? ""})`;
+    return `${sourceTypeToString(symbol.returnType ?? symbol.type, symbol.declaredType)} ${symbol.name}(${parameterList(symbol, (param) => `${sourceTypeToString(param.type, param.declaredType)} ${param.name}`)})`;
+  }
+  if (symbol.kind === "primitive") {
+    // Its declaration as the prelude writes it: the compiler supplies the representation.
+    const params = genericParamsOf(symbol).map((param) => param.bound ? `${param.name} : ${typeExprText(param.bound)}` : param.name);
+    return `primitive ${symbol.name}${params.length > 0 ? `<${params.join(", ")}>` : ""}`;
   }
   return `${symbol.kind} ${symbol.name}: ${sourceTypeToString(symbol.type, symbol.declaredType)}`;
 }
@@ -2456,8 +2438,9 @@ function symbolMarkdown(index: WorkspaceIndex, symbol: VelaSymbol, lookups: Requ
   if (symbol.kind === "class" && symbol.type.kind === "class") {
     // The parent as written: the implicit Storeable root goes without saying, like Java's Object.
     const declared = symbol.decl?.kind === "ClassDecl" ? symbol.decl.parent : undefined;
-    const parent = declared ? ` : ${declared}` : "";
-    const lines = [`class ${symbol.name}${parent} // size ${symbol.type.size}`];
+    const parent = declared ? ` : ${typeExprText(declared)}` : "";
+    const copyable = symbol.type.destructible ? "not copyable" : "copyable";
+    const lines = [`class ${symbol.type.name}${parent} // size ${symbol.type.size}, ${copyable}`];
     for (const field of symbol.type.fields) {
       const offset = field.offset === undefined ? "" : ` // offset ${field.offset}`;
       lines.push(`field ${sourceTypeToString(field.type, field.declaredType)} ${field.name}${offset}`);
@@ -2475,11 +2458,67 @@ function symbolMarkdown(index: WorkspaceIndex, symbol: VelaSymbol, lookups: Requ
   return `\`\`\`vela\n${symbolDetail(symbol)}\n\`\`\`${docs}`;
 }
 
-function symbolHoverMarkdown(index: WorkspaceIndex, symbols: VelaSymbol[], lookups: RequestLookups): string {
+function symbolHoverMarkdown(index: WorkspaceIndex, symbols: VelaSymbol[], lookups: RequestLookups, substitution = new Map<string, VelaType>()): string {
   return symbols.map((symbol) => {
     const owner = symbols.length > 1 && symbol.className ? `**${symbol.className}.${symbol.name}**\n\n` : "";
+    if ((symbol.kind === "method" || symbol.kind === "field" || symbol.kind === "function") && substitution.size > 0) {
+      return `${owner}\`\`\`vela\n${memberDetail(symbol, substitution)}\n\`\`\`${symbol.documentation ? `\n\n${symbol.documentation}` : ""}`;
+    }
     return `${owner}${symbolMarkdown(index, symbol, lookups)}`;
   }).join("\n\n---\n\n");
+}
+
+/** The substitution of the member or generic function named at `offset`: its receiver's type arguments, or its call's. */
+function substitutionAt(index: WorkspaceIndex, state: FileState, offset: number, lookups: RequestLookups): Map<string, VelaType> {
+  const access = allNodes(state.parse.program, (node) => containsOffset(node.range, offset))
+    .find((node): node is MethodCallExprNode | FieldAccessExprNode | CallExprNode =>
+      (node.kind === "MethodCallExpr" && containsOffset((node as MethodCallExprNode).methodRange, offset))
+      || (node.kind === "FieldAccessExpr" && containsOffset((node as FieldAccessExprNode).fieldRange, offset))
+      || (node.kind === "CallExpr" && containsOffset(calleeNameRange(node as CallExprNode), offset)));
+  if (access?.kind === "CallExpr") {
+    const symbol = calledSymbol(index, state, access, lookups);
+    return symbol ? callSubstitution(index, state, access, symbol, lookups) : new Map();
+  }
+  const receiver = receiverClass(access?.obj.inferredType);
+  return receiver ? instanceSubstitution(classSymbolForResolvedType(index, state, receiver, lookups), receiver) : new Map();
+}
+
+function calleeNameRange(call: CallExprNode): VelaRange {
+  return call.callee.segmentRanges.at(-1) ?? call.callee.range;
+}
+
+/** The types a called function's signature has at the call: its type arguments, or its receiver's for a method. */
+function callSubstitution(index: WorkspaceIndex, state: FileState, call: CallExprNode | MethodCallExprNode, symbol: VelaSymbol, lookups: RequestLookups): Map<string, VelaType> {
+  if (call.kind === "MethodCallExpr") {
+    const receiver = receiverClass(call.obj.inferredType);
+    return receiver ? instanceSubstitution(classSymbolForResolvedType(index, state, receiver, lookups), receiver) : new Map();
+  }
+  const substitution = new Map<string, VelaType>();
+  genericParamsOf(symbol).forEach((param, position) => {
+    const argument = call.inferredTypeArgs?.[position];
+    if (argument && symbol.key !== undefined) {
+      substitution.set(`${symbol.key}.${param.name}`, argument);
+    }
+  });
+  return substitution;
+}
+
+/** The type parameters of a generic function, class or primitive. */
+function genericParamsOf(symbol: VelaSymbol): GenericParamNode[] {
+  const decl = symbol.decl;
+  return decl?.kind === "FunctionDecl" || decl?.kind === "ClassDecl" || decl?.kind === "PrimitiveDecl" ? decl.genericParams : [];
+}
+
+/** `<U16>` after a generic function's name, its type arguments where the substitution knows them. */
+function typeArgumentsText(symbol: VelaSymbol, substitution: Map<string, VelaType>): string {
+  const params = genericParamsOf(symbol);
+  if (params.length === 0) {
+    return "";
+  }
+  return `<${params.map((param) => {
+    const argument = substitution.get(`${symbol.key}.${param.name}`);
+    return argument ? typeToString(argument) : param.name;
+  }).join(", ")}>`;
 }
 
 function isSymbolHoverToken(token: Token): boolean {
@@ -2490,18 +2529,6 @@ function expressionTypeAtOffset(state: FileState, offset: number): { range: Vela
   return state.analysis.expressionTypes
     .filter((item) => item.range.uri === state.uri && containsOffset(item.range, offset))
     .sort((left, right) => (left.range.end.offset - left.range.start.offset) - (right.range.end.offset - right.range.start.offset))[0];
-}
-
-function builtinMarkdown(name: string): string {
-  const docs: Record<string, string> = {
-    Malloc: "Allocates a byte count and returns `Ptr<U0>`.",
-    Free: "Frees a pointer. Class pointers call `OnFree` where applicable. `Free(null)` is valid.",
-    Init: "Allocates a class object and calls its `OnAlloc` with named arguments in parameter order.",
-    SizeOf: "Returns the static byte size of a Vela type as `U16`.",
-    Cast: "Performs explicit integer/pointer casts; casts to or from `F16` are rejected by the backend.",
-    Print: "Emits the current one-argument runtime print syscall.",
-  };
-  return docs[name] ?? name;
 }
 
 function asmHoverForToken(state: FileState, token: Token): string | undefined {
@@ -2549,7 +2576,10 @@ function lspSymbolKind(kind: string): SymbolKind {
     case "field":
       return SymbolKind.Field;
     case "alias":
+    case "typeParam":
       return SymbolKind.TypeParameter;
+    case "primitive":
+      return SymbolKind.Struct;
     case "param":
       return SymbolKind.Variable;
     default:
@@ -2658,7 +2688,7 @@ interface TokenClassContext {
   asmRegisterBindingTokens: Set<Token>;
   asmBodyByToken: Map<Token, { body: AsmBody; position: number }>;
   tagNameTokens: Set<Token>;
-  initArgumentTokens: Set<Token>;
+  namedArgumentTokens: Set<Token>;
 }
 
 function tokenClassContext(state: FileState): TokenClassContext {
@@ -2695,7 +2725,7 @@ function tokenClassContext(state: FileState): TokenClassContext {
   const asmRegisterBindingTokens = new Set<Token>();
   const asmBodyByToken = new Map<Token, { body: AsmBody; position: number }>();
   const tagNameTokens = new Set<Token>();
-  const initArgumentTokens = new Set<Token>();
+  const namedArgumentTokens = new Set<Token>();
   const markTags = (ranges: VelaRange[]) => {
     for (const range of ranges) {
       for (const token of tokensStartingIn(range)) {
@@ -2722,17 +2752,15 @@ function tokenClassContext(state: FileState): TokenClassContext {
       for (const token of tokensStartingIn(binding.registerRange)) {
         if (ASM_REGISTER_NAMES.includes(token.value as (typeof ASM_REGISTER_NAMES)[number])) asmRegisterBindingTokens.add(token);
       }
-    } else if (node.kind === "InitExpr") {
-      for (const arg of (node as InitExprNode).kwargs) {
-        tokensStartingIn(arg.nameRange).forEach((token) => initArgumentTokens.add(token));
-      }
+    } else if (node.kind === "Argument" && (node as ArgumentNode).nameRange) {
+      tokensStartingIn((node as ArgumentNode).nameRange!).forEach((token) => namedArgumentTokens.add(token));
     } else if (node.kind === "AsmBlock") {
       const body = asmBodyFor(tokens, node as AsmBlockNode);
       if (!body) continue;
       body.tokens.forEach((token, position) => asmBodyByToken.set(token, { body, position }));
     }
   }
-  return { state, symbolByToken, importPathTokens, asmRegisterBindingTokens, asmBodyByToken, tagNameTokens, initArgumentTokens };
+  return { state, symbolByToken, importPathTokens, asmRegisterBindingTokens, asmBodyByToken, tagNameTokens, namedArgumentTokens };
 }
 
 function asmBodyFor(tokens: Token[], block: AsmBlockNode): AsmBody | undefined {
@@ -2780,12 +2808,6 @@ function isKnownTagName(value: string): boolean {
  * Comments, literals, keywords, operators, `null` and `self` keep the grammar's finer scopes.
  */
 function semanticTypeForToken(ctx: TokenClassContext, token: Token): SemanticTokenTypes | undefined {
-  if (token.kind.toString().startsWith("TY_")) {
-    return SemanticTokenTypes.type;
-  }
-  if (token.kind.toString().startsWith("BI_")) {
-    return SemanticTokenTypes.macro;
-  }
   if (token.kind !== TokenKind.Identifier) {
     return undefined;
   }
@@ -2812,14 +2834,15 @@ function semanticTypeForToken(ctx: TokenClassContext, token: Token): SemanticTok
     return undefined;
   }
   if (symbol?.kind === "module" || symbol?.kind === "folder") return SemanticTokenTypes.namespace;
-  if (symbol?.kind === "alias") return SemanticTokenTypes.type;
+  if (symbol?.kind === "alias" || symbol?.kind === "primitive") return SemanticTokenTypes.type;
+  if (symbol?.kind === "typeParam") return SemanticTokenTypes.typeParameter;
   if (symbol?.kind === "class") return SemanticTokenTypes.class;
   if (symbol?.kind === "type") return SemanticTokenTypes.interface;
   if (symbol?.kind === "function") return SemanticTokenTypes.function;
   if (symbol?.kind === "method") return SemanticTokenTypes.method;
   if (symbol?.kind === "field") return SemanticTokenTypes.property;
   if (symbol?.kind === "param") return SemanticTokenTypes.parameter;
-  if (!symbol && ctx.initArgumentTokens.has(token)) return SemanticTokenTypes.parameter;
+  if (!symbol && ctx.namedArgumentTokens.has(token)) return SemanticTokenTypes.parameter;
   return SemanticTokenTypes.variable;
 }
 
@@ -2835,13 +2858,9 @@ function semanticModifiersForToken(ctx: TokenClassContext, token: Token): number
       mask |= 1 << semanticTokenModifiers.indexOf(SemanticTokenModifiers.defaultLibrary);
       mask |= 1 << semanticTokenModifiers.indexOf(SemanticTokenModifiers.readonly);
     }
-    if (symbol.staticObject) mask |= 1 << semanticTokenModifiers.indexOf(SemanticTokenModifiers.readonly);
     if (["function", "global"].includes(symbol.kind)) {
       mask |= 1 << semanticTokenModifiers.indexOf(SemanticTokenModifiers.static);
     }
-  }
-  if (token.kind.toString().startsWith("BI_")) {
-    mask |= 1 << semanticTokenModifiers.indexOf(SemanticTokenModifiers.readonly);
   }
   if (ctx.importPathTokens.get(token)) {
     mask |= 1 << semanticTokenModifiers.indexOf(SemanticTokenModifiers.defaultLibrary);
@@ -2945,6 +2964,7 @@ function formatTokens(
   tokens: Token[],
   preservedRanges: VelaRange[] = [],
   prefixOperators = new Set<number>(),
+  genericAngles = new Set<number>(),
   initialIndent = 0,
   indentUnit = "    ",
   imports: ImportDeclNode[] = [],
@@ -3099,10 +3119,15 @@ function formatTokens(
     if (token.kind === TokenKind.TagClose) {
       trimRight();
       write(token.lexeme);
+      const next = filteredTokens[index + 1];
+      // A declaration's tags written on the line above it stay there.
+      if (parenDepth === 0 && next && next.range.start.line > token.range.end.line) {
+        newline();
+      }
       previous = token;
       continue;
     }
-    if (token.kind === TokenKind.Lt && previous && isGenericAngleStart(previous)) {
+    if (token.kind === TokenKind.Lt && genericAngles.has(token.range.start.offset)) {
       trimRight();
       write("<");
       angleDepth += 1;
@@ -3190,8 +3215,32 @@ function sourceGapHasBlankLine(text: string, startOffset: number, endOffset: num
   return (gap.match(/\r\n|\r|\n/gu)?.length ?? 0) >= 2;
 }
 
-function isGenericAngleStart(token: Token): boolean {
-  return token.kind === TokenKind.TyPtr || token.kind === TokenKind.BiInit || token.kind === TokenKind.BiCast;
+/** Offsets of the `<` opening each type-argument and type-parameter list: `Array<P>`, `Init<P>(`, `class Box<T>`. */
+function genericAngleOffsets(nodes: BaseNode[], tokens: Token[]): Set<number> {
+  const offsets = new Set<number>();
+  const angleAfter = (offset: number) => {
+    const token = tokens[tokenIndexAtOrAfter(tokens, offset)];
+    if (token?.kind === TokenKind.Lt) {
+      offsets.add(token.range.start.offset);
+    }
+  };
+  for (const node of nodes) {
+    if (node.kind === "NamedType" && (node as NamedTypeNode).args.length > 0) {
+      angleAfter((node as NamedTypeNode).nameRange.end.offset);
+    } else if (node.kind === "CallExpr" && (node as CallExprNode).typeArgs.length > 0) {
+      angleAfter((node as CallExprNode).callee.nameRange.end.offset);
+    } else if (node.kind === "IdentifierExpr") {
+      const identifier = node as IdentifierExprNode;
+      for (const segment of identifier.segmentArgs.keys()) {
+        const range = identifier.segmentRanges[segment];
+        if (range) angleAfter(range.end.offset);
+      }
+    } else if ((node.kind === "ClassDecl" || node.kind === "FunctionDecl" || node.kind === "PrimitiveDecl")
+      && (node as ClassDeclNode | FunctionDeclNode | PrimitiveDeclNode).genericParams.length > 0) {
+      angleAfter((node as ClassDeclNode | FunctionDeclNode | PrimitiveDeclNode).nameRange.end.offset);
+    }
+  }
+  return offsets;
 }
 
 function organizeImportsAction(state: FileState): CodeAction | undefined {
@@ -3353,35 +3402,34 @@ function sameStringArray(left: string[], right: string[]): boolean {
  * One action per import leaf whose name the module's code never uses: an element or module it
  * names, or with `*`, any element of the module or module of the folder it covers.
  */
-function unusedImportActions(index: WorkspaceIndex, state: FileState): CodeAction[] {
+const IMPORT_WARNING_TITLES: Record<string, string> = {
+  "vela.import.unused": "unused",
+  "vela.import.duplicate": "duplicate",
+  "vela.import.redundant": "redundant",
+};
+
+/** Removal of each import item the analysis warns about, by the location its warning names. */
+function unusedImportActions(state: FileState): CodeAction[] {
   const actions: CodeAction[] = [];
-  for (const module of fileModules(state)) {
-    const inImport = (offset: number) => module.imports.some((imp) => containsOffset(imp.range, offset));
-    const used = state.analysis.references
-      .filter((ref) => ref.uri === state.uri && containsOffset(module.range, ref.range.start.offset) && !inImport(ref.range.start.offset))
-      .flatMap((ref) => index.symbolById(ref.symbolId) ?? []);
-    const usedIds = new Set(used.map((symbol) => symbol.id));
-    for (const imp of module.imports) {
-      const shape = importShape(imp.tree);
-      for (const item of imp.items) {
-        const owner = item.pathRanges.at(-1);
-        const target = owner ? referencedSymbol(index, state, owner) : undefined;
-        if (!target) {
-          continue;
-        }
-        const isUsed = item.glob
-          ? used.some((symbol) => symbol.key === `${target.key}::${symbol.name}` && (target.kind === "folder") === (symbol.kind === "module"))
-          : usedIds.has(target.id);
-        if (isUsed) {
-          continue;
-        }
-        const kept = removeImportLeaves(shape, (leaf) => leaf.glob === item.glob && sameStringArray(leaf.path, item.path));
-        const title = item.glob
-          ? `Remove unused import ${kept ? `${item.path.join("::")}::*` : printImportTree(shape)}`
-          : `Remove unused import '${item.path.at(-1)}'`;
-        actions.push(CodeAction.create(title, { changes: { [state.uri]: [importReplaceEdit(state, imp, kept ? [kept] : [])] } }, CodeActionKind.SourceOrganizeImports));
+  const warnings = state.analysis.diagnostics.filter((diagnostic) => diagnostic.code in IMPORT_WARNING_TITLES && diagnostic.range.uri === state.uri);
+  for (const imp of fileImports(state)) {
+    const shape = importShape(imp.tree);
+    imp.items.forEach((item, position) => {
+      const location = item.glob ? item.tree.globRange ?? item.range : item.pathRanges.at(-1) ?? item.range;
+      const warning = warnings.find((candidate) => candidate.range.start.offset === location.start.offset);
+      if (!warning) {
+        return;
       }
-    }
+      let leaf = -1;
+      const kept = removeImportLeaves(shape, () => ++leaf === position);
+      const what = IMPORT_WARNING_TITLES[warning.code]!;
+      const title = item.glob
+        ? `Remove ${what} import ${kept ? `${item.path.join("::")}::*` : printImportTree(shape)}`
+        : `Remove ${what} import '${item.path.at(-1)}'`;
+      const action = CodeAction.create(title, { changes: { [state.uri]: [importReplaceEdit(state, imp, kept ? [kept] : [])] } }, CodeActionKind.SourceOrganizeImports);
+      action.diagnostics = [toLspDiagnostic(warning)];
+      actions.push(action);
+    });
   }
   return actions;
 }
@@ -3528,7 +3576,7 @@ function renameConflictingDeclarationAction(index: WorkspaceIndex, state: FileSt
   const oldName = textForRange(state.text, diagnostic.range).trim();
   const base = suggestedDeclarationName(oldName);
   const symbol = index.findSymbolAt(state.uri, diagnostic.range.start);
-  if (!symbol || symbol.generated || symbol.defaultLibrary || symbol.kind === "builtin") {
+  if (!symbol || symbol.generated || symbol.defaultLibrary) {
     return renameConflictingRangeAction(state, diagnostic, oldName, base);
   }
   if (symbol.kind === "module" && symbol.name !== oldName) {
@@ -3611,73 +3659,44 @@ function missingImportActions(index: WorkspaceIndex, state: FileState, name: str
   });
 }
 
-function removePrintFormatAction(state: FileState, diagnostic: Diagnostic): CodeAction | undefined {
-  const offset = lspPositionToOffset(state.text, diagnostic.range.start);
-  const print = allNodes(state.parse.program)
-    .filter((node): node is PrintStmtNode => node.kind === "PrintStmt")
-    .find((node) => !!node.fmt && containsOffset(node.fmt.range, offset));
-  if (!print?.fmt) {
-    return undefined;
-  }
-  const comma = state.parse.allTokens
-    .filter((token) => token.kind === TokenKind.Comma && token.range.start.offset >= print.value.range.end.offset && token.range.start.offset < print.fmt!.range.start.offset)
-    .at(-1);
-  const range = comma ? rangeBetween(state.text, state.uri, comma.range.start.offset, print.fmt.range.end.offset) : print.fmt.range;
-  const action = CodeAction.create("Remove unsupported Print format argument", { changes: { [state.uri]: [TextEdit.replace(lspRange(range), "")] } }, CodeActionKind.QuickFix);
-  action.diagnostics = [diagnostic];
-  return action;
-}
-
-function fixInitArgumentActions(index: WorkspaceIndex, state: FileState, diagnostic: Diagnostic, lookups: RequestLookups): CodeAction[] {
-  return [
-    fixInitArgumentNameAction(state, diagnostic),
-    reorderInitArgumentsAction(index, state, diagnostic, lookups),
-  ].filter((action): action is CodeAction => !!action);
-}
-
-function fixInitArgumentNameAction(state: FileState, diagnostic: Diagnostic): CodeAction | undefined {
-  const expected = /expected '([^']+)'/.exec(diagnosticMessage(diagnostic.message))?.[1];
+/** An argument name the callee lacks, renamed to the parameter the error suggests. */
+function fixArgumentNameAction(state: FileState, diagnostic: Diagnostic): CodeAction | undefined {
+  const expected = /did you mean '([^']+)'\?/.exec(diagnosticMessage(diagnostic.message))?.[1];
   if (!expected) {
     return undefined;
   }
-  const action = CodeAction.create(`Rename Init argument to '${expected}'`, { changes: { [state.uri]: [TextEdit.replace(diagnostic.range, expected)] } }, CodeActionKind.QuickFix);
+  const action = CodeAction.create(`Rename argument to '${expected}'`, { changes: { [state.uri]: [TextEdit.replace(diagnostic.range, expected)] } }, CodeActionKind.QuickFix);
   action.diagnostics = [diagnostic];
   return action;
 }
 
-function reorderInitArgumentsAction(index: WorkspaceIndex, state: FileState, diagnostic: Diagnostic, lookups: RequestLookups): CodeAction | undefined {
+/** A positional argument after a named one: the positional ones first, then the named ones in parameter order. */
+function reorderArgumentsAction(index: WorkspaceIndex, state: FileState, diagnostic: Diagnostic, lookups: RequestLookups): CodeAction | undefined {
   const offset = lspPositionToOffset(state.text, diagnostic.range.start);
-  const init = innermostNodeAt<InitExprNode>(state.parse.program, offset, "InitExpr");
-  if (!init || init.kwargs.length < 2) {
+  const call = callableNodes(state.parse.program)
+    .filter((node) => node.args.some((arg) => containsOffset(arg.value.range, offset)))
+    .sort((left, right) => rangeLength(left.range) - rangeLength(right.range))[0];
+  const params = call ? callParameters(index, state, call, lookups) : undefined;
+  if (!call || !params) {
     return undefined;
   }
-  const expectedNames = visibleOnAllocSymbolForInit(index, state, init, lookups)?.params?.map((param) => param.name) ?? [];
-  if (expectedNames.length !== init.kwargs.length) {
+  const order = (arg: ArgumentNode) => arg.name === undefined ? -1 : params.findIndex((param) => param.name === arg.name);
+  if (call.args.some((arg) => arg.name !== undefined && order(arg) < 0)) {
     return undefined;
   }
-  const actualNames = init.kwargs.map((arg) => arg.name);
-  if (new Set(actualNames).size !== actualNames.length || new Set(expectedNames).size !== expectedNames.length) {
-    return undefined;
-  }
-  if (!sameStringSet(actualNames, expectedNames) || sameStringArray(actualNames, expectedNames)) {
-    return undefined;
-  }
-  const segments = new Map<string, string>();
-  for (const arg of init.kwargs) {
-    const segment = state.text.slice(arg.nameRange.start.offset, arg.value.range.end.offset);
-    if (segment.includes("\n") || segment.includes("\r")) {
+  const texts = new Map<ArgumentNode, string>();
+  for (const arg of call.args) {
+    const text = state.text.slice((arg.nameRange ?? arg.value.range).start.offset, arg.value.range.end.offset);
+    if (/[\r\n]/u.test(text)) {
       return undefined;
     }
-    segments.set(arg.name, segment);
+    texts.set(arg, text);
   }
-  if (expectedNames.some((name) => !segments.has(name))) {
-    return undefined;
-  }
-  const replacement = expectedNames.map((name) => segments.get(name)).join(", ");
-  const first = init.kwargs[0]!;
-  const last = init.kwargs[init.kwargs.length - 1]!;
-  const range = rangeBetween(state.text, state.uri, first.nameRange.start.offset, last.value.range.end.offset);
-  const action = CodeAction.create(`Reorder Init<${init.className}> arguments to match OnAlloc`, { changes: { [state.uri]: [TextEdit.replace(lspRange(range), replacement)] } }, CodeActionKind.QuickFix);
+  const sorted = [...call.args.filter((arg) => arg.name === undefined), ...call.args.filter((arg) => arg.name !== undefined).sort((left, right) => order(left) - order(right))];
+  const first = call.args[0]!;
+  const last = call.args.at(-1)!;
+  const range = rangeBetween(state.text, state.uri, (first.nameRange ?? first.value.range).start.offset, last.value.range.end.offset);
+  const action = CodeAction.create("Reorder arguments: positional ones first", { changes: { [state.uri]: [TextEdit.replace(lspRange(range), sorted.map((arg) => texts.get(arg)).join(", "))] } }, CodeActionKind.QuickFix);
   action.diagnostics = [diagnostic];
   return action;
 }
@@ -3685,16 +3704,117 @@ function reorderInitArgumentsAction(index: WorkspaceIndex, state: FileState, dia
 function missingReturnActions(state: FileState, diagnostic: Diagnostic): CodeAction[] {
   const offset = lspPositionToOffset(state.text, diagnostic.range.start);
   const fn = functionAtOffset(state, offset);
-  if (!fn || fn.isSkeleton || typeExprText(fn.returnType) === "U0") {
+  if (!fn || fn.isSkeleton || !fn.returnType || typeExprText(fn.returnType) === "U0") {
     return [];
   }
+  const returnType = fn.returnType;
   const returnEdit = TextEdit.insert(functionBodyInsertPosition(state, fn), missingReturnText(state, fn));
   const addReturn = CodeAction.create("Add missing return statement", { changes: { [state.uri]: [returnEdit] } }, CodeActionKind.QuickFix);
   addReturn.diagnostics = [diagnostic];
 
-  const changeReturn = CodeAction.create("Change return type to U0", { changes: { [state.uri]: [TextEdit.replace(lspRange(fn.returnType.range), "U0")] } }, CodeActionKind.QuickFix);
+  const changeReturn = CodeAction.create("Change return type to U0", { changes: { [state.uri]: [TextEdit.replace(lspRange(returnType.range), "U0")] } }, CodeActionKind.QuickFix);
   changeReturn.diagnostics = [diagnostic];
   return [addReturn, changeReturn];
+}
+
+/**
+ * The fixes of the by-value object model (PROMPT 3.10), each rewriting to the form the error names:
+ * `&t` to `t.Pointer()`, `*p` to `p[0]`, `SizeOf(P)` to `SizeOf<P>()`, a `Free` of an object in a
+ * variable removed, and an object initialised from another type through `Ref` or `Init<Ptr<P>>`.
+ */
+function objectModelActions(index: WorkspaceIndex, state: FileState, diagnostic: Diagnostic, lookups: RequestLookups): CodeAction[] {
+  const start = lspPositionToOffset(state.text, diagnostic.range.start);
+  const end = lspPositionToOffset(state.text, diagnostic.range.end);
+  const at = (range: VelaRange) => range.start.offset === start && range.end.offset === end;
+  const textOf = (range: VelaRange) => state.text.slice(range.start.offset, range.end.offset);
+  const fix = (title: string, edits: TextEdit[]) => {
+    const action = CodeAction.create(title, { changes: { [state.uri]: edits } }, CodeActionKind.QuickFix);
+    action.diagnostics = [diagnostic];
+    return [action];
+  };
+  const nodes = () => allNodes(state.parse.program);
+  switch (diagnostic.code) {
+    case "vela.sem.addressOfObject":
+    case "vela.sem.derefObject": {
+      const pointer = nodes().find((node): node is AddressOfExprNode | DerefExprNode => (node.kind === "AddressOfExpr" || node.kind === "DerefExpr") && at(node.range));
+      if (!pointer) {
+        return [];
+      }
+      const operand = postfixOperandText(pointer.operand, textOf(pointer.operand.range));
+      const replacement = pointer.kind === "AddressOfExpr" ? `${operand}.Pointer()` : `${operand}[0]`;
+      return fix(`Use ${replacement}`, [TextEdit.replace(diagnostic.range, replacement)]);
+    }
+    case "vela.sem.sizeOfArguments": {
+      const call = nodes().find((node): node is CallExprNode => node.kind === "CallExpr" && at(node.range));
+      const [argument] = call?.args ?? [];
+      if (!call || call.args.length !== 1 || call.typeArgs.length > 0 || argument!.name !== undefined) {
+        return [];
+      }
+      const replacement = `${textOf(call.callee.range)}<${textOf(argument!.value.range)}>()`;
+      return fix(`Use ${replacement}`, [TextEdit.replace(diagnostic.range, replacement)]);
+    }
+    case "vela.sem.freeObject": {
+      // The error is on the argument; the statement `Free(t);` goes, as the object needs no Free.
+      const statement = nodes().find((node): node is ExprStmtNode => {
+        const expr = node.kind === "ExprStmt" ? (node as ExprStmtNode).expr : undefined;
+        return expr?.kind === "CallExpr" && (expr as CallExprNode).args.length === 1 && at((expr as CallExprNode).args[0]!.value.range);
+      });
+      if (!statement) {
+        return [];
+      }
+      return fix(`Remove: ${textOf((statement.expr as CallExprNode).args[0]!.value.range)} is destroyed at the end of its scope`,
+        [TextEdit.del(statementRemovalRange(state.text, statement.range))]);
+    }
+    case "vela.sem.incompatibleInitializer": {
+      const decl = nodes().find((node): node is VarDeclNode => node.kind === "VarDecl" && (node as VarDeclNode).initializer !== undefined
+        && at((node as VarDeclNode).initializer!.range));
+      const initializer = decl?.initializer;
+      if (!decl || !initializer) {
+        return [];
+      }
+      const declared = textOf(decl.typeExpr.range);
+      // The compiler's text, without the hint the editor appends on the next line.
+      const message = diagnosticMessage(diagnostic.message).split("\n")[0]!;
+      if (message.includes("objects are copied only between the same class")) {
+        const reference = `${postfixOperandText(initializer, textOf(initializer.range))}.Reference()`;
+        return fix(`Use Ref<${declared}> and ${reference}`, [
+          TextEdit.replace(lspRange(decl.typeExpr.range), `Ref<${declared}>`),
+          TextEdit.replace(diagnostic.range, reference),
+        ]);
+      }
+      // `Ptr<P> q = Init<P>(...)`: the object by value, or the object on the heap.
+      const [built] = initializer.kind === "CallExpr" ? initializer.typeArgs : [];
+      const object = initializer.inferredType ? typeToString(initializer.inferredType) : undefined;
+      if (!built || initializer.kind !== "CallExpr" || calledSymbol(index, state, initializer, lookups)?.key !== INIT_KEY
+        || message !== `cannot initialise Ptr<${object}> from ${object}`) {
+        return [];
+      }
+      const written = textOf(built.range);
+      return [
+        ...fix(`Change type to ${written}`, [TextEdit.replace(lspRange(decl.typeExpr.range), written)]),
+        ...fix(`Allocate on the heap with Init<Ptr<${written}>>`, [TextEdit.replace(lspRange(built.range), `Ptr<${written}>`)]),
+      ];
+    }
+    default:
+      return [];
+  }
+}
+
+/** An expression as the receiver of `.` or `[...]`: parenthesized unless it already binds that tightly. */
+function postfixOperandText(expr: ExprNode, text: string): string {
+  const tight = ["IdentifierExpr", "FieldAccessExpr", "MethodCallExpr", "CallExpr", "IndexExpr"].includes(expr.kind);
+  return tight ? text : `(${text})`;
+}
+
+/** A statement's range to delete: with its whole line when nothing else is written on it. */
+function statementRemovalRange(text: string, range: VelaRange): Range {
+  const lineStart = text.lastIndexOf("\n", range.start.offset - 1) + 1;
+  const newline = text.indexOf("\n", range.end.offset);
+  const lineEnd = newline < 0 ? text.length : newline;
+  const alone = text.slice(lineStart, range.start.offset).trim() === "" && text.slice(range.end.offset, lineEnd).trim() === "";
+  const from = alone ? lineStart : range.start.offset;
+  const to = alone ? Math.min(text.length, lineEnd + 1) : range.end.offset + (/^[ \t]*/u.exec(text.slice(range.end.offset))?.[0].length ?? 0);
+  return { start: lspPosition(offsetToVelaPosition(text, from)), end: lspPosition(offsetToVelaPosition(text, to)) };
 }
 
 function castExpressionAction(state: FileState, diagnostic: Diagnostic): CodeAction | undefined {
@@ -3711,7 +3831,7 @@ function castExpressionAction(state: FileState, diagnostic: Diagnostic): CodeAct
 
 function integerConditionAction(state: FileState, diagnostic: Diagnostic): CodeAction | undefined {
   const message = diagnosticMessage(diagnostic.message);
-  if (!/condition must be Bool/.test(message) || !/got [IU](8|16)\b/.test(message)) {
+  if (!/condition must be B8/.test(message) || !/got [IU](8|16)\b/.test(message)) {
     return undefined;
   }
   const text = textForRange(state.text, diagnostic.range).trim();
@@ -3723,40 +3843,9 @@ function integerConditionAction(state: FileState, diagnostic: Diagnostic): CodeA
   return action;
 }
 
+/** The T of a `Cast<T>(...)` that converts the mismatched value, which the analysis records. */
 function castTargetFromDiagnostic(diagnostic: Diagnostic): string | undefined {
-  const message = diagnosticMessage(diagnostic.message).split(/\r?\n/)[0] ?? "";
-  const code = String(diagnostic.code ?? "");
-  let match: RegExpMatchArray | null = null;
-  if (code === "vela.sem.incompatibleAssignment") {
-    match = message.match(/^cannot assign (.+) to (.+)$/);
-    return castTargetIfSupported(match?.[2], match?.[1]);
-  }
-  if (code === "vela.sem.incompatibleInitializer") {
-    match = message.match(/^cannot initialise (.+) from (.+)$/);
-    return castTargetIfSupported(match?.[1], match?.[2]);
-  }
-  if (code === "vela.sem.argumentType") {
-    match = message.match(/^argument \d+ of .+ expects (.+), got (.+)$/);
-    return castTargetIfSupported(match?.[1], match?.[2]);
-  }
-  if (code === "vela.sem.incompatibleReturn") {
-    match = message.match(/^function '.+' returns (.+), got (.+)$/);
-    return castTargetIfSupported(match?.[1], match?.[2]);
-  }
-  return undefined;
-}
-
-function castTargetIfSupported(target: string | undefined, source: string | undefined): string | undefined {
-  const cleanTarget = target?.trim();
-  const cleanSource = source?.trim();
-  if (!cleanTarget || !cleanSource || cleanTarget === cleanSource) {
-    return undefined;
-  }
-  if (cleanTarget === "Bool" || cleanSource === "Bool"
-    || cleanSource.endsWith(" class value") || cleanTarget === "F16" || cleanSource === "F16") {
-    return undefined;
-  }
-  return cleanTarget;
+  return (diagnostic.data as DiagnosticData | undefined)?.castTarget;
 }
 
 function wrapWithCastAction(state: FileState, diagnostic: Diagnostic, target: string, title: string): CodeAction | undefined {
@@ -3769,18 +3858,17 @@ function wrapWithCastAction(state: FileState, diagnostic: Diagnostic, target: st
   return action;
 }
 
+/** A member of a primitive value: the receiver boxed into the class the error names, imported if needed. */
 function boxedPrimitiveMethodAction(index: WorkspaceIndex, state: FileState, diagnostic: Diagnostic, lookups: RequestLookups): CodeAction | undefined {
   if (diagnostic.code !== "vela.sem.primitiveMethod") {
     return undefined;
   }
-  const boxed = /boxed type '([^']+)'/.exec(diagnosticMessage(diagnostic.message))?.[1];
-  if (!boxed) {
-    return undefined;
-  }
-  const boxedClass = defaultLibraryClassSymbol(index, boxed);
+  const boxKey = /; use ([\w:]+)/u.exec(diagnosticMessage(diagnostic.message))?.[1];
+  const boxedClass = boxKey ? symbolForTypeKey(index, boxKey) : undefined;
   if (!boxedClass) {
     return undefined;
   }
+  const boxed = boxedClass.name;
   const offset = lspPositionToOffset(state.text, diagnostic.range.start);
   const methodCall = allNodes(state.parse.program)
     .filter((node): node is MethodCallExprNode => node.kind === "MethodCallExpr")
@@ -3789,8 +3877,7 @@ function boxedPrimitiveMethodAction(index: WorkspaceIndex, state: FileState, dia
   if (!methodCall || !methodSymbolsForClassSymbol(index, boxedClass, lookups).some((method) => method.name === methodCall.method)) {
     return undefined;
   }
-  const onAlloc = directLifecycleSymbolForClassSymbol(index, boxedClass, "OnAlloc");
-  const firstParam = onAlloc?.params?.[0]?.name;
+  const firstParam = effectiveOnAllocSymbol(index, boxedClass, lookups)?.params?.[0]?.name;
   if (!firstParam) {
     return undefined;
   }
@@ -3800,7 +3887,7 @@ function boxedPrimitiveMethodAction(index: WorkspaceIndex, state: FileState, dia
   }
   const edits = [TextEdit.replace(lspRange(methodCall.obj.range), `Init<${boxed}>(${firstParam}: ${receiver})`)];
   const modulePath = boxedClass.moduleName?.split("::");
-  const reachable = visibleTopLevelSymbolByName(index, state, offset, boxed, new Set(["class"]))?.id === boxedClass.id;
+  const reachable = visibleTopLevelSymbolByName(state, offset, boxed, new Set(["class"]))?.id === boxedClass.id;
   const importEdit = modulePath && !reachable ? importPathEdit(state, moduleForRange(state, diagnostic.range), [...modulePath, boxed]) : undefined;
   if (importEdit) {
     edits.unshift(importEdit);
@@ -3808,10 +3895,6 @@ function boxedPrimitiveMethodAction(index: WorkspaceIndex, state: FileState, dia
   const action = CodeAction.create(`Box primitive receiver as ${boxed}`, { changes: { [state.uri]: edits } }, CodeActionKind.QuickFix);
   action.diagnostics = [diagnostic];
   return action;
-}
-
-function defaultLibraryClassSymbol(index: WorkspaceIndex, className: string): VelaSymbol | undefined {
-  return index.allSymbols().find((symbol) => symbol.kind === "class" && symbol.defaultLibrary && symbol.name === className);
 }
 
 function functionAtOffset(state: FileState, offset: number): FunctionDeclNode | undefined {
@@ -3876,7 +3959,7 @@ function skeletonStubText(state: FileState, cls: ClassDeclNode, skeleton: Functi
   const bodyIndent = `${memberIndent}    `;
   const params = skeleton.params.map((param) => `${typeExprText(param.typeExpr)} ${param.name}`).join(", ");
   return [
-    `${memberIndent}${typeExprText(skeleton.returnType)} ${skeleton.name}(${params}) {`,
+    `${memberIndent}${returnTypeText(skeleton.returnType)} ${skeleton.name}(${params}) {`,
     `${bodyIndent}${defaultReturnStatement(skeleton.returnType, state.analysis.symbols.find((symbol) => symbol.decl === skeleton)?.type)}`,
     `${memberIndent}}`,
     "",
@@ -3885,7 +3968,7 @@ function skeletonStubText(state: FileState, cls: ClassDeclNode, skeleton: Functi
 
 function methodSignatureFromDecl(method: FunctionDeclNode): string {
   const params = method.params.map((param) => `${typeExprText(param.typeExpr)} ${param.name}`).join(", ");
-  return `${typeExprText(method.returnType)} ${method.name}(${params})`;
+  return `${returnTypeText(method.returnType)} ${method.name}(${params})`;
 }
 
 function methodSnippetFromDecl(method: FunctionDeclNode, effectiveType?: VelaType): string {
@@ -3914,18 +3997,13 @@ function methodStubTextFromSymbol(state: FileState, cls: ClassDeclNode, method: 
   ].join("\n");
 }
 
-function typeExprText(typeExpr: TypeExprNode): string {
-  if (typeExpr.kind === "NamedType") {
-    return typeExpr.name;
-  }
-  if (typeExpr.kind === "PtrType") {
-    return `Ptr<${typeExprText(typeExpr.inner)}>`;
-  }
-  return "I16";
+/** A return type as written; a function that writes none returns U0. */
+function returnTypeText(typeExpr: TypeExprNode | undefined): string {
+  return typeExpr ? typeExprText(typeExpr) : "U0";
 }
 
-function defaultReturnStatement(typeExpr: TypeExprNode, effectiveType?: VelaType): string {
-  return effectiveType ? defaultReturnStatementForType(effectiveType) : defaultReturnStatementForTypeText(typeExprText(typeExpr));
+function defaultReturnStatement(typeExpr: TypeExprNode | undefined, effectiveType?: VelaType): string {
+  return effectiveType ? defaultReturnStatementForType(effectiveType) : defaultReturnStatementForTypeText(returnTypeText(typeExpr));
 }
 
 /** Decided by the type, not its spelling: a class name or an alias of one is a reference too. */
@@ -3960,7 +4038,7 @@ function missingFunctionParams(state: FileState, name: string, range: Range): st
   if (!call || call.callee.kind !== "IdentifierExpr" || call.callee.name !== name) {
     return "";
   }
-  return call.args.map((arg, index) => `${parameterTypeText(arg.inferredType)} arg${index + 1}`).join(", ");
+  return call.args.map((arg, index) => `${parameterTypeText(arg.value.inferredType)} ${arg.name ?? `arg${index + 1}`}`).join(", ");
 }
 
 function parameterTypeText(type: VelaType | undefined): string {
@@ -4018,18 +4096,9 @@ function extractQuotedName(message: string): string | undefined {
 
 function validIdentifier(name: string): boolean {
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)
-    && !KEYWORD_NAMES.includes(name as (typeof KEYWORD_NAMES)[number])
-    && !BUILTIN_NAMES.includes(name as (typeof BUILTIN_NAMES)[number])
-    && !PRIMITIVE_NAMES.includes(name as (typeof PRIMITIVE_NAMES)[number])
-    && !RESERVED_LITERAL_NAMES.includes(name as (typeof RESERVED_LITERAL_NAMES)[number]);
+    && !KEYWORD_NAMES.includes(name as (typeof KEYWORD_NAMES)[number]);
 }
 
-function validModuleName(name: string): boolean {
-  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)
-    && !KEYWORD_NAMES.includes(name as (typeof KEYWORD_NAMES)[number])
-    && !BUILTIN_NAMES.includes(name as (typeof BUILTIN_NAMES)[number])
-    && !PRIMITIVE_NAMES.includes(name as (typeof PRIMITIVE_NAMES)[number]);
-}
 
 function canRenameTo(index: WorkspaceIndex, symbol: VelaSymbol, newName: string, lookups: RequestLookups): boolean {
   if (symbol.name === newName) {
@@ -4468,6 +4537,18 @@ function canRenameLocalTo(index: WorkspaceIndex, symbol: VelaSymbol, newName: st
   if (!symbolScope) {
     return true;
   }
+  // From its declaration on, the new name shadows every outer declaration of that name the scope names bare.
+  const declaration = symbol.selectionRange.start.offset;
+  const shadowed = state.analysis.references.some((ref) => {
+    if (ref.name !== newName || ref.uri !== state.uri || ref.range.start.offset <= declaration || !containsOffset(symbolScope, ref.range.start.offset)) {
+      return false;
+    }
+    const target = index.symbolById(ref.symbolId);
+    return target !== undefined && target.kind !== "local" && target.kind !== "param" && !/(?:\.|::)\s*$/.test(state.text.slice(Math.max(0, ref.range.start.offset - 64), ref.range.start.offset));
+  });
+  if (shadowed) {
+    return false;
+  }
   for (const candidate of state.analysis.symbols) {
     if (candidate.id === symbol.id || (candidate.kind !== "local" && candidate.kind !== "param") || candidate.name !== newName) {
       continue;
@@ -4535,6 +4616,7 @@ function rangeFormattingEdit(
   requested: Range,
   preservedRanges: VelaRange[],
   prefixOperators: Set<number>,
+  genericAngles: Set<number>,
   indentUnit: string,
   imports: ImportDeclNode[],
 ): TextEdit | undefined {
@@ -4567,7 +4649,7 @@ function rangeFormattingEdit(
   const firstTokenLine = selectedTokens[0]!.range.start.line - 1;
   const hasLeadingBlankLine = firstTokenLine > startLine;
   const selectedImports = imports.filter((imp) => overlaps(imp.range));
-  let newText = normalizeEol(formatTokens(original, selectedTokens, [], prefixOperators, context.braceDepth, indentUnit, selectedImports), eol);
+  let newText = normalizeEol(formatTokens(original, selectedTokens, [], prefixOperators, genericAngles, context.braceDepth, indentUnit, selectedImports), eol);
   if (hasLeadingBlankLine) {
     newText = `${eol}${newText}`;
   }
@@ -4732,34 +4814,17 @@ function importTargetsAtOffset(index: WorkspaceIndex, state: FileState, offset: 
   return `Import targets:\n\n${targets.map((target) => `- \`${target.path}\``).join("\n")}`;
 }
 
-function builtinDefinitionLocation(name: string): Location | undefined {
-  const lines = builtinVirtualText().split("\n");
-  const line = lines.findIndex((item) => item.includes(name));
-  if (line < 0) {
-    return undefined;
-  }
-  const character = lines[line]!.indexOf(name);
-  return Location.create(BUILTIN_VIRTUAL_URI, Range.create(line, character, line, character + name.length));
-}
-
 function documentLinkTooltip(index: WorkspaceIndex, target: FileState): string {
   const path = index.importPathForUri(target.uri);
   return path ? `Open module ${path.join("::")}` : `Open ${target.path}`;
-}type CallableNode =
-  | CallExprNode
-  | MethodCallExprNode
-  | InitExprNode
-  | BaseInitNode
-  | MallocExprNode
-  | SizeOfExprNode
-  | CastExprNode
-  | FreeStmtNode
-  | PrintStmtNode;
+}
 
-function nearestCall(program: BaseNode, tokens: Token[], offset: number): { node: CallableNode; openParenOffset: number } | undefined {
+type CallableNode = CallExprNode | MethodCallExprNode | BaseInitNode;
+
+function nearestCall(program: BaseNode, offset: number): { node: CallableNode; openParenOffset: number } | undefined {
   return callableNodes(program)
     .filter((call) => containsOffset(call.range, offset))
-    .map((node) => ({ node, openParenOffset: openParenOffset(tokens, node) }))
+    .map((node) => ({ node, openParenOffset: node.argsRange.start.offset }))
     .filter((call) => call.openParenOffset <= offset)
     .sort((a, b) => (a.node.range.end.offset - a.node.range.start.offset) - (b.node.range.end.offset - b.node.range.start.offset))[0];
 }
@@ -4786,10 +4851,6 @@ function nearestSignatureDeclaration(program: BaseNode, tokens: Token[], offset:
 function declarationOpenParenOffset(tokens: Token[], node: FunctionDeclNode): number | undefined {
   const headerEnd = node.body[0]?.range.start.offset ?? node.range.end.offset;
   return firstTokenOfKind(tokens, TokenKind.LParen, node.nameRange.end.offset, headerEnd)?.range.start.offset;
-}
-
-function openParenOffset(tokens: Token[], node: BaseNode): number {
-  return firstTokenOfKind(tokens, TokenKind.LParen, node.range.start.offset, node.range.end.offset)?.range.start.offset ?? node.range.start.offset;
 }
 
 /** First token of `kind` whose start offset lies in [minStart, maxStart]. */
@@ -4832,46 +4893,42 @@ function calledSymbol(index: WorkspaceIndex, state: FileState, call: CallExprNod
 }
 
 function signatureForCall(index: WorkspaceIndex, state: FileState, call: CallableNode, lookups: RequestLookups) {
-  let symbol: VelaSymbol | undefined;
-  if (call.kind === "CallExpr" || call.kind === "MethodCallExpr") {
-    symbol = calledSymbol(index, state, call, lookups);
-  } else if (call.kind === "InitExpr" || call.kind === "BaseInit") {
-    const cls = visibleClassSymbolForInit(index, state, call);
-    if (!cls) {
-      return undefined;
-    }
-    const onAlloc = visibleOnAllocSymbolForInit(index, state, call, lookups);
-    const params = (onAlloc?.params ?? []).map((param) => ({
-      ...param,
-      detail: `${param.name}: ${sourceTypeToString(param.type, param.declaredType)}`,
-    }));
-    const args = params.map((param) => param.detail).join(", ");
-    return signatureFromParts(
-      call.kind === "InitExpr" ? `Ptr<${cls.name}> Init<${cls.name}>(${args})` : `: ${cls.name}(${args})`,
-      params,
-      onAlloc?.documentation,
-    );
-  } else if (call.kind === "MallocExpr") {
-    return builtinSignature("Ptr<U0> Malloc(integer-size)", [{ name: "size", detail: "integer-size" }], builtinMarkdown("Malloc"));
-  } else if (call.kind === "SizeOfExpr") {
-    return builtinSignature("U16 SizeOf(Type)", [{ name: "type", detail: "Type" }], builtinMarkdown("SizeOf"));
-  } else if (call.kind === "CastExpr") {
-    return builtinSignature("T Cast<T>(expr)", [{ name: "expr", detail: "expr" }], builtinMarkdown("Cast"));
-  } else if (call.kind === "FreeStmt") {
-    return builtinSignature("U0 Free(Ptr<T> value)", [{ name: "value", detail: "Ptr<T> value" }], builtinMarkdown("Free"));
-  } else if (call.kind === "PrintStmt") {
-    return builtinSignature("U0 Print(value)", [{ name: "value", detail: "value" }], builtinMarkdown("Print"));
-  }
-  if (!symbol) {
+  const target = callTarget(index, state, call, lookups);
+  if (!target) {
     return undefined;
   }
-  const params = (symbol.params ?? []).map((param) => ({
+  const params = target.params.map((param) => ({
     ...param,
-    detail: `${sourceTypeToString(param.type, param.declaredType)} ${param.name}`,
+    detail: param.detail ?? `${sourceTypeToString(param.type, "declaredType" in param ? param.declaredType as TypeExprNode | undefined : undefined)} ${param.name}`,
   }));
+  const args = params.map((param) => param.detail).join(", ");
+  if (target.cls) {
+    // The OnAlloc of an instance, `Init<Pair<I16, U8>>(`, takes the instance's types.
+    const instance = call.kind === "CallExpr" ? receiverClass(call.inferredTypeArgs?.[0]) : undefined;
+    const substitution = instance ? instanceSubstitution(target.cls, instance) : new Map<string, VelaType>();
+    const typed = instance && instance.args.length > 0
+      ? params.map((param) => ({ ...param, detail: param.type ? `${typeToString(substituteType(param.type, substitution))} ${param.name}` : param.detail }))
+      : params;
+    const typedArgs = typed.map((param) => param.detail).join(", ");
+    const written = state.text.slice(call.range.start.offset, call.argsRange.start.offset).trim();
+    const label = call.kind === "BaseInit" ? `: ${target.cls.name}(${typedArgs})` : `${call.inferredType ? `${typeToString(call.inferredType)} ` : ""}${written}(${typedArgs})`;
+    return signatureFromParts(label, typed, target.symbol?.documentation);
+  }
+  const symbol = target.symbol!;
   const owner = symbol.kind === "method" && symbol.className ? `${symbol.className}.` : "";
+  const substitution = call.kind === "BaseInit" ? new Map<string, VelaType>() : callSubstitution(index, state, call, symbol, lookups);
+  if (substitution.size > 0) {
+    // A generic call, or a member of an instance: the types the call has, as in `U0 Print<U16>(U16 value)`.
+    const shown = (type: VelaType | undefined) => type ? typeToString(substituteType(type, substitution)) : "?";
+    const typed = target.params.map((param) => ({ ...param, detail: `${shown(param.type)} ${param.name}` }));
+    return signatureFromParts(
+      `${shown(symbol.returnType ?? symbol.type)} ${owner}${symbol.name}${typeArgumentsText(symbol, substitution)}(${typed.map((param) => param.detail).join(", ")})`,
+      typed,
+      symbol.documentation,
+    );
+  }
   return signatureFromParts(
-    `${sourceTypeToString(symbol.returnType ?? symbol.type, symbol.declaredType)} ${owner}${symbol.name}(${params.map((param) => param.detail).join(", ")})`,
+    `${sourceTypeToString(symbol.returnType ?? symbol.type, symbol.declaredType)} ${owner}${symbol.name}(${args})`,
     params,
     symbol.documentation,
   );
@@ -4880,7 +4937,7 @@ function signatureForCall(index: WorkspaceIndex, state: FileState, call: Callabl
 function signatureForDeclaration(decl: FunctionDeclNode) {
   const params = decl.params.map((param) => ({ name: param.name, detail: `${typeExprText(param.typeExpr)} ${param.name}` }));
   return signatureFromParts(
-    `${typeExprText(decl.returnType)} ${decl.name}(${params.map((param) => param.detail).join(", ")})`,
+    `${returnTypeText(decl.returnType)} ${decl.name}(${params.map((param) => param.detail).join(", ")})`,
     params,
   );
 }
@@ -4897,7 +4954,74 @@ function methodSymbolForCall(index: WorkspaceIndex, state: FileState, call: Meth
 
 function classSymbolForResolvedType(index: WorkspaceIndex, state: FileState, type: Extract<VelaType, { kind: "class" }>, lookups: RequestLookups): VelaSymbol | undefined {
   const resolved = lookups.classSymbolsByType(state).get(type);
-  return resolved ? index.symbolById(resolved.id) ?? resolved : undefined;
+  return resolved ? index.symbolById(resolved.id) ?? resolved : symbolForTypeKey(index, type.template ?? type.key);
+}
+
+/** The class or `type` symbol of a full type path. */
+function symbolForTypeKey(index: WorkspaceIndex, key: string): VelaSymbol | undefined {
+  return index.symbolLookup().byName.get(key.slice(key.lastIndexOf("::") + 2))
+    ?.find((symbol) => (symbol.kind === "class" || symbol.kind === "type") && symbol.key === key);
+}
+
+/**
+ * The types a member of `instance` has: each type parameter of the class's template becomes the
+ * instance's type argument, and `Self` the receiver's class.
+ */
+function instanceSubstitution(classSymbol: VelaSymbol | undefined, instance: Extract<VelaType, { kind: "class" }>): Map<string, VelaType> {
+  const substitution = new Map<string, VelaType>([["Self", instance]]);
+  if (classSymbol?.type.kind === "class") {
+    classSymbol.type.args.forEach((parameter, position) => {
+      const argument = instance.args[position];
+      if (parameter.kind === "typeParam" && argument) {
+        substitution.set(`${parameter.owner}.${parameter.name}`, argument);
+      }
+    });
+  }
+  return substitution;
+}
+
+function substituteType(type: VelaType, substitution: Map<string, VelaType>): VelaType {
+  switch (type.kind) {
+    case "typeParam":
+      return substitution.get(`${type.owner}.${type.name}`) ?? type;
+    case "self":
+      return substitution.get("Self") ?? type;
+    case "ptr":
+    case "ref":
+      return { ...type, inner: substituteType(type.inner, substitution) };
+    default:
+      return type;
+  }
+}
+
+/** A member's detail with the types of the instance it is reached through. */
+/** A function's parameters as `text` writes each, then `...` for a variadic one such as `Init`. */
+function parameterList(symbol: VelaSymbol, text: (param: NonNullable<VelaSymbol["params"]>[number]) => string): string {
+  const variadic = symbol.decl?.kind === "FunctionDecl" && symbol.decl.variadic ? ["..."] : [];
+  return [...(symbol.params ?? []).map(text), ...variadic].join(", ");
+}
+
+function memberDetail(symbol: VelaSymbol, substitution: Map<string, VelaType>): string {
+  if (substitution.size === 0) {
+    return symbolDetail(symbol);
+  }
+  const shown = (type: VelaType) => typeToString(substituteType(type, substitution));
+  if (symbol.kind === "method" || symbol.kind === "function") {
+    return `${shown(symbol.returnType ?? symbol.type)} ${symbol.name}${typeArgumentsText(symbol, substitution)}(${parameterList(symbol, (param) => `${shown(param.type)} ${param.name}`)})`;
+  }
+  return `${symbol.kind} ${symbol.name}: ${shown(symbol.type)}`;
+}
+
+/** Whether a member is `[[static]]`: reached as `Class::member`, never through `.`. */
+function isStaticMember(symbol: VelaSymbol): boolean {
+  return (symbol.decl?.kind === "FunctionDecl" || symbol.decl?.kind === "VarDecl") && symbol.decl.tags.includes("static");
+}
+
+/** The class a receiver of this type reaches members of, through Ptr, Ref and a type parameter's bound. */
+function receiverClass(type: VelaType | undefined): Extract<VelaType, { kind: "class" }> | undefined {
+  const inner = type?.kind === "ptr" || type?.kind === "ref" ? type.inner : type;
+  const target = inner?.kind === "typeParam" ? inner.bound : inner;
+  return target?.kind === "class" ? target : undefined;
 }
 
 type SignatureParam = { name: string; type?: VelaType; detail?: string };
@@ -4910,17 +5034,6 @@ function signatureFromParts(label: string, params: SignatureParam[], documentati
       label,
       documentation: documentation === undefined ? undefined : documentationMarkdown(documentation),
       parameters: params.map((param) => ({ label: param.detail ?? `${typeToString(param.type)} ${param.name}` })),
-    }),
-  };
-}
-
-function builtinSignature(label: string, params: SignatureParam[], documentation?: string) {
-  return {
-    params,
-    info: () => ({
-      label,
-      documentation: documentation === undefined ? undefined : documentationMarkdown(documentation),
-      parameters: params.map((param) => ({ label: param.detail ?? param.name })),
     }),
   };
 }
@@ -4982,13 +5095,12 @@ function boundedActiveParameter(params: SignatureParam[], tokens: Token[], start
 }
 
 function activeParameterForCall(
-  call: CallableNode,
   params: SignatureParam[],
   tokens: Token[],
   startOffset: number,
   offset: number,
 ): number {
-  if (call.kind === "InitExpr" || call.kind === "BaseInit") {
+  {
     const slots = callArgumentSlots(tokens, startOffset, offset);
     const namedArguments = slots.map(namedArgumentForSlot);
     const currentName = namedArguments.at(-1);
@@ -5010,21 +5122,7 @@ function activeParameterForCall(
 }
 
 function callableNodes(node: BaseNode): CallableNode[] {
-  return allNodes(node).filter((item): item is CallableNode =>
-    item.kind === "CallExpr"
-    || item.kind === "MethodCallExpr"
-    || item.kind === "InitExpr"
-    || item.kind === "BaseInit"
-    || item.kind === "MallocExpr"
-    || item.kind === "SizeOfExpr"
-    || item.kind === "CastExpr"
-    || item.kind === "FreeStmt"
-    || item.kind === "PrintStmt",
-  );
-}
-
-function argumentAlreadyNamed(call: CallExprNode | MethodCallExprNode, name: string): boolean {
-  return call.kind === "CallExpr" && call.callee.kind === "IdentifierExpr" && call.callee.name === "Init" && call.args.some((arg) => arg.kind === "IdentifierExpr" && arg.name === name);
+  return allNodes(node).filter((item): item is CallableNode => item.kind === "CallExpr" || item.kind === "MethodCallExpr" || item.kind === "BaseInit");
 }
 
 function diagnosticMessage(message: string | MarkupContent): string {
@@ -5054,177 +5152,160 @@ function collectNodes(node: BaseNode, result: BaseNode[], enter: ((node: BaseNod
     return;
   }
   result.push(node);
-  const visit = (child: BaseNode | undefined) => {
-    if (child) collectNodes(child, result, enter);
-  };
-  const visitMany = (children: BaseNode[] | undefined) => children?.forEach(visit);
   switch (node.kind) {
     case "Program":
-      visitMany((node as ParseResult["program"]).modules);
+      collectEach(result, enter, (node as ParseResult["program"]).modules);
       break;
     case "ModuleDecl":
-      visitMany((node as ModuleDeclNode).imports);
-      visitMany((node as ModuleDeclNode).body);
+      collectEach(result, enter, (node as ModuleDeclNode).imports);
+      collectEach(result, enter, (node as ModuleDeclNode).body);
       break;
     case "ClassDecl":
-      visitMany((node as ClassDeclNode).fields);
-      visitMany((node as ClassDeclNode).methods);
-      visit((node as ClassDeclNode).onAlloc);
-      visit((node as ClassDeclNode).onFree);
+      collectEach(result, enter, (node as ClassDeclNode).genericParams);
+      collectChild(result, enter, (node as ClassDeclNode).parent);
+      collectEach(result, enter, (node as ClassDeclNode).fields);
+      collectEach(result, enter, (node as ClassDeclNode).methods);
+      collectChild(result, enter, (node as ClassDeclNode).onAlloc);
+      collectChild(result, enter, (node as ClassDeclNode).onFree);
       break;
     case "TypeDecl":
-      visitMany((node as TypeDeclNode).methods);
+      collectEach(result, enter, (node as TypeDeclNode).methods);
       break;
     case "AliasDecl":
-      visit((node as AliasDeclNode).targetType);
+      collectChild(result, enter, (node as AliasDeclNode).targetType);
       break;
     case "FunctionDecl":
       {
         const fn = node as FunctionDeclNode;
-        visit(fn.returnType);
-        visitMany(fn.params);
-        visit(fn.baseInit);
+        collectEach(result, enter, fn.genericParams);
+        collectChild(result, enter, fn.returnType);
+        collectEach(result, enter, fn.params);
+        collectChild(result, enter, fn.baseInit);
         if (fn.bodyBlock) {
-          visit(fn.bodyBlock);
+          collectChild(result, enter, fn.bodyBlock);
         } else {
-          visitMany(fn.body);
+          collectEach(result, enter, fn.body);
         }
       }
       break;
     case "VarDecl":
-      visit((node as VarDeclNode).typeExpr);
-      visit((node as VarDeclNode).initializer);
+      collectChild(result, enter, (node as VarDeclNode).typeExpr);
+      collectChild(result, enter, (node as VarDeclNode).initializer);
       break;
     case "ParamDecl":
-      visit((node as ParamDeclNode).typeExpr);
+      collectChild(result, enter, (node as ParamDeclNode).typeExpr);
       break;
-    case "PtrType":
-      visit((node as PtrTypeNode).inner);
+    case "NamedType":
+      collectEach(result, enter, (node as NamedTypeNode).args);
+      break;
+    case "GenericParam":
+      collectChild(result, enter, (node as GenericParamNode).bound);
+      break;
+    case "PrimitiveDecl":
+      collectEach(result, enter, (node as PrimitiveDeclNode).genericParams);
+      break;
+    case "Argument":
+      collectChild(result, enter, (node as ArgumentNode).value);
       break;
     case "BlockStmt":
-      visitMany((node as BlockStmtNode).body);
+      collectEach(result, enter, (node as BlockStmtNode).body);
       break;
     case "IfStmt":
       {
         const stmt = node as IfStmtNode;
-        visit(stmt.condition);
-        visit(stmt.thenBlock);
+        collectChild(result, enter, stmt.condition);
+        collectChild(result, enter, stmt.thenBlock);
         if (stmt.elseBlock) {
-          visit(stmt.elseBlock);
+          collectChild(result, enter, stmt.elseBlock);
         } else {
-          visitMany(stmt.elseBody);
+          collectEach(result, enter, stmt.elseBody);
         }
       }
       break;
     case "ForStmt":
       {
         const stmt = node as ForStmtNode;
-        visit(stmt.init);
-        visit(stmt.condition);
-        visit(stmt.update);
-        visit(stmt.bodyBlock);
+        collectChild(result, enter, stmt.init);
+        collectChild(result, enter, stmt.condition);
+        collectChild(result, enter, stmt.update);
+        collectChild(result, enter, stmt.bodyBlock);
       }
       break;
     case "WhileStmt":
       {
         const stmt = node as WhileStmtNode;
-        visit(stmt.condition);
-        visit(stmt.bodyBlock);
+        collectChild(result, enter, stmt.condition);
+        collectChild(result, enter, stmt.bodyBlock);
       }
       break;
     case "ReturnStmt":
-      visit((node as ReturnStmtNode).value);
+      collectChild(result, enter, (node as ReturnStmtNode).value);
       break;
     case "Assignment":
       {
         const stmt = node as AssignmentStmtNode;
-        visit(stmt.target);
-        visit(stmt.value);
+        collectChild(result, enter, stmt.target);
+        collectChild(result, enter, stmt.value);
       }
       break;
     case "ExprStmt":
-      visit((node as ExprStmtNode).expr);
-      break;
-    case "FreeStmt":
-      visit((node as FreeStmtNode).expr);
-      break;
-    case "PrintStmt":
-      {
-        const stmt = node as PrintStmtNode;
-        visit(stmt.value);
-        visit(stmt.fmt);
-      }
+      collectChild(result, enter, (node as ExprStmtNode).expr);
       break;
     case "AsmBlock":
-      visitMany((node as AsmBlockNode).bindings);
+      collectEach(result, enter, (node as AsmBlockNode).bindings);
       break;
     case "BinaryExpr":
       {
         const expr = node as BinaryExprNode;
-        visit(expr.left);
-        visit(expr.right);
+        collectChild(result, enter, expr.left);
+        collectChild(result, enter, expr.right);
       }
       break;
     case "UnaryExpr":
-      visit((node as UnaryExprNode).operand);
+      collectChild(result, enter, (node as UnaryExprNode).operand);
       break;
     case "DerefExpr":
-      visit((node as DerefExprNode).operand);
+      collectChild(result, enter, (node as DerefExprNode).operand);
       break;
     case "AddressOfExpr":
-      visit((node as AddressOfExprNode).operand);
+      collectChild(result, enter, (node as AddressOfExprNode).operand);
       break;
     case "CallExpr":
       {
         const expr = node as CallExprNode;
-        visit(expr.callee);
-        visitMany(expr.args);
+        collectChild(result, enter, expr.callee);
+        collectEach(result, enter, expr.typeArgs);
+        collectEach(result, enter, expr.args);
       }
       break;
     case "MethodCallExpr":
       {
         const expr = node as MethodCallExprNode;
-        visit(expr.obj);
-        visitMany(expr.args);
+        collectChild(result, enter, expr.obj);
+        collectEach(result, enter, expr.args);
       }
       break;
     case "FieldAccessExpr":
-      visit((node as FieldAccessExprNode).obj);
+      collectChild(result, enter, (node as FieldAccessExprNode).obj);
       break;
     case "IndexExpr":
       {
         const expr = node as IndexExprNode;
-        visit(expr.obj);
-        visit(expr.index);
+        collectChild(result, enter, expr.obj);
+        collectChild(result, enter, expr.index);
       }
-      break;
-    case "CastExpr":
-      {
-        const expr = node as CastExprNode;
-        visit(expr.targetType);
-        visit(expr.operand);
-      }
-      break;
-    case "InitExpr":
-      visitMany((node as InitExprNode).kwargs.map((arg) => arg.value));
       break;
     case "BaseInit":
-      visitMany((node as BaseInitNode).kwargs.map((arg) => arg.value));
-      break;
-    case "MallocExpr":
-      visit((node as MallocExprNode).size);
-      break;
-    case "SizeOfExpr":
-      visit((node as SizeOfExprNode).targetType);
+      collectChild(result, enter, (node as BaseInitNode).parentType);
+      collectEach(result, enter, (node as BaseInitNode).args);
       break;
     case "MultiDispatchExpr":
       {
         const expr = node as MultiDispatchExprNode;
-        visitMany(expr.targets);
-        visitMany(expr.args);
+        collectEach(result, enter, expr.targets);
+        collectEach(result, enter, expr.args);
       }
       break;
-    case "NamedType":
     case "MissingType":
     case "AsmBinding":
     case "IntLiteral":
@@ -5232,8 +5313,21 @@ function collectNodes(node: BaseNode, result: BaseNode[], enter: ((node: BaseNod
     case "StringLiteral":
     case "CharLiteral":
     case "NullLiteral":
+    case "BoolLiteral":
     case "IdentifierExpr":
     case "MissingExpr":
       break;
+  }
+}
+
+function collectChild(result: BaseNode[], enter: ((node: BaseNode) => boolean) | undefined, child: BaseNode | undefined): void {
+  if (child) {
+    collectNodes(child, result, enter);
+  }
+}
+
+function collectEach(result: BaseNode[], enter: ((node: BaseNode) => boolean) | undefined, children: readonly BaseNode[] | undefined): void {
+  for (const child of children ?? []) {
+    collectNodes(child, result, enter);
   }
 }

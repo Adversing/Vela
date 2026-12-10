@@ -233,7 +233,6 @@ function createLanguageClient(): ManagedClientBundle<LanguageClient> {
     documentSelector: [
       { language: "vela", scheme: "file" },
       { language: "vela", scheme: "vela-stdlib" },
-      { language: "vela", scheme: "vela-builtin" },
     ],
     synchronize: { configurationSection: "vela", fileEvents: fileWatcher },
     outputChannel: channel,
@@ -1031,7 +1030,7 @@ function virtualLanguageId(uri: vscode.Uri): string | undefined {
   if (uri.scheme === "vela-asm") {
     return "vela-asm";
   }
-  if (uri.scheme === "vela-stdlib" || uri.scheme === "vela-builtin") {
+  if (uri.scheme === "vela-stdlib") {
     return "vela";
   }
   return undefined;

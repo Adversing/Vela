@@ -1,0 +1,4 @@
+module app {
+primitive Foo;
+I16 main() { ret 0; }
+}

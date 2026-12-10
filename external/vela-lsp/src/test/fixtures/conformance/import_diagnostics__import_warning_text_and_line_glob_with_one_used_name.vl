@@ -1,0 +1,5 @@
+module app {
+import stdlib::math::{Abs};
+import stdlib::math::*;
+I16 main() { ret Abs(-1) + Clamp(5, 0, 3); }
+}

@@ -6,11 +6,14 @@ import { describe, expect, it } from "vitest";
 import { DiagnosticSeverity } from "vscode-languageserver/node";
 import { codeActions, completions, hover, signatureHelp } from "../lsp/features.js";
 import { Lexer } from "../vela/lexer.js";
-import { typeToString, type VelaType } from "../vela/model.js";
+import { typeToString } from "../vela/model.js";
 import { parseVela } from "../vela/parser.js";
 import { analyzeVela } from "../vela/semantic.js";
 import { WorkspaceIndex } from "../workspace/workspaceIndex.js";
 import { sourceEnvironment } from "./sourceEnvironment.js";
+
+// PROMPT 3.2: a class-typed declaration holds the object itself; addresses are written Ptr<T> or Ref<T>.
+// Every verdict and message below is the compiler's for the same program.
 
 function parse(source: string, uri = "file:///class-parameters.vl") {
   const lexed = new Lexer(source, uri).tokenize();
@@ -19,6 +22,10 @@ function parse(source: string, uri = "file:///class-parameters.vl") {
 
 function analyze(source: string, dependencies: Record<string, string> = {}) {
   return analyzeVela(parse(source), sourceEnvironment(dependencies));
+}
+
+function errorMessages(result: ReturnType<typeof analyze>): string[] {
+  return result.diagnostics.filter((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error).map((diagnostic) => diagnostic.message);
 }
 
 function positionAt(source: string, needle: string, offset = 0) {
@@ -36,131 +43,148 @@ function fixture(source: string) {
   return { index, uri, state };
 }
 
-/** The effective pointer depth of a type, whatever its source spelling (`Box` and `Ptr<C>` are `Ptr<Box>`). */
-function effectiveType(type: VelaType | undefined): string {
-  return type?.kind === "ptr" ? `Ptr<${effectiveType(type.inner)}>` : typeToString(type);
-}
-
 function markdown(value: unknown): string {
   return typeof value === "string" ? value
     : value && typeof value === "object" && "value" in value ? String(value.value) : "";
 }
 
-describe("class-reference declarations", () => {
-  it("accepts same-class function, method, constructor, field, assignment and return references", () => {
+const COPY_HINT = "objects are copied only between the same class";
+
+describe("class-typed declarations", () => {
+  it("accepts objects, Ptr and Ref of a class in functions, methods, constructors, fields, assignments and returns", () => {
     const result = analyze(`module app {
       class Box { I16 value; }
       class Holder {
         Box item;
-        OnAlloc(Box seed) { item = seed; }
-        Box Echo(Box p) { item = p; ret item; }
+        Ptr<Box> link;
+        OnAlloc(Box seed) { item = seed; link = null; }
+        Box Echo(Box p) { ret p; }
+        Ref<Box> Item() { ret item.Reference(); }
       }
-      Box global = null;
+      Ptr<Box> global = null;
       Box Echo(Box p) { ret p; }
+      Ref<Box> Pass(Ref<Box> p) { ret p; }
       U0 main() {
         Box b = Init<Box>();
-        Ptr<Box> explicit = b;
-        Holder h = Init<Holder>(seed: explicit);
-        global = Echo(h.Echo(b));
-        h.item = global;
-        Echo(Init<Box>());
-        Echo(null);
-        Free(h); Free(b);
+        Ptr<Box> explicit = b.Pointer();
+        Holder h = Init<Holder>(seed: b);
+        global = Init<Ptr<Box>>();
+        h.link = global;
+        Box copy = Echo(h.Echo(b));
+        Ref<Box> view = Pass(h.Item());
+        view.value = copy.value + explicit.value;
+        Free(global);
       }
     }`);
-    expect(result.diagnostics.filter((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error)).toEqual([]);
+    expect(errorMessages(result)).toEqual([]);
     const echo = result.symbols.find((symbol) => symbol.kind === "function" && symbol.name === "Echo")!;
-    // Class types print by name, like the compiler; the effective type stays a reference.
-    expect(typeToString(echo.type)).toBe("Box");
-    expect(effectiveType(echo.type)).toBe("Ptr<Box>");
+    // A class type is the object, printed by name like the compiler; no hidden pointer.
+    expect(echo.type).toMatchObject({ kind: "class", name: "Box" });
     expect(echo.declaredType).toMatchObject({ kind: "NamedType", name: "Box" });
     expect(echo.params?.[0]?.declaredType).toMatchObject({ kind: "NamedType", name: "Box" });
+    const pass = result.symbols.find((symbol) => symbol.kind === "function" && symbol.name === "Pass")!;
+    expect(typeToString(pass.type)).toBe("Ref<Box>");
   });
 
-  it("preserves explicit pointer depth and aliases to bare versus explicit class references", () => {
+  it("keeps explicit pointer depth through aliases of a class and of a pointer", () => {
     const result = analyze(`module app {
       class Box { I16 value; }
       alias C <- Box;
       alias P <- Ptr<Box>;
       alias PP <- Ptr<P>;
-      Box global = null;
+      Ptr<Box> global = null;
       U0 one(Ptr<C> p) {}
-      U0 two(Ptr<Ptr<Box>> p) { Box b = *p; }
+      U0 two(Ptr<Ptr<Box>> p) { Ptr<Box> b = *p; }
       U0 aliasTwo(Ptr<P> p) {}
       U0 triple(Ptr<PP> p) {}
       U0 main() {
         Box b = Init<Box>();
-        one(b); two(&global); aliasTwo(&global);
-        two(b); aliasTwo(b); one(&global); triple(&global);
+        one(b.Pointer()); two(&global); aliasTwo(&global);
+        two(b.Pointer());
+        aliasTwo(b.Pointer());
+        one(&global);
+        triple(&global);
       }
     }`);
-    expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(Array(4).fill("vela.sem.argumentType"));
-    const parameterType = (name: string) => effectiveType(result.symbols.find((symbol) => symbol.kind === "function" && symbol.name === name)?.params?.[0]?.type);
-    expect(parameterType("one")).toBe("Ptr<Box>");
+    expect(errorMessages(result)).toEqual([
+      "argument 1 of two expects Ptr<Ptr<Box>>, got Ptr<Box>",
+      "argument 1 of aliasTwo expects Ptr<P>, got Ptr<Box>",
+      "argument 1 of one expects Ptr<C>, got Ptr<Ptr<Box>>",
+      "argument 1 of triple expects Ptr<PP>, got Ptr<Ptr<Box>>",
+    ]);
+    const parameterType = (name: string) => typeToString(result.symbols.find((symbol) => symbol.kind === "function" && symbol.name === name)?.params?.[0]?.type);
     expect(parameterType("two")).toBe("Ptr<Ptr<Box>>");
-    expect(parameterType("aliasTwo")).toBe("Ptr<Ptr<Box>>");
-    expect(parameterType("triple")).toBe("Ptr<Ptr<Ptr<Box>>>");
-    expect(result.diagnostics[0]?.message).toBe("argument 1 of two expects Ptr<Ptr<Box>>, got Box");
-    expect(result.diagnostics[2]?.message).toBe("argument 1 of one expects Ptr<C>, got Ptr<Ptr<Box>>");
   });
 
-  it("shows synthesized address types at their real pointer depth even through class aliases", () => {
+  it("shows the address of a pointer variable at its real depth even through an alias", () => {
     const result = analyze(`module app {
       class Box {}
-      alias Ref <- Box;
-      Ref global = null;
-      Ptr<Ref> explicit = null;
-      U0 one(Box p) {}
+      alias Handle <- Ptr<Box>;
+      Handle global = null;
+      Ptr<Handle> explicit = null;
+      U0 one(Ptr<Box> p) {}
       U0 triple(Ptr<Ptr<Ptr<Box>>> p) {}
       U0 main() { one(&global); one(&explicit); triple(&global); }
     }`);
-    expect(result.diagnostics.map((diagnostic) => diagnostic.message)).toEqual([
-      "argument 1 of one expects Box, got Ptr<Ptr<Box>>",
-      "argument 1 of one expects Box, got Ptr<Ptr<Box>>",
+    expect(errorMessages(result)).toEqual([
+      "argument 1 of one expects Ptr<Box>, got Ptr<Ptr<Box>>",
+      "argument 1 of one expects Ptr<Box>, got Ptr<Ptr<Ptr<Box>>>",
       "argument 1 of triple expects Ptr<Ptr<Ptr<Box>>>, got Ptr<Ptr<Box>>",
     ]);
   });
 
-  it("keeps nominal class, inheritance, primitive and raw class-value mismatches invalid", () => {
+  it("copies objects only between the same class, and keeps pointers to other classes invalid", () => {
     const result = analyze(`module app {
       class Box {}
       class Child : Box {}
       class Other {}
       U0 take(Box p) {}
       U0 takeChild(Child p) {}
-      U0 takeRaw(Ptr<Box> p) {}
+      U0 takePtr(Ptr<Box> p) {}
       U0 main() {
         Box b = Init<Box>(); Child child = Init<Child>(); Other other = Init<Other>();
-        take(other); takeChild(b); take(1); take(true); take(*b);
-        takeRaw(other); takeRaw(1);
+        takePtr(child.Pointer());
+        take(other);
+        takeChild(b);
+        take(1);
+        take(true);
+        take(child);
+        take(*b);
+        takePtr(other.Pointer());
+        takePtr(1);
       }
     }`);
-    // `*b` is an object, never a value (compiler: "a Box object cannot be used as a value").
-    expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual([
-      ...Array(4).fill("vela.sem.argumentType"), "vela.sem.objectValue", ...Array(2).fill("vela.sem.argumentType"),
+    expect(errorMessages(result)).toEqual([
+      `argument 1 of take expects Box, got Other: ${COPY_HINT}; use other.Reference() or other.Pointer()`,
+      `argument 1 of takeChild expects Child, got Box: ${COPY_HINT}; use b.Reference() or b.Pointer()`,
+      "argument 1 of take expects Box, got I16",
+      "argument 1 of take expects Box, got B8",
+      `argument 1 of take expects Box, got Child: ${COPY_HINT}; use child.Reference() or child.Pointer()`,
+      "dereference requires a pointer, got Box",
+      "argument 1 of takePtr expects Ptr<Box>, got Ptr<Other>",
+      "argument 1 of takePtr expects Ptr<Box>, got I16",
     ]);
-    expect(result.diagnostics.map((diagnostic) => diagnostic.message)).toContain("argument 1 of takeRaw expects Ptr<Box>, got I16");
-    expect(result.diagnostics[4]?.message).toBe("a Box object cannot be used as a value; objects are used by reference");
-    expect(result.diagnostics[4]?.hint).toBe("use the reference itself, or copy fields with `*y = *x;`");
-    expect(result.diagnostics[4]?.hint).not.toContain("Cast");
   });
 
-  it("retains addressable raw-class method and multi-dispatch receivers without changing argument rules", () => {
+  it("reaches methods through objects, pointers, indexing and references, also in a multi-dispatch", () => {
     const result = analyze(`module app {
       class Box {
         I16 value;
         I16 Value() { ret value; }
         U0 Touch() {}
       }
-      Box global = null;
+      Ptr<Box> global = null;
       U0 main() {
         Box box = Init<Box>();
+        Ptr<Box> p = box.Pointer();
         Ptr<Ptr<Box>> refs = &global;
-        I16 value = (*box).Value();
-        value += box[0].Value();
+        Ref<Box> r = box.Reference();
+        I16 value = p.Value();
+        value += p[0].Value();
         value += (*refs).Value();
         value += refs[0].Value();
-        {*box, box[0], *refs, refs[0]}.Touch();
+        value += r.Value();
+        {box, p[0], refs[0], r}.Touch();
       }
     }`);
     expect(result.diagnostics).toEqual([]);
@@ -174,50 +198,58 @@ describe("class-reference declarations", () => {
       Box wrong(Other other) { ret other; }
       U0 main() {
         Other other = Init<Other>();
-        Box b = other;
+        Box b = Init<Box>();
+        Box c = other;
         b = other;
         Holder holder = Init<Holder>(p: other);
+        Ptr<Box> pb = other.Pointer();
       }
     }`);
-    expect(result.diagnostics.map((diagnostic) => diagnostic.message)).toEqual([
-      "function 'wrong' returns Box, got Other",
-      "cannot initialise Box from Other",
-      "cannot assign Other to Box",
-      "argument 'p' of Init<Holder> expects Box, got Other",
+    const suffix = `${COPY_HINT}; use other.Reference() or other.Pointer()`;
+    expect(errorMessages(result)).toEqual([
+      `function 'wrong' returns Box, got Other: ${suffix}`,
+      `cannot initialise Box from Other: ${suffix}`,
+      `cannot assign Other to Box: ${suffix}`,
+      `argument 'p' of Init<Holder> expects Box, got Other: ${suffix}`,
+      "cannot initialise Ptr<Box> from Ptr<Other>",
     ]);
   });
 
   it("resolves imported method and constructor private types without exporting their names", () => {
     const dependencies = {
-      "pkg::helper": `module helper { [[visible]] class Hidden { I16 value; } }`,
+      "pkg::helper": "module helper { [[visible]] class Hidden { I16 value; } }",
       "pkg::api": `module api {
         import pkg::helper::{Hidden};
-        alias Ref <- Hidden;
+        alias Handle <- Ptr<Hidden>;
         [[visible]] class Service {
-          [[visible]] Ref item;
-          OnAlloc(Ref p) { item = p; }
-          [[visible]] Ref Echo(Ref p) { ret p; }
+          [[visible]] Handle item;
+          OnAlloc(Handle p) { item = p; }
+          [[visible]] Handle Echo(Handle p) { ret p; }
+          [[visible]] I16 Weigh(Hidden h) { ret 1; }
         }
         [[visible]] Hidden Make() { ret Init<Hidden>(); }
       }`,
     };
-    // A public signature uses Hidden; the app reaches it without naming or importing it.
+    // Public signatures use Hidden; the app reaches them without naming or importing it.
     const source = `module app {
       import pkg::api::{Service, Make};
-      U0 main() { Service s = Init<Service>(p: Make()); s.Echo(Make()); s.item = Make(); }
+      U0 main() { Service s = Init<Service>(p: null); s.item = s.Echo(s.item); I16 w = s.Weigh(Make()); }
     }`;
-    expect(analyze(source, dependencies).diagnostics.filter((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error)).toEqual([]);
-    const leaked = analyze(source.replace("s.item = Make();", "Hidden leaked = Make();"), dependencies);
-    expect(leaked.diagnostics.filter((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error).map((diagnostic) => diagnostic.code)).toEqual(["vela.sem.unknownType"]);
+    expect(errorMessages(analyze(source, dependencies))).toEqual([]);
+    const leaked = analyze(source.replace("I16 w = s.Weigh(Make());", "Hidden leaked = Make();"), dependencies);
+    expect(errorMessages(leaked)).toEqual(["unknown type 'Hidden'"]);
   });
 
   it("completes recursive class metadata and aliases used by fields before their declaration", () => {
     const result = analyze(`module app {
-      class Node { Link next; I16 value; Node Echo(Node p) { ret p; } }
-      alias Link <- Node;
-      U0 main() { Node node = Init<Node>(); node.next = node; node.next.value = 1; node.Echo(node).value = 2; }
+      class Node { Link next; I16 value; Ptr<Node> Echo(Ptr<Node> p) { ret p; } }
+      alias Link <- Ptr<Node>;
+      U0 main() { Node node = Init<Node>(); node.next = node.Pointer(); node.next.value = 1; node.Echo(node.Pointer()).value = 2; }
     }`);
     expect(result.diagnostics).toEqual([]);
+    // An object field of its own class would make the object infinite.
+    const loop = analyze("module app { class Loop { I16 tag; Loop inner; } }");
+    expect(errorMessages(loop)).toEqual(["class Loop contains itself; use Ptr<Loop>"]);
   });
 
   it("keeps same-named classes in separate imported modules nominally distinct", () => {
@@ -229,14 +261,13 @@ describe("class-reference declarations", () => {
       "pkg::left": "module left { class Box {} [[visible]] Box Make() { ret Init<Box>(); } }",
       "pkg::right": "module right { class Box {} [[visible]] U0 Take(Box p) {} }",
     });
-    expect(result.diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.argumentType")).toHaveLength(1);
-    expect(result.diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.unknownType")).toEqual([]);
+    expect(errorMessages(result)).toEqual([`argument 1 of Take expects Box, got Box (pkg::left::Box): ${COPY_HINT}`]);
   });
 
   it("bounds cyclic alias resolution instead of overflowing", () => {
     const result = analyze("module app { alias A <- B; alias B <- A; U0 take(A p) {} }");
     expect(result.diagnostics).toHaveLength(1);
-    expect(result.diagnostics[0]).toMatchObject({ code: "vela.sem.unknownType", message: expect.stringContaining("cyclic alias involving") });
+    expect(result.diagnostics[0]).toMatchObject({ code: "vela.sem.aliasCycle", message: "cyclic alias involving 'A' and 'B'" });
   }, 2_000);
 
   it("resolves forward alias chains without losing explicit-pointer provenance", () => {
@@ -244,76 +275,85 @@ describe("class-reference declarations", () => {
       alias A <- B; alias B <- Box;
       alias P <- Q; alias Q <- Ptr<Box>;
       class Box {}
-      Box global = null;
+      Ptr<Box> global = null;
       U0 take(Ptr<A> p, Ptr<P> pp) {}
       U0 main() { take(global, &global); take(global, global); }
     }`);
-    expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(["vela.sem.argumentType"]);
-    expect(result.symbols.find((symbol) => symbol.kind === "function" && symbol.name === "take")?.params?.map((param) => effectiveType(param.type))).toEqual(["Ptr<Box>", "Ptr<Ptr<Box>>"]);
+    expect(errorMessages(result)).toEqual(["argument 2 of take expects Ptr<P>, got Ptr<Box>"]);
+    expect(result.symbols.find((symbol) => symbol.kind === "function" && symbol.name === "take")?.params?.map((param) => typeToString(param.type))).toEqual(["Ptr<A>", "Ptr<P>"]);
   });
 
   it("compares override and skeleton signatures semantically while reporting source spelling", () => {
     const result = analyze(`module app {
       class Box {}
-      class Base { Box Echo(Box p) { ret p; } }
-      class Child : Base { Ptr<Box> Echo(Ptr<Box> p) { ret p; } }
-      class Wrong : Base { Box Echo(Ptr<Ptr<Box>> p) { ret null; } }
-      type Contract { skeleton Box Read(Box p); }
+      alias Handle <- Ptr<Box>;
+      class Base { Ptr<Box> Echo(Ptr<Box> p) { ret p; } }
+      class Child : Base { Handle Echo(Handle p) { ret p; } }
+      class Wrong : Base { Ptr<Box> Echo(Ptr<Ptr<Box>> p) { ret null; } }
+      type Contract { skeleton Handle Read(Handle p); }
       class Implementation : Contract { Ptr<Box> Read(Ptr<Box> p) { ret p; } }
     }`);
-    expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(["vela.sem.invalidOverride"]);
-    expect(result.diagnostics[0]?.message).toContain("inherited signature Box(Box)");
+    expect(errorMessages(result)).toEqual(["class 'Wrong' method 'Echo' must match inherited signature Ptr<Box>(Ptr<Box>)"]);
   });
 
-  it("retains initializer-only autoboxing without adding primitive argument conversions", () => {
+  it("autoboxes a value into an object wherever an object is expected, never into a pointer", () => {
     const result = analyze(`module app {
-      class Box { OnAlloc(I16 value) {} }
+      class Box { I16 held; OnAlloc(I16 value) { held = value; } }
       U0 take(Box p) {}
-      U0 main() { Box b = 4; take(b); take(4); b = 4; }
+      U0 takePtr(Ptr<Box> p) {}
+      Box make() { ret 5; }
+      U0 main() {
+        Box b = 4; take(b); take(4); b = 4;
+        Box c = make();
+        takePtr(4);
+      }
     }`);
-    expect(result.diagnostics.map((diagnostic) => diagnostic.code)).toEqual([
-      "vela.sem.argumentType", "vela.sem.incompatibleAssignment",
-    ]);
+    expect(errorMessages(result)).toEqual(["argument 1 of takePtr expects Ptr<Box>, got I16"]);
   });
 
-  it("accepts source-backed Bool values across all object-reference boundaries", () => {
+  it("accepts Bool objects built from B8 values across every boundary", () => {
     const result = analyze(`module app {
+      import stdlib::types::bool::{Bool};
       class Holder { OnAlloc(Bool p) {} }
       U0 take(Bool p) {}
-      Ptr<Bool> wrong() { ret true; }
+      Bool make() { ret true; }
       U0 main() {
         Bool b = true;
         take(b);
         take(true); take(1 == 1); b = false;
         Holder h = Init<Holder>(p: true);
+        Bool c = make();
       }
     }`);
     expect(result.diagnostics).toEqual([]);
   });
 
-  it("preserves aliases and explicit class pointers in Bool-specific storage diagnostics", () => {
+  it("names aliases, Bool and B8 as written in storage diagnostics", () => {
     const result = analyze(`module app {
+      import stdlib::types::bool::{Bool};
       class Box {}
       alias Flag <- Bool;
       U0 main() {
-        Ptr<Bool> raw = 1;
         Flag flag = true;
+        Box b = Init<Box>();
+        Ptr<Bool> raw = 1;
         flag = 1;
-        Box b = true;
+        Box c = true;
         b = false;
+        B8 bit = 1;
       }
     }`);
-    // The compiler's wording: the Bool storage message names the Bool class, and `Box b = true` initialises.
-    expect(result.diagnostics.map((diagnostic) => diagnostic.message)).toEqual([
-      "cannot initialise Bool from I16; use true, false, or a comparison",
-      "cannot assign I16 to Bool; use true, false, or a comparison",
-      "cannot initialise Box from Bool",
-      "cannot assign Bool to Box",
+    expect(errorMessages(result)).toEqual([
+      "cannot initialise Ptr<Bool> from I16",
+      "cannot assign I16 to Flag",
+      "cannot initialise Box from B8",
+      "cannot assign B8 to Box",
+      "cannot initialise B8 from I16",
     ]);
   });
 });
 
-describe("source-facing class-reference editor types", () => {
+describe("source-facing class-typed editor types", () => {
   const source = `module app {
     class Box { I16 value; }
     class Holder {
@@ -346,13 +386,14 @@ describe("source-facing class-reference editor types", () => {
       const name = needle!.replace(/^h\./, "").split("(")[0];
       expect(completions(index, uri, position).find((item) => item.label === name)?.detail).toBe(detail);
     }
+    // One call form: Init's parameters are those of the class's OnAlloc, written as declared.
     const initHelp = signatureHelp(index, uri, positionAt(source, "seed: b", 6));
-    expect(initHelp?.signatures[0]?.label).toBe("Ptr<Holder> Init<Holder>(seed: Box)");
-    expect(initHelp?.signatures[0]?.parameters?.[0]?.label).toBe("seed: Box");
+    expect(initHelp?.signatures[0]?.label).toBe("Holder Init<Holder>(Box seed)");
+    expect(initHelp?.signatures[0]?.parameters?.[0]?.label).toBe("Box seed");
     expect(completions(index, uri, positionAt(source, "seed: b")).find((item) => item.label === "seed")?.detail).toBe("Box seed");
   });
 
-  it("keeps local, parameter and field hovers source-spelled but retains effective pointer metadata", () => {
+  it("keeps local, parameter and field hovers source-spelled, and a class hover tells size and copyability", () => {
     const { index, uri, state } = fixture(source);
     for (const [needle, offset, expected] of [
       ["Box b =", 4, "local b: Box"],
@@ -362,9 +403,11 @@ describe("source-facing class-reference editor types", () => {
       expect(markdown(hover(index, uri, positionAt(source, needle, offset))?.contents)).toContain(expected);
     }
     const b = state.analysis.symbols.find((symbol) => symbol.kind === "local" && symbol.name === "b")!;
-    expect(typeToString(b.type)).toBe("Box");
-    expect(effectiveType(b.type)).toBe("Ptr<Box>");
-    expect(markdown(hover(index, uri, positionAt(source, "Holder h", 0))?.contents)).toContain("field Box item");
+    expect(b.type).toMatchObject({ kind: "class", name: "Box" });
+    const holder = markdown(hover(index, uri, positionAt(source, "Holder h", 0))?.contents);
+    // The vtable pointer, then the Box object inline: its own vtable pointer and value.
+    expect(holder).toContain("class Holder // size 6, copyable");
+    expect(holder).toContain("field Box item // offset 2");
   });
 
   it("invalidates imported source types and editor signatures through dependency edits and recovery", () => {
@@ -377,7 +420,7 @@ describe("source-facing class-reference editor types", () => {
       import lib::helper::{Hidden};
       [[visible]] class Service {
         OnAlloc(Hidden p) {}
-        [[visible]] Hidden Echo(Hidden p) { ret null; }
+        [[visible]] Hidden Echo(Hidden p) { ret p; }
       }
       [[visible]] Hidden Make() { ret Init<Hidden>(); }
     }`;
@@ -386,23 +429,25 @@ describe("source-facing class-reference editor types", () => {
       U0 main() { Service s = Init<Service>(p: Make()); s.Echo(Make()); }
     }`;
     const index = new WorkspaceIndex(resolve("."));
-    index.configure([taskRoot], { projectRoot: taskRoot, requireMainDiagnostic: "off" });
+    index.configure([taskRoot], { projectRoot: taskRoot, requireMainDiagnostic: "off", stdlibPath: resolve("..", "..", "stdlib") });
+    const appErrors = () => index.get(appUri)?.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error).map((diagnostic) => diagnostic.message);
     try {
       mkdirSync(lib);
       writeFileSync(join(lib, "helper.vl"), "module helper { [[visible]] class Hidden {} }");
       writeFileSync(apiPath, api);
       index.indexWorkspace();
       index.updateOpenDocument(appUri, app);
-      expect(index.get(appUri)?.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error)).toEqual([]);
+      expect(appErrors()).toEqual([]);
       const call = positionAt(app, "s.Echo(Make())", "s.Echo(".length);
       expect(signatureHelp(index, appUri, call)?.signatures[0]?.label).toBe("Hidden Service.Echo(Hidden p)");
       index.updateOpenDocument(apiUri, api.replaceAll("Hidden p", "Ptr<Ptr<Hidden>> p"), 2);
-      expect(index.get(appUri)?.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error).map((diagnostic) => diagnostic.code)).toEqual([
-        "vela.sem.initArgType", "vela.sem.argumentType",
+      expect(appErrors()).toEqual([
+        "argument 'p' of Init<Service> expects Ptr<Ptr<Hidden>>, got Hidden",
+        "argument 1 of Service.Echo expects Ptr<Ptr<Hidden>>, got Hidden",
       ]);
       expect(signatureHelp(index, appUri, call)?.signatures[0]?.label).toBe("Hidden Service.Echo(Ptr<Ptr<Hidden>> p)");
       index.updateOpenDocument(apiUri, api, 3);
-      expect(index.get(appUri)?.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error)).toEqual([]);
+      expect(appErrors()).toEqual([]);
       expect(signatureHelp(index, appUri, call)?.signatures[0]?.label).toBe("Hidden Service.Echo(Hidden p)");
       const leaked = app.replace("s.Echo(Make());", "Hidden leaked = Make();");
       expect(index.updateOpenDocument(appUri, leaked).analysis.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(["vela.sem.unknownType"]);
@@ -411,12 +456,12 @@ describe("source-facing class-reference editor types", () => {
     }
   });
 
-  it("keeps generated method signatures source-spelled and gives reference returns valid defaults", () => {
+  it("keeps generated method signatures source-spelled and gives pointer returns valid defaults", () => {
     const stubs = `module app {
       class Box {}
-      alias Result <- Box;
+      alias Result <- Ptr<Box>;
       alias Number <- I16;
-      class Base { Result Echo(Box p) { ret p; } }
+      class Base { Result Echo(Box p) { ret null; } }
       class Child : Base {
       }
       type Contract { skeleton Result Read(Box p); }
@@ -442,24 +487,28 @@ describe("source-facing class-reference editor types", () => {
       expect(action?.edit?.changes?.[uri]?.[0]?.newText).toContain(expected);
     }
     const skeletonDiagnostic = diagnostics.find((diagnostic) => diagnostic.code === "vela.sem.missingSkeleton")!;
+    expect(skeletonDiagnostic.message).toContain("class 'Impl' must implement skeleton method 'Read' from type 'Contract'");
     const action = codeActions(index, state, [skeletonDiagnostic]).find((item) => item.title === "Implement skeleton method 'Read'");
     expect(action?.edit?.changes?.[uri]?.[0]?.newText).toContain("Result Read(Box p)");
     expect(action?.edit?.changes?.[uri]?.[0]?.newText).toContain("ret null;");
   });
 
-  it("does not offer casts as a substitute for Bool allocation or class references", () => {
-    // Bool is the prelude's class (a module's own `class Bool` is another class), so the
-    // mismatches come from Bool values and a dereferenced object, as before.
+  it("does not offer casts between B8 values, objects and pointers", () => {
     const unsafe = `module app {
+      import stdlib::types::bool::{Bool};
       class Box {}
       alias B <- Box;
       Ptr<Box> wrong() { ret true; }
       U0 take(B p) {}
-      U0 main() { Bool b = true; take(false); take(*b); }
+      U0 main() { Bool b = true; take(false); take(b); }
     }`;
     const { index, uri, state } = fixture(unsafe);
-    const diagnostics = index.lspDiagnostics(uri).filter((diagnostic) => ["vela.sem.argumentType", "vela.sem.incompatibleReturn", "vela.sem.objectValue"].includes(String(diagnostic.code)));
-    expect(diagnostics).toHaveLength(3);
+    const diagnostics = index.lspDiagnostics(uri).filter((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error);
+    expect(diagnostics.map((diagnostic) => String(diagnostic.message).split("\n")[0])).toEqual([
+      "function 'wrong' returns Ptr<Box>, got B8",
+      "argument 1 of take expects B, got B8",
+      `argument 1 of take expects B, got Bool: ${COPY_HINT}; use b.Reference() or b.Pointer()`,
+    ]);
     expect(codeActions(index, state, diagnostics).filter((action) => action.title.startsWith("Cast expression"))).toEqual([]);
   });
 
@@ -472,21 +521,21 @@ describe("source-facing class-reference editor types", () => {
     }
     module app {
       import lib::api::{Make};
-      U0 main() { Make().Echo(Make()); }
+      U0 main() { Make().Echo(null); }
     }`;
     const index = new WorkspaceIndex(resolve("."));
-    index.configure([taskRoot], { projectRoot: taskRoot, requireMainDiagnostic: "off" });
+    index.configure([taskRoot], { projectRoot: taskRoot, requireMainDiagnostic: "off", stdlibPath: resolve("..", "..", "stdlib") });
     try {
       mkdirSync(lib);
-      writeFileSync(join(lib, "helper.vl"), "module helper { [[visible]] class Hidden { [[visible]] Hidden Echo(Hidden p) { ret p; } } }");
+      writeFileSync(join(lib, "helper.vl"), "module helper { [[visible]] class Hidden { [[visible]] Ptr<Hidden> Echo(Ptr<Hidden> p) { ret p; } } }");
       writeFileSync(join(lib, "api.vl"), "module api { import lib::helper::{Hidden}; [[visible]] Hidden Make() { ret Init<Hidden>(); } }");
       index.indexWorkspace();
       const state = index.updateOpenDocument(appUri, app);
-      expect(state.analysis.diagnostics.filter((diagnostic) => diagnostic.code === "vela.sem.argumentType" || diagnostic.code === "vela.sem.unknownType")).toEqual([]);
-      const help = signatureHelp(index, appUri, positionAt(app, "Make().Echo(Make())", "Make().Echo(".length));
-      expect(help?.signatures[0]?.label).toBe("Hidden Hidden.Echo(Hidden p)");
+      expect(state.analysis.diagnostics.filter((diagnostic) => diagnostic.severity === DiagnosticSeverity.Error)).toEqual([]);
+      const help = signatureHelp(index, appUri, positionAt(app, "Make().Echo(null)", "Make().Echo(".length));
+      expect(help?.signatures[0]?.label).toBe("Ptr<Hidden> Hidden.Echo(Ptr<Hidden> p)");
       const items = completions(index, appUri, positionAt(app, "Make().Echo", "Make().".length));
-      expect(items.find((item) => item.label === "Echo")?.detail).toBe("Hidden Echo(Hidden p)");
+      expect(items.find((item) => item.label === "Echo")?.detail).toBe("Ptr<Hidden> Echo(Ptr<Hidden> p)");
       expect(items.some((item) => item.label === "Wrong")).toBe(false);
     } finally {
       rmSync(taskRoot, { recursive: true, force: true });

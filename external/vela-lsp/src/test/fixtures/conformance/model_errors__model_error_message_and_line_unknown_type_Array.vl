@@ -1,0 +1,4 @@
+module app {
+I16 main() { Array<I16> a = Init<Array<I16>>(1);
+ret 0; }
+}

@@ -1,0 +1,4 @@
+module app {
+I16 main() { String s = "x";
+ret 0; }
+}

@@ -1,0 +1,4 @@
+module app {
+ I16 main() { Print(value: 3);
+ ret 0; }
+}

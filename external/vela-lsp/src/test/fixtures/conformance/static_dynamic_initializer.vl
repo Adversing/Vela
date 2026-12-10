@@ -3,7 +3,7 @@ module app {
         I16 v;
         OnAlloc(I16 start) { v = start; }
     }
-    [[static]] Cell stable = Init<Cell>(start: 1 + 2);
+    Cell stable = Init<Cell>(start: 1 + 2);
     I16 main() {
         ret stable.v;
     }

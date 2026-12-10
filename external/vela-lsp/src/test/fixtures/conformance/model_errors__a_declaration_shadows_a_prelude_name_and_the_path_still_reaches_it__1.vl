@@ -1,0 +1,5 @@
+module app {
+class Print {}
+I16 main() { Print(1);
+ret 0; }
+}

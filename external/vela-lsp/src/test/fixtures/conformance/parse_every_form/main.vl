@@ -24,16 +24,26 @@ module app {
         I16 Id() { ret 7; }
     }
 
+    class Pair<A, B> {
+        A first;
+        B second;
+        OnAlloc(A a, B b) { first = a; second = b; }
+    }
+
+    T Second<T>(T a, T b) {
+        ret b;
+    }
+
     [[visible]] alias PointRef <- Ptr<pkg::geo::Point>;
 
     I16 main() {
         Labelled l = Init<Labelled>(l: 3);
         pkg::geo::Point p = MakePoint(1);
-        PointRef ref = Cast<Ptr<pkg::geo::Point>>(l);
-        U16 size = SizeOf(pkg::geo::Point);
-        I16 total = l.Sum() + inner::Twice(p.x) + util::Inc(Origin) + ref.x + pkg::geo::Origin + Cast<I16>(size);
-        Free(l);
-        Free(p);
-        ret total;
+        PointRef ref = l.Pointer();
+        Pair<I16, U8> pair = Init<Pair<I16, U8>>(4, b: 5);
+        I16 size = SizeOf<pkg::geo::Point>();
+        Print(value: Second<I16>(pair.first, 2));
+        I16 total = l.Sum() + inner::Twice(p.x) + util::Inc(Origin) + ref.x + pkg::geo::Origin + size + ref[0].y;
+        ret total + Second(1, 2) + Cast<I16>(pair.second);
     }
 }

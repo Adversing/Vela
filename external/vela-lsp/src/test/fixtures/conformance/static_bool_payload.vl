@@ -1,7 +1,8 @@
 module app {
-    [[static]] Bool yes = Init<Bool>(val: 7);
+    import stdlib::types::bool::{Bool};
+    [[static]] Bool yes = Init<Bool>(val: true);
     I16 main() {
-        if (yes) {
+        if (yes.GetValue()) {
             ret 1;
         }
         ret 0;

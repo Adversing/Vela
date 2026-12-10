@@ -133,16 +133,14 @@ describe("packaged Vela LSP server", () => {
         willDelete: { filters: [{ pattern: { glob: "**/*.vl" } }] },
         didDelete: { filters: [{ pattern: { glob: "**/*.vl" } }] },
       });
-      expect(capabilities?.workspace?.textDocumentContent?.schemes).toEqual(expect.arrayContaining([
-        "vela-asm",
-        "vela-stdlib",
-        "vela-builtin",
-      ]));
+      expect(capabilities?.workspace?.textDocumentContent?.schemes).toEqual(["vela-asm", "vela-stdlib"]);
 
       await rpc.notify("initialized", {});
-      const builtins = await rpc.request("workspace/textDocumentContent", { uri: "vela-builtin:/builtins.vl" });
-      expect(builtins.result?.text).toContain("Malloc");
-      expect(builtins.result?.text).toContain("Print");
+      // The primitives and the core functions are declared in the bundled prelude.
+      const prelude = await rpc.request("workspace/textDocumentContent", { uri: "vela-stdlib:/core/prelude.vl" });
+      expect(prelude.result?.text).toContain("[[visible]] primitive I16;");
+      expect(prelude.result?.text).toContain("[[intrinsic, visible]] U0 Print<T>(T value);");
+      expect(prelude.result?.text).toContain("[[visible]] Ptr<U0> Malloc(I16 size) {");
 
       await rpc.request("shutdown", null);
       await rpc.notify("exit", {});

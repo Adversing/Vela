@@ -1,0 +1,4 @@
+module app {
+I16 main() { Bool a = true;
+ret 0; }
+}

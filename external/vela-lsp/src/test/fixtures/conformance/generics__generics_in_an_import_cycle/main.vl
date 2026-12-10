@@ -1,0 +1,6 @@
+
+        module app {
+            import lib::left::{Twice};
+            I16 main() { ret Twice(21); }
+        }
+    

@@ -262,7 +262,9 @@ ret value;
     const first = signatureHelp(index, uri, positionAt(source, "first: 1", "first: ".length));
     expect(second?.activeParameter).toBe(1);
     expect(first?.activeParameter).toBe(0);
-    expect(second?.signatures[0]?.parameters?.map((parameter) => parameter.label)).toEqual(["first: I16", "second: I16"]);
+    // One call form: Init's parameters read like every function's, those of the effective OnAlloc.
+    expect(second?.signatures[0]?.parameters?.map((parameter) => parameter.label)).toEqual(["I16 first", "I16 second"]);
+    expect(second?.signatures[0]?.label).toBe("Box Init<Box>(I16 first, I16 second)");
     for (const parameter of second?.signatures[0]?.parameters ?? []) {
       expect(second?.signatures[0]?.label).toContain(String(parameter.label));
     }

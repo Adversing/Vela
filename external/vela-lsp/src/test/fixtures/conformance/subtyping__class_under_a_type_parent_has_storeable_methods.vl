@@ -11,10 +11,8 @@ module app {
 
     I16 main() {
         Sq q = Init<Sq>(s: 4);
-        Shape s = q;
-        I16 r = q.GetSize() * 10 + s.GetSize();
-        Free(q);
-        ret r;
+        Ref<Shape> s = q.Reference();
+        ret q.GetSize() * 10 + s.GetSize();
     }
     
 }

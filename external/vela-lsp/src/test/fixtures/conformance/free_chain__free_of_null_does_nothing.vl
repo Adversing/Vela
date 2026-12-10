@@ -1,0 +1,15 @@
+module app {
+
+    I16 log = 0;
+    class Base { OnFree { log = log + 1; } }
+    class Derived : Base { OnFree { log = log + 10; } }
+
+    I16 main() {
+        Ptr<Derived> none = null;
+        Free(none);
+        Ptr<Base> base = none;
+        Free(base);
+        ret log;
+    }
+    
+}

@@ -1,0 +1,17 @@
+
+        module app {
+            I16 log = 0;
+            class Res { I16 id; OnAlloc(I16 v) { id = v; } OnFree { log = log * 10 + id; } }
+            class Parent { OnFree { log = log * 10 + 3; } }
+            class Holder : Parent { Res part; OnAlloc() { part = Init<Res>(2); } OnFree { log = log * 10 + 1; } }
+            class Base { OnFree { log = log * 10 + 5; } }
+            class Derived : Base { OnFree { log = log * 10 + 4; } }
+            U0 Scope() { Holder h = Init<Holder>(); }
+            I16 main() {
+                Scope();
+                Ptr<Base> b = Init<Ptr<Derived>>();
+                Free(b);
+                ret log;
+            }
+        }
+    

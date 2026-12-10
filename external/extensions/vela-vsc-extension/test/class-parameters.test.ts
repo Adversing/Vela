@@ -13,42 +13,43 @@ type Position = { line: number; character: number };
 type Diagnostic = { severity?: number; message: string };
 type CompileResult = { ok: boolean; stdout?: string; stderr?: string; output?: string };
 
-describe("packaged class-reference semantics", () => {
-  it("serves source signatures and executes recursive fields, forward aliases and reference calls", async () => {
+// PROMPT 3.2: objects are values; Ptr<T> and Ref<T> are explicit. Each case keeps the property of its old
+// class-reference counterpart, written in the new model, and runs on the CPU when it has a value.
+describe("packaged object-model semantics", () => {
+  it("serves source signatures and executes recursive pointer fields, forward aliases and reference calls", async () => {
     const source = `module app {
       alias Earlier <- Later;
       class Holder {
         Earlier item;
-        OnAlloc(Node seed) { item = seed; }
-        Node Echo(Node p) { ret p; }
+        OnAlloc(Ptr<Node> seed) { item = seed; }
+        Ptr<Node> Echo(Ptr<Node> p) { ret p; }
       }
-      alias Later <- Node;
+      alias Later <- Ptr<Node>;
       class Node {
-        [[get, set]] Node next;
+        [[get, set]] Ptr<Node> next;
         I16 value;
-        OnAlloc(Node tail, I16 v) { next = tail; value = v; }
-        U0 Bump(Node p) { p.value += 1; }
+        OnAlloc(Ptr<Node> tail, I16 v) { next = tail; value = v; }
+        U0 Bump(Ref<Node> p) { p.value += 1; }
       }
-      I16 Read(Node p) { ret p.value; }
+      I16 Read(Ref<Node> p) { ret p.value; }
       Ptr<Ptr<Node>> Raw(Ptr<Ptr<Node>> p) { ret p; }
       I16 main() {
         Node a = Init<Node>(tail: null, v: 20);
-        Node b = Init<Node>(tail: a, v: 30);
-        Holder holder = Init<Holder>(seed: b);
-        Node same = holder.Echo(b.GetNext());
-        b.SetNext(a);
-        b.Bump(same);
-        Raw(null);
-        I16 result = Read(holder.item.next) + Read(a);
-        Free(holder); Free(b); Free(a);
+        Node b = Init<Node>(tail: a.Pointer(), v: 30);
+        Holder holder = Init<Holder>(seed: b.Pointer());
+        Ptr<Node> same = holder.Echo(b.GetNext());
+        b.SetNext(a.Pointer());
+        b.Bump(same[0].Reference());
+        Ptr<Ptr<Node>> none = Raw(null);
+        I16 result = Read(holder.item.next[0].Reference()) + Read(a.Reference());
         ret result;
       }
     }`;
     await withProject(source, {}, async (project) => {
       expect(await project.errors()).toEqual([]);
       for (const [call, offset, detail, signature] of [
-        ["holder.Echo(", 7, "Node Echo(Node p)", "Node Holder.Echo(Node p)"],
-        ["Read(holder", 0, "I16 Read(Node p)", "I16 Read(Node p)"],
+        ["holder.Echo(", 7, "Ptr<Node> Echo(Ptr<Node> p)", "Ptr<Node> Holder.Echo(Ptr<Node> p)"],
+        ["Read(holder", 0, "I16 Read(Ref<Node> p)", "I16 Read(Ref<Node> p)"],
         ["Raw(null)", 0, "Ptr<Ptr<Node>> Raw(Ptr<Ptr<Node>> p)", "Ptr<Ptr<Node>> Raw(Ptr<Ptr<Node>> p)"],
       ] as const) {
         const position = positionAt(source, call, offset);
@@ -69,20 +70,20 @@ describe("packaged class-reference semantics", () => {
       const constructor = await project.rpc.request<{ signatures: Array<{ label: string }> }>("textDocument/signatureHelp", {
         textDocument: { uri: project.uri }, position: positionAt(source, "Init<Holder>(", "Init<Holder>(".length),
       });
-      expect(constructor?.signatures[0]?.label).toBe("Ptr<Holder> Init<Holder>(seed: Node)");
+      expect(constructor?.signatures[0]?.label).toBe("Holder Init<Holder>(Ptr<Node> seed)");
       await project.expectRtlResult(42);
     });
   }, 60_000);
 
   it("resolves private imported constructor, field and method types without exposing the private alias", async () => {
+    // `other` is a copy of the item `api` holds; Echo reaches the item of `api` itself.
     const source = `module app {
       import lib::api::{Api, Make};
       I16 main() {
         Api api = Make();
-        Api other = Init<Api>(value: api.Get());
+        Api other = Init<Api>(value: api.Get()[0]);
         other.Echo(api.Get()).value += 1;
-        I16 result = api.Read();
-        Free(other); Free(api.item); Free(api);
+        I16 result = api.Read() + other.Read() - 41;
         ret result;
       }
     }`;
@@ -97,8 +98,8 @@ describe("packaged class-reference semantics", () => {
         [[visible]] class Api {
           [[visible]] Private item;
           OnAlloc(Private value) { item = value; }
-          [[visible]] Private Echo(Private value) { ret value; }
-          [[visible]] Private Get() { ret item; }
+          [[visible]] Ptr<Private> Echo(Ptr<Private> value) { ret value; }
+          [[visible]] Ptr<Private> Get() { ret item.Pointer(); }
           [[visible]] I16 Read() { ret item.value; }
         }
         [[visible]] Api Make() { ret Init<Api>(value: Init<Item>(v: 41)); }
@@ -108,7 +109,7 @@ describe("packaged class-reference semantics", () => {
       const help = await project.rpc.request<{ signatures: Array<{ label: string }> }>("textDocument/signatureHelp", {
         textDocument: { uri: project.uri }, position: positionAt(source, "other.Echo(", "other.Echo(".length),
       });
-      expect(help?.signatures[0]?.label).toBe("Private Api.Echo(Private value)");
+      expect(help?.signatures[0]?.label).toBe("Ptr<Private> Api.Echo(Ptr<Private> value)");
       await project.expectRtlResult(42);
       await project.replace("module app { import lib::api::{Api}; Private leaked = null; I16 main() { ret 0; } }");
       expect((await project.errors()).map((item) => item.message).join("\n")).toContain("unknown type 'Private'");
@@ -118,8 +119,9 @@ describe("packaged class-reference semantics", () => {
     });
   }, 60_000);
 
-  it("executes canonical Bool objects through bare class parameters", async () => {
+  it("executes stdlib Bool objects built from B8 values through class parameters", async () => {
     const source = `module app {
+      import stdlib::types::bool::{Bool};
       class Holder { Bool flag; OnAlloc(Bool p) { flag = p; } }
       Bool Echo(Bool p) { ret p; }
       I16 main() {
@@ -127,10 +129,9 @@ describe("packaged class-reference semantics", () => {
         Bool second = 1 < 2;
         Holder holder = Init<Holder>(p: first);
         holder.flag = second;
-        Bool same = first.And(Echo(holder.flag));
+        B8 same = first.And(Echo(holder.flag));
         I16 result = 0;
         if (same) { result = 42; }
-        Free(holder); Free(second); Free(first);
         ret result;
       }
     }`;
@@ -140,7 +141,7 @@ describe("packaged class-reference semantics", () => {
     });
   }, 60_000);
 
-  it("executes raw class receivers at their object addresses with multidispatch ordering intact", async () => {
+  it("executes receivers reached through pointers at their object addresses with multidispatch ordering intact", async () => {
     const source = `module app {
       class Box {
         I16 value;
@@ -148,18 +149,16 @@ describe("packaged class-reference semantics", () => {
         U0 Bump(I16 delta) { value += delta; }
         I16 Value() { ret value; }
       }
-      Box first = null;
-      Box second = null;
+      Box first = Init<Box>();
+      Box second = Init<Box>();
       I16 order = 0;
-      Box First() { order = order * 10 + 1; ret first; }
-      Box Second() { order = order * 10 + 2; ret second; }
+      Ptr<Box> First() { order = order * 10 + 1; ret first.Pointer(); }
+      Ptr<Box> Second() { order = order * 10 + 2; ret second.Pointer(); }
       I16 Delta() { order = order * 10 + 3; ret 1; }
       I16 main() {
-        first = Init<Box>();
-        second = Init<Box>();
-        {*First(), Second()[0]}.Bump(Delta());
-        I16 result = (*first).Value() + second[0].Value();
-        Free(second); Free(first);
+        {First()[0], Second()[0]}.Bump(Delta());
+        Ptr<Box> pointer = first.Pointer();
+        I16 result = pointer[0].Value() + second.Value();
         if (order != 312) { ret 0; }
         ret result;
       }
@@ -170,81 +169,79 @@ describe("packaged class-reference semantics", () => {
     });
   }, 60_000);
 
+  const bool = "import stdlib::types::bool::{Bool};";
   it.each([
-    ["nested pointer", "class Box {} U0 Take(Ptr<Ptr<Box>> p) {} I16 main() { Box value = null; Take(value); ret 0; }", "expects Ptr<Ptr<Box>>, got Box"],
-    ["pointer alias provenance", "class Box {} alias P <- Ptr<Box>; U0 Take(Ptr<P> p) {} I16 main() { P value = null; Take(value); ret 0; }", "expects Ptr<P>, got P"],
-    ["nominal identity", "class Box {} class Other {} U0 Take(Box p) {} I16 main() { Other value = null; Take(value); ret 0; }", "expects Box, got Other"],
-    ["Bool argument", `U0 Take(Bool p) {} I16 main() { Take(1); ret 0; }`, "expects Bool, got I16"],
-    ["Bool return", `Bool Bad() { ret 1; } I16 main() { ret 0; }`, "returns Bool, got I16"],
-    ["Bool assignment", `I16 main() { Bool flag = true; flag = 1; ret 0; }`, "cannot assign I16 to Bool"],
-    ["Bool constructor", `class Holder { OnAlloc(Bool p) {} } I16 main() { Holder h = Init<Holder>(p: 1); ret 0; }`, "expects Bool, got I16"],
+    ["nested pointer", "class Box {} U0 Take(Ptr<Ptr<Box>> p) {} I16 main() { Ptr<Box> value = null; Take(value); ret 0; }", "argument 1 of Take expects Ptr<Ptr<Box>>, got Ptr<Box>"],
+    ["pointer alias provenance", "class Box {} alias P <- Ptr<Box>; U0 Take(Ptr<P> p) {} I16 main() { P value = null; Take(value); ret 0; }", "argument 1 of Take expects Ptr<P>, got P"],
+    ["nominal identity", "class Box {} class Other {} U0 Take(Box p) {} I16 main() { Other value; Take(value); ret 0; }", "argument 1 of Take expects Box, got Other: objects are copied only between the same class; use value.Reference() or value.Pointer()"],
+    ["Bool argument", `${bool} U0 Take(Bool p) {} I16 main() { Take(1); ret 0; }`, "argument 1 of Take expects Bool, got I16"],
+    ["Bool return", `${bool} Bool Bad() { ret 1; } I16 main() { ret 0; }`, "function 'Bad' returns Bool, got I16"],
+    ["Bool assignment", `${bool} I16 main() { Bool flag = true; flag = 1; ret 0; }`, "cannot assign I16 to Bool"],
+    ["Bool constructor", `${bool} class Holder { OnAlloc(Bool p) {} } I16 main() { Holder h = Init<Holder>(p: 1); ret 0; }`, "argument 'p' of Init<Holder> expects Bool, got I16"],
   ])("rejects %s in both the packaged server and compiler", async (_name, body, expected) => {
     await withProject(`module app { ${body} }`, {}, async (project) => {
-      const diagnostics = (await project.errors()).map((item) => item.message).join("\n");
-      expect(diagnostics).toContain(expected);
+      expect((await project.errors()).map((item) => item.message.split("\n")[0])).toEqual([expected]);
       const compile = await project.compile();
       expect(compile.ok).toBe(false);
-      expect(compile.stderr).toContain(expected);
+      expect(compile.stderr).toContain(`error: ${expected}`);
     });
   }, 30_000);
 });
 
-describe("packaged canonical static Bool objects", () => {
-  it("resolves source-backed constants and executes object calls, returns, fields, short circuiting and Free", async () => {
+// PROMPT 3.0/3.6: the shared static Bool objects are gone. `true` and `false` are B8 literals, Bool is an
+// ordinary box class, and no runtime guard protects static memory.
+describe("packaged B8 literals and Bool box objects", () => {
+  it("types the literals as B8 values and executes calls, returns, fields and short circuiting", async () => {
     const source = `module app {
-      Bool Echo(Bool p) { ret p; }
-      Bool Small(I16 n) { ret n < 2; }
+      import stdlib::types::bool::{Bool};
+      B8 Echo(B8 p) { ret p; }
+      B8 Small(I16 n) { ret n < 2; }
       class Holder {
         Bool flag;
         OnAlloc(Bool p) { flag = p; }
-        Bool Get() { ret flag; }
+        B8 Get() { ret flag.GetValue(); }
       }
       I16 calls = 0;
-      Bool Touch() { calls += 1; ret true; }
+      B8 Touch() { calls += 1; ret true; }
       I16 main() {
-        Bool t = true;
-        Bool f = false;
+        B8 t = true;
+        B8 f = false;
         Holder holder = Init<Holder>(p: false);
         holder.flag = Echo(true);
-        Bool small = Small(1);
-        Bool result = (small && !false) || Touch();
-        if (false && Touch()) { ret 0; }
-        if (true || Touch()) { result = holder.Get(); }
-        Free(t); Free(f); Free(small); Free(result); Free(holder);
-        if (calls != 0) { ret 0; }
-        if (true.ToInt() != 1 || false.ToInt() != 0) { ret 0; }
-        ret Echo(result).ToInt() + 41;
+        B8 small = Small(1);
+        B8 result = (small && !f) || Touch();
+        if (f && Touch()) { ret 0; }
+        if (t || Touch()) { result = holder.Get(); }
+        if (calls != 0 || !result) { ret 0; }
+        ret 42;
       }
     }`;
     await withProject(source, {}, async (project) => {
       expect(await project.errors()).toEqual([]);
-      const position = positionAt(source, "Bool t = true;", "Bool t = ".length);
+      const position = positionAt(source, "B8 t = true;", "B8 t = ".length);
       const hover = await project.rpc.request<{ contents: { value: string } }>("textDocument/hover", {
         textDocument: { uri: project.uri }, position,
       });
-      expect(hover?.contents.value).toContain("[[static]] Bool true");
-      expect(hover?.contents.value).not.toContain("scalar Bool");
-      const definition = await project.rpc.request<{ uri: string } | Array<{ uri?: string; targetUri?: string }>>("textDocument/definition", {
+      expect(hover?.contents.value).toBe("`B8`");
+      const definition = await project.rpc.request<unknown>("textDocument/definition", {
         textDocument: { uri: project.uri }, position,
       });
-      const locations = Array.isArray(definition) ? definition : [definition];
-      expect(locations.some((location) => /^(?:vela-stdlib:\/types\/bool\.vl|file:.*\/stdlib\/types\/bool\.vl)$/.test(location?.uri ?? (location as { targetUri?: string })?.targetUri ?? ""))).toBe(true);
+      expect(definition === null || (Array.isArray(definition) && definition.length === 0), JSON.stringify(definition)).toBe(true);
       await project.expectRtlResult(42);
     });
   }, 60_000);
 
-  it("keeps explicit heap Bool objects mutable while predicate results are shared static objects", async () => {
+  it("keeps heap Bool objects mutable while predicates return B8 values", async () => {
     const source = `module app {
+      import stdlib::types::bool::{Bool};
+      import stdlib::types::int::{Int};
       I16 main() {
-        Bool owned = Init<Bool>(val: 2);
-        Ptr<I8> payload = Cast<Ptr<I8>>(owned);
-        payload[2] = 3;
+        Ptr<Bool> owned = Init<Ptr<Bool>>(val: true);
+        owned[0] = false;
         Int number = 0;
-        Bool predicate = number.IsZero();
-        Free(predicate);
-        Free(number);
-        Free(true); Free(false);
-        I16 result = owned.GetValue() + predicate.ToInt() + true.ToInt() + 37;
+        B8 predicate = number.IsZero();
+        I16 result = 0;
+        if (!owned.GetValue() && predicate) { result = 42; }
         Free(owned);
         ret result;
       }
@@ -255,35 +252,38 @@ describe("packaged canonical static Bool objects", () => {
     });
   }, 60_000);
 
-  it("traps an indirect attempt to overwrite a shared static Bool", async () => {
+  it("writes a Bool through a pointer cast without a runtime trap", async () => {
     const source = `module app {
-      U0 Overwrite(Bool p) { Ptr<I8> payload = Cast<Ptr<I8>>(p); payload[2] = 0; }
+      import stdlib::types::bool::{Bool};
+      U0 Overwrite(Ptr<Bool> p) { Ptr<B8> payload = Cast<Ptr<B8>>(p); payload[2] = false; }
       I16 main() {
         Bool shared = true;
-        Overwrite(shared);
+        Overwrite(shared.Pointer());
+        if (shared.GetValue()) { ret 0; }
         ret 42;
       }
     }`;
     await withProject(source, {}, async (project) => {
       expect(await project.errors()).toEqual([]);
-      await project.expectRtlResult(65535);
+      await project.expectRtlResult(42);
     });
   }, 60_000);
 
   it.each([
-    ["static binding", "true = false;"],
-    ["static payload", "pinned.flag = false;"],
-    ["static binding address", "Ptr<Ptr<Bool>> pointer = &true;"],
-  ])("rejects writes to %s in both server and compiler", async (_name, statement) => {
+    ["a literal", "Holder pinned = Init<Holder>(p: true);", "true = false;", "assignment '=' requires an assignable target"],
+    ["a [[static]] global", "[[static]] Holder pinned = Init<Holder>(p: true);", "pinned.flag = false;", "tag 'static' is not allowed on global 'pinned'"],
+    ["the address of a literal", "Holder pinned = Init<Holder>(p: true);", "Ptr<B8> pointer = &true;", "address-of requires an addressable expression"],
+  ])("rejects writing through %s in both server and compiler", async (_name, global, statement, expected) => {
     await withProject(`module app {
+      import stdlib::types::bool::{Bool};
       class Holder { [[visible]] Bool flag; OnAlloc(Bool p) { flag = p; } }
-      [[static]] Holder pinned = Init<Holder>(p: true);
+      ${global}
       I16 main() { ${statement} ret 0; }
     }`, {}, async (project) => {
-      expect((await project.errors()).map((diagnostic) => diagnostic.message).join("\n")).toMatch(/static/i);
+      expect((await project.errors()).map((diagnostic) => diagnostic.message.split("\n")[0])).toEqual([expected]);
       const compile = await project.compile();
       expect(compile.ok).toBe(false);
-      expect(compile.stderr).toMatch(/static/i);
+      expect(compile.stderr).toContain(`error: ${expected}`);
     });
   }, 30_000);
 });

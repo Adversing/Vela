@@ -1,0 +1,13 @@
+module app {
+    class Pair<A, B> {
+        A left;
+        B right;
+        OnAlloc(A l, B r) { left = l; right = r; }
+        B Right() { ret right; }
+    }
+
+    I16 main() {
+        Pair<U8, I16> pair = Init<Pair<U8, I16>>(3, 40);
+        ret Cast<I16>(pair.left) + pair.Right() - 1;
+    }
+}

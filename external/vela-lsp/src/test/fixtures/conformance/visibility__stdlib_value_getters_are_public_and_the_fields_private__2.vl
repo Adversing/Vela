@@ -1,1 +1,1 @@
-module app { I16 main() { Int n = 5; ret n.value; } }
+module app { import stdlib::types::int::{Int}; I16 main() { Int n = 5; ret n.value; } }

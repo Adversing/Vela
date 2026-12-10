@@ -5,7 +5,7 @@ module app {
     class Derived : Base { OnFree { log = log + 10; } }
 
     I16 main() {
-        Derived x = Init<Derived>();
+        Ptr<Derived> x = Init<Ptr<Derived>>();
         Free(x);
         ret log;
     }

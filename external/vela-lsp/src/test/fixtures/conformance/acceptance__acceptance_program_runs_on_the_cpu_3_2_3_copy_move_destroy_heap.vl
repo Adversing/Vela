@@ -1,0 +1,36 @@
+
+module app {
+    I16 log = 0;
+    class Res {
+        I16 id;
+        OnAlloc(I16 v) { id = v; }
+        OnFree { log = log * 10 + id; }
+    }
+    class Pt { I16 x; I16 y; OnAlloc(I16 a, I16 b) { x = a; y = b; } }
+    Res Make(I16 v) {
+        Res r = Init<Res>(v);
+        ret r;
+    }
+    I16 Sum(Pt p) {
+        p.x = 100;
+        ret p.x + p.y;
+    }
+    U0 Scope() {
+        Res a = Init<Res>(1);
+        Res b = Make(2);
+        if (true) {
+            Res c = Init<Res>(3);
+        }
+    }
+    I16 main() {
+        Pt q = Init<Pt>(1, 2);
+        Pt copy = q;
+        copy.x = 7;
+        I16 s = Sum(q);
+        Scope();
+        Ptr<Res> h = Init<Ptr<Res>>(4);
+        Free(h);
+        if (q.x != 1 || copy.x != 7 || s != 102) { ret 0; }
+        ret log;
+    }
+}

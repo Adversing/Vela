@@ -1,0 +1,5 @@
+module app {
+import stdlib::{math};
+import stdlib::{math};
+I16 main() { ret math::Abs(-1); }
+}

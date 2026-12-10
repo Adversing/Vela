@@ -31,3 +31,29 @@
 - Grammar scopes for path segments, import trees, tags, nested modules and the
   `OnAlloc(...) : Parent(...)` initializer; snippets for element imports,
   visible nested modules and parent initializers.
+- The language model of the bundled compiler and server: objects are values held
+  in variables, fields and arrays, with explicit `Ptr<T>` and `Ref<T>`; generic
+  classes and functions (`class Pair<A, B>`, `T Second<T>(...)`, `Array<T>`);
+  `B8` conditions and the `true`/`false` literals, with `Bool` an ordinary box
+  class; `[[static]]` class members reached as `Class::member`; one call form
+  with positional and named arguments.
+- The prelude is the source file `stdlib/core/prelude.vl`: its primitives and
+  `[[intrinsic]]` functions open read-only as `vela-stdlib:/core/prelude.vl`;
+  the separate builtins document is gone.
+- Warnings, matching the compiler, for duplicate, redundant and unused imports,
+  each with a quick fix that removes it.
+- Hover shows substituted instance members, inferred type arguments, `Self` as
+  the concrete class, and a class's size and copyability; navigation, rename
+  and highlight work on type parameters, prelude names (read-only) and members
+  reached through instances; completion offers prelude names, type parameters,
+  instance members after `.`, static members after `Class::` and parameter
+  names for named arguments; signature help follows `Init<T>(` and named
+  arguments; layout hints count objects held in line.
+- Quick fixes from the old model to the new one: `&t` to `t.Pointer()`, `*p` to
+  `p[0]`, `SizeOf(P)` to `SizeOf<P>()`, removing `Free(t)` of a local, and
+  `Ref<Base>`/`Init<Ptr<P>>` for objects of the wrong class or place.
+- The formatter writes `Array<P>` and `name: value` without inner spaces and
+  keeps a tag list on its own line.
+- Grammar scopes for type parameters and arguments, named arguments,
+  `primitive`, `Self` and the prelude's names; snippets for `SizeOf<T>()`, the
+  `Int` and `Array` imports, generic classes and functions, and `Init<Ptr<T>>`.

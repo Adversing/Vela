@@ -5,7 +5,7 @@ module app {
     I16 main() {
         Base b = Init<Base>();
         Derived d = Init<Derived>();
-        *b = *d;
+        b = d;
         ret 0;
     }
     

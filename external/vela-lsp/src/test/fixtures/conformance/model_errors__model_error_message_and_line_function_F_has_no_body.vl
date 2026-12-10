@@ -1,0 +1,4 @@
+module app {
+I16 F();
+I16 main() { ret 0; }
+}

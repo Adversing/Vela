@@ -1,9 +1,10 @@
 module app {
+    import stdlib::types::bool::{Bool};
     class Box {
-        I16 size = 1 < 2;
+        B8 small = 1 < 2;
     }
     I16 main() {
         Bool flag;
-        ret 0;
+        ret Cast<I16>(flag.GetValue());
     }
 }

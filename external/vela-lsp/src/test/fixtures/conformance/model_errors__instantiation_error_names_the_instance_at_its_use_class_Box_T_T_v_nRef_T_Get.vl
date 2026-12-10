@@ -1,0 +1,6 @@
+module app {
+class Box<T> { T v;
+Ref<T> Get() { ret Cast<Ref<T>>(Cast<I16>(self)); } }
+I16 main() { Box<I16> b;
+ret 0; }
+}

@@ -128,7 +128,7 @@ describe("Vela TextMate grammar", () => {
     expectToken(tokens, "ADD", "keyword.mnemonic.vela.asm");
     expectToken(tokens, "R1", "variable.language.register.vela.asm");
     expectToken(tokens, "ABS", "keyword.mnemonic.vela.asm");
-    expectToken(tokens, "Print", "support.function.builtin.vela");
+    expectToken(tokens, "Print", "support.function.prelude.vela");
     expectScopeForTextContaining(tokens, "invalid hash comment", "invalid.illegal.hash-comment.vela");
     expectNoCommentScopeForLine(tokens, "invalid hash comment");
     expectScopeForTextContaining(tokens, "slash comment", "comment.line.double-slash.vela");
@@ -251,7 +251,7 @@ describe("Vela TextMate grammar", () => {
       "    I16 Sum(Ptr<geo::Point> p) { ret 0; }",
       "    I16 main() {",
       "        pkg::geo::Point p = Init<pkg::geo::Point>(x: 1);",
-      "        I16 a = stdlib::math::Abs(-5) + geo::Origin + SizeOf(geo::Point);",
+      "        I16 a = stdlib::math::Abs(-5) + geo::Origin + SizeOf<geo::Point>();",
       "        ret Cast<geo::Point>(p).x;",
       "    }",
       "}",
@@ -273,7 +273,7 @@ describe("Vela TextMate grammar", () => {
     expectTokenOnLine(tokens, "Point", "entity.name.type.vela", "pkg::geo::Point p =");
     expectTokenOnLine(tokens, "p", "variable.other.readwrite.vela", "pkg::geo::Point p =");
     expectTokenOnLine(tokens, "Point", "entity.name.type.vela", "Ptr<geo::Point> p");
-    expectTokenOnLine(tokens, "Point", "entity.name.type.vela", "SizeOf(geo::Point)");
+    expectTokenOnLine(tokens, "Point", "entity.name.type.vela", "SizeOf<geo::Point>()");
   });
 
   it("scopes import trees with nested braces, `*` and a trailing comma", () => {
@@ -399,7 +399,7 @@ describe("Vela TextMate grammar", () => {
       "        I16 y = *p;",
       "        p[0] += 1;",
       "        {p, p}.Touch();",
-      "        I16 bits = Cast<I16>(SizeOf(Ptr<I16>));",
+      "        I16 bits = Cast<I16>(SizeOf<Ptr<I16>>());",
       "        ret y;",
       "    }",
       "}",
@@ -413,8 +413,8 @@ describe("Vela TextMate grammar", () => {
     expectToken(tokens, "OnFree", "keyword.declaration.vela");
     expectToken(tokens, "&", "keyword.operator.vela");
     expectToken(tokens, "+=", "keyword.operator.vela");
-    expectToken(tokens, "Cast", "support.function.builtin.vela");
-    expectToken(tokens, "SizeOf", "support.function.builtin.vela");
+    expectToken(tokens, "Cast", "support.function.prelude.vela");
+    expectToken(tokens, "SizeOf", "support.function.prelude.vela");
     expectToken(tokens, "global", "variable.other.readwrite.vela");
     expectToken(tokens, "y", "variable.other.readwrite.vela");
     expectNoToken(tokens, "global", "variable.other.member.vela", "I16 global = 7;");
@@ -549,18 +549,19 @@ describe("Vela TextMate grammar", () => {
       "    import stdlib::types::{int, bool};",
       "    class Shape {",
       "        [[get, set]] I16 width;",
+      "        [[static]] I16 count = 0;",
       "        OnAlloc(I16 w) { width = w; }",
       "    }",
       "    class Square : Shape {",
       "        I16 Area() { ret width * width; }",
       "    }",
-      "    [[static]] Bool ready = Init<Bool>(val: 1);",
+      "    Bool ready = Init<Bool>(val: true);",
       "    Word Twice(Handle h, Ptr<Shape> p) { ret h.Area(); }",
       "    I16 main() {",
       "        Shape s = Init<Shape>(w: 3);",
       "        Shape view = Cast<Shape>(s);",
-      "        Ptr<U8> bytes = Cast<Ptr<U8>>(Malloc(SizeOf(Shape)));",
-      "        U16 size = SizeOf(I16);",
+      "        Ptr<U8> bytes = Cast<Ptr<U8>>(Malloc(SizeOf<Shape>()));",
+      "        U16 size = SizeOf<I16>();",
       "        I16 total = s.Area();",
       "        ASM([[in]] R1 = total;) {",
       "            [[in]] R0 = total;",
@@ -572,17 +573,17 @@ describe("Vela TextMate grammar", () => {
     ]);
 
     // C.1
-    expectTokenOnLine(tokens, "static", "entity.other.attribute-name.vela", "[[static]] Bool ready");
+    expectTokenOnLine(tokens, "static", "entity.other.attribute-name.vela", "[[static]] I16 count");
     // C.2
     expectTokenOnLine(tokens, "Bool", "entity.name.type.vela", "Init<Bool>(val");
     expectTokenOnLine(tokens, "Shape", "entity.name.type.vela", "Init<Shape>(w: 3)");
     expectTokenOnLine(tokens, "Shape", "entity.name.type.vela", "Cast<Shape>(s)");
-    expectTokenOnLine(tokens, "Shape", "entity.name.type.vela", "SizeOf(Shape)");
+    expectTokenOnLine(tokens, "Shape", "entity.name.type.vela", "SizeOf<Shape>()");
     expectTokenOnLine(tokens, "Shape", "entity.name.type.vela", "Ptr<Shape> p");
     expectTokenOnLine(tokens, "U8", "entity.name.type.primitive.vela", "Cast<Ptr<U8>>");
-    expectTokenOnLine(tokens, "I16", "entity.name.type.primitive.vela", "SizeOf(I16)");
-    expectTokenOnLine(tokens, "Init", "support.function.builtin.vela", "Init<Shape>(w: 3)");
-    expectTokenOnLine(tokens, "SizeOf", "support.function.builtin.vela", "SizeOf(I16)");
+    expectTokenOnLine(tokens, "I16", "entity.name.type.primitive.vela", "SizeOf<I16>()");
+    expectTokenOnLine(tokens, "Init", "support.function.prelude.vela", "Init<Shape>(w: 3)");
+    expectTokenOnLine(tokens, "SizeOf", "support.function.prelude.vela", "SizeOf<I16>()");
     // C.3
     expectTokenOnLine(tokens, "Shape", "entity.other.inherited-class.vela", "class Square : Shape");
     expectTokenOnLine(tokens, "Square", "entity.name.type.class.vela", "class Square : Shape");
@@ -592,7 +593,7 @@ describe("Vela TextMate grammar", () => {
     expectTokenOnLine(tokens, "Handle", "entity.name.type.vela", "Handle h");
     expectTokenOnLine(tokens, "h", "variable.parameter.vela", "Handle h");
     expectTokenOnLine(tokens, "Shape", "entity.name.type.vela", "Ptr<Shape> p)");
-    expectTokenOnLine(tokens, "Bool", "entity.name.type.vela", "[[static]] Bool ready");
+    expectTokenOnLine(tokens, "Bool", "entity.name.type.vela", "Bool ready = Init");
     expectTokenOnLine(tokens, "I16", "entity.name.type.primitive.vela", "I16 total = s.Area()");
     expectTokenOnLine(tokens, "Ptr", "entity.name.type.primitive.vela", "Ptr<U8> bytes");
     expectNoToken(tokens, "Shape", "storage.type.vela", "Shape s = Init");
@@ -616,7 +617,7 @@ describe("Vela TextMate grammar", () => {
 
   // PROMPT 3.2A: the server no longer emits semantic tokens for lexical categories, so the grammar must colour each one.
   it("gives every lexical category the server leaves to TextMate a scope", () => {
-    const keywords = ["alias", "class", "else", "for", "if", "import", "module", "OnAlloc", "OnFree", "ret", "skeleton", "type", "while", "ASM"];
+    const keywords = ["alias", "class", "else", "for", "if", "import", "module", "OnAlloc", "OnFree", "primitive", "ret", "skeleton", "type", "while", "ASM"];
     const tokens = tokenize([
       "module app {",
       "    import stdlib::types::{int};",
@@ -624,6 +625,7 @@ describe("Vela TextMate grammar", () => {
       "    /* block comment */",
       "    /*@docs documentation comment */",
       "    alias Word <- I16;",
+      "    primitive Word8;",
       "    type Shape { skeleton I16 Area(); }",
       "    class Box {",
       "        Ptr<Box> next;",
@@ -708,6 +710,161 @@ describe("Vela TextMate grammar", () => {
     for (const primitive of ["U0", "Ptr", "U8", "F16", "I8", "U16"]) {
       expectToken(tokens, primitive, "entity.name.type.primitive.vela");
       expectNoToken(tokens, primitive, "storage.type", "module app");
+    }
+  });
+
+  // PROMPT 3.11: the forms of the new model.
+  it("scopes type parameters and their bounds in class, function and primitive declarations", () => {
+    const tokens = tokenize([
+      "module app {",
+      "    [[visible]] primitive Ref<T : Storeable>;",
+      "    class Pair<A, B> : Base<A> {",
+      "        A first;",
+      "        OnAlloc(A a) : Base<A>(a) { first = a; }",
+      "    }",
+      "    [[intrinsic, visible]] T Make<T : geo::Shape, U>(...);",
+      "    T Second<T>(T a, T b) { ret b; }",
+      "}",
+    ]);
+    expectTokenOnLine(tokens, "Ref", "entity.name.type.primitive.vela", "primitive Ref<T : Storeable>;");
+    expectTokenOnLine(tokens, "T", "entity.name.type.parameter.vela", "primitive Ref<T : Storeable>;");
+    expectTokenOnLine(tokens, "Storeable", "entity.name.type.vela", "primitive Ref<T : Storeable>;");
+    expectTokenOnLine(tokens, "Pair", "entity.name.type.class.vela", "class Pair<A, B>");
+    for (const parameter of ["A", "B"]) {
+      expectTokenOnLine(tokens, parameter, "entity.name.type.parameter.vela", "class Pair<A, B>");
+    }
+    expectTokenOnLine(tokens, "Base", "entity.other.inherited-class.vela", "class Pair<A, B> : Base<A>");
+    expectTokenOnLine(tokens, "Base", "entity.other.inherited-class.vela", "OnAlloc(A a) : Base<A>(a)");
+    expectTokenOnLine(tokens, "Make", "entity.name.function.vela", "T Make<T : geo::Shape, U>");
+    expectTokenOnLine(tokens, "geo", "entity.name.namespace.vela", "T Make<T : geo::Shape, U>");
+    expectTokenOnLine(tokens, "Shape", "entity.name.type.vela", "T Make<T : geo::Shape, U>");
+    expectTokenOnLine(tokens, "U", "entity.name.type.parameter.vela", "T Make<T : geo::Shape, U>");
+    expectTokenOnLine(tokens, "intrinsic", "entity.other.attribute-name.vela", "[[intrinsic, visible]]");
+    expectTokenOnLine(tokens, "Second", "entity.name.function.vela", "T Second<T>(T a, T b)");
+    expectTokenOnLine(tokens, "T", "entity.name.type.parameter.vela", "T Second<T>(T a, T b)");
+    expectTokenOnLine(tokens, "b", "variable.parameter.vela", "T Second<T>(T a, T b)");
+  });
+
+  it("scopes type arguments in declarations and casts, nested and qualified", () => {
+    const tokens = tokenize([
+      "module app {",
+      "    alias Cells <- Array<Ptr<I16>>;",
+      "    U0 Fill(Pair<U8, geo::Point> p, Ref<Array<I16>> cells) { }",
+      "    I16 main() {",
+      "        Pair<I16, Array<B8>> pair;",
+      "        Ptr<Pair<I16, U8>> q = Cast<Ptr<Pair<I16, U8>>>(Malloc(SizeOf<Pair<I16, U8>>()));",
+      "        ret 0;",
+      "    }",
+      "}",
+    ]);
+    expectTokenOnLine(tokens, "Array", "entity.name.type.vela", "alias Cells <- Array<Ptr<I16>>;");
+    expectTokenOnLine(tokens, "Ptr", "entity.name.type.primitive.vela", "alias Cells <- Array<Ptr<I16>>;");
+    expectTokenOnLine(tokens, "I16", "entity.name.type.primitive.vela", "alias Cells <- Array<Ptr<I16>>;");
+    expectTokenOnLine(tokens, "Pair", "entity.name.type.vela", "U0 Fill(Pair<U8, geo::Point> p");
+    expectTokenOnLine(tokens, "geo", "entity.name.namespace.vela", "U0 Fill(Pair<U8, geo::Point> p");
+    expectTokenOnLine(tokens, "Point", "entity.name.type.vela", "U0 Fill(Pair<U8, geo::Point> p");
+    expectTokenOnLine(tokens, "p", "variable.parameter.vela", "U0 Fill(Pair<U8, geo::Point> p");
+    expectTokenOnLine(tokens, "cells", "variable.parameter.vela", "Ref<Array<I16>> cells");
+    expectTokenOnLine(tokens, "B8", "entity.name.type.primitive.vela", "Pair<I16, Array<B8>> pair;");
+    expectTokenOnLine(tokens, "pair", "variable.other.readwrite.vela", "Pair<I16, Array<B8>> pair;");
+    expectTokenOnLine(tokens, "q", "variable.other.readwrite.vela", "Ptr<Pair<I16, U8>> q");
+    expectTokenOnLine(tokens, "Pair", "entity.name.type.vela", "Cast<Ptr<Pair<I16, U8>>>(");
+    expectTokenOnLine(tokens, "Pair", "entity.name.type.vela", "SizeOf<Pair<I16, U8>>()");
+    // Every angle bracket of a type argument list is its punctuation, never a comparison.
+    for (const lineText of ["Array<Ptr<I16>>;", "Pair<I16, Array<B8>> pair;", "Cast<Ptr<Pair<I16, U8>>>("]) {
+      const angles = tokens.filter((token) => token.lineText.includes(lineText) && /^[<>]+$/u.test(token.text));
+      expect(angles.length, lineText).toBeGreaterThan(0);
+      for (const angle of angles) {
+        expect(angle.scopes.some((scope) => scope.startsWith("punctuation.definition.typeparameters")), `${lineText}: ${angle.scopes.join(" ")}`).toBe(true);
+        expect(angle.scopes, lineText).not.toContain("keyword.operator.vela");
+      }
+    }
+  });
+
+  it("scopes type arguments of calls as the compiler reads `<`", () => {
+    const tokens = tokenize([
+      "module app {",
+      "    I16 main() {",
+      "        Pair<I16, U8> pair = Init<Pair<I16, U8>>(4, 5);",
+      "        I16 x = Second<Pair<I16, U8>>(pair, pair).first + geo::Make<I16>(1);",
+      "        ret a < b > (c);",
+      "        ret a < b && c > (d);",
+      "    }",
+      "}",
+    ]);
+    expectTokenOnLine(tokens, "Init", "support.function.prelude.vela", "Init<Pair<I16, U8>>(4, 5)");
+    expectTokenOnLine(tokens, "Pair", "entity.name.type.vela", "Init<Pair<I16, U8>>(4, 5)");
+    expectTokenOnLine(tokens, "U8", "entity.name.type.primitive.vela", "Init<Pair<I16, U8>>(4, 5)");
+    expectTokenOnLine(tokens, "Pair", "entity.name.type.vela", "Second<Pair<I16, U8>>(pair, pair)");
+    expectTokenOnLine(tokens, "<", "punctuation.definition.typeparameters.begin.vela", "Second<Pair<I16, U8>>(pair, pair)");
+    expectNoToken(tokens, "Second", "entity.name.type", "Second<Pair<I16, U8>>(pair, pair)");
+    expectTokenOnLine(tokens, "geo", "entity.name.namespace.vela", "geo::Make<I16>(1)");
+    expectTokenOnLine(tokens, "I16", "entity.name.type.primitive.vela", "geo::Make<I16>(1)");
+    // `<` opens type arguments only before a closed list followed by `(`.
+    expectTokenOnLine(tokens, "b", "entity.name.type.vela", "ret a < b > (c);");
+    expectTokenOnLine(tokens, "<", "keyword.operator.vela", "ret a < b && c > (d);");
+    expectTokenOnLine(tokens, ">", "keyword.operator.vela", "ret a < b && c > (d);");
+    expectNoToken(tokens, "b", "entity.name.type", "ret a < b && c > (d);");
+  });
+
+  it("scopes primitive, true, false and Self", () => {
+    const tokens = tokenize([
+      "module app {",
+      "    [[visible]] primitive B8;",
+      "    class Node {",
+      "        Ptr<Self> Me() { ret self.Pointer(); }",
+      "        Self Copy() { ret self; }",
+      "    }",
+      "    B8 main() { ret true && !false; }",
+      "}",
+    ]);
+    expectTokenOnLine(tokens, "primitive", "keyword.declaration.vela", "primitive B8;");
+    expectTokenOnLine(tokens, "B8", "entity.name.type.primitive.vela", "primitive B8;");
+    expectTokenOnLine(tokens, "Self", "entity.name.type.self.vela", "Ptr<Self> Me()");
+    expectTokenOnLine(tokens, "Me", "entity.name.function.vela", "Ptr<Self> Me()");
+    expectTokenOnLine(tokens, "Self", "entity.name.type.self.vela", "Self Copy()");
+    expectTokenOnLine(tokens, "Copy", "entity.name.function.vela", "Self Copy()");
+    expectTokenOnLine(tokens, "true", "constant.language.boolean.vela", "ret true && !false;");
+    expectTokenOnLine(tokens, "false", "constant.language.boolean.vela", "ret true && !false;");
+  });
+
+  it("scopes the names of named arguments", () => {
+    const tokens = tokenize([
+      "module app {",
+      "    I16 main() {",
+      "        P one = Init<P>(seed: 1);",
+      "        Pair<U8, I16> p = Init<Pair<U8, I16>>(3, y0 : 4);",
+      "        Print(value: geo::Origin);",
+      "        ret Clamp(x, low: 0, high: 9);",
+      "    }",
+      "}",
+    ]);
+    for (const [name, lineText] of [["seed", "(seed: 1)"], ["y0", "(3, y0 : 4)"], ["value", "Print(value:"], ["low", "low: 0"], ["high", "high: 9"]] as const) {
+      expectTokenOnLine(tokens, name, "variable.parameter.argument.vela", lineText);
+      expectNoToken(tokens, name, "entity.name.type", lineText);
+    }
+    expectTokenOnLine(tokens, ":", "punctuation.separator.colon.vela", "(seed: 1)");
+    expectTokenOnLine(tokens, "geo", "entity.name.namespace.vela", "Print(value: geo::Origin)");
+    expectNoToken(tokens, "geo", "variable.parameter.argument.vela", "Print(value: geo::Origin)");
+  });
+
+  it("colours the prelude's names as library types and functions, never as keywords", () => {
+    const types = ["U0", "U8", "I8", "U16", "I16", "F16", "B8", "Ptr", "Ref"];
+    const functions = ["Init", "Cast", "SizeOf", "Free", "Print", "Malloc"];
+    const tokens = tokenize([
+      "module app {",
+      `    U0 Use(${types.map((name, index) => `${name === "Ptr" || name === "Ref" ? `${name}<I16>` : name} v${index}`).join(", ")}) { }`,
+      `    U0 Call() { ${functions.map((name) => `${name}(x);`).join(" ")} }`,
+      "}",
+    ]);
+    for (const name of types) {
+      expectToken(tokens, name, "entity.name.type.primitive.vela");
+    }
+    for (const name of functions) {
+      expectToken(tokens, name, "support.function.prelude.vela");
+    }
+    for (const token of tokens.filter((candidate) => [...types, ...functions].includes(candidate.text))) {
+      expect(token.scopes.some((scope) => scope.startsWith("keyword.")), `${token.text}: ${token.scopes.join(" ")}`).toBe(false);
     }
   });
 });

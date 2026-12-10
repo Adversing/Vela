@@ -1,0 +1,12 @@
+
+        module app {
+            I16 main() {
+                Ptr<I16> p = Malloc(2);
+                I16 n = 0;
+                for (p[0] = 5; n < 1; Free(p)) {
+                    n = p[0];
+                }
+                ret n;
+            }
+        }
+    

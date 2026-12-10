@@ -9,7 +9,7 @@ module app {
         I16 Who() { ret 2; }
     }
 
-    Derived global = null;
+    Ptr<Derived> global = null;
     I16 main() { Ptr<Ptr<Derived>> dd = &global; Ptr<Ptr<Base>> bb = dd; ret 0; }
     
 }

@@ -1,0 +1,5 @@
+module app {
+I16 main() { I16 x = 1;
+Ptr<I16> p = x.Pointer();
+ret 0; }
+}

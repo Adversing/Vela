@@ -4,6 +4,6 @@ module b {
     [[visible]] class B {
         [[visible]] I16 Value() { ret 1; }
     }
-    [[visible]] I16 Read(a::A x) { B up = x; ret up.Value(); }
-    [[visible]] I16 Twice(B y) { ret y.Value() * 2; }
+    [[visible]] I16 Read(Ref<a::A> x) { Ref<B> up = x; ret up.Value(); }
+    [[visible]] I16 Twice(Ref<B> y) { ret y.Value() * 2; }
 }

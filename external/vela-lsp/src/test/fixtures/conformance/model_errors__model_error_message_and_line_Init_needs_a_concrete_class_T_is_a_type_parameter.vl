@@ -1,0 +1,4 @@
+module app {
+class Holder<T> { U0 Make() { T t = Init<T>(); } }
+I16 main() { ret 0; }
+}

@@ -1,0 +1,5 @@
+module app {
+class Counter { [[static]] I16 Get() { ret 1; } }
+I16 main() { Counter c = Init<Counter>();
+ret c.Get(); }
+}

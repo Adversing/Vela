@@ -15,6 +15,8 @@ export const velaRoot = resolve("..", "..");
 
 export interface CompilerVerdict {
   ok: boolean;
+  /** The warnings of an accepted program, as `file:line: text`; the compiler prints them only on success. */
+  warnings: string[];
   message?: string;
   hint?: string;
   file?: string;
@@ -54,7 +56,9 @@ export async function compilerVerdict(testCase: ConformanceCase): Promise<Compil
       stdlibRoot: testCase.stdlibParent,
     });
     if (result.ok) {
-      return { ok: true };
+      const warnings = [...result.stdout.matchAll(/^warning: (.*)\r?\n --> (.*):(\d+):\d+\s*$/gmu)]
+        .map((match) => `${pathKey(match[2]!)}:${match[3]}: ${match[1]!.trim()}`);
+      return { ok: true, warnings };
     }
     const message = /^error: (.*)$/mu.exec(result.stderr)?.[1]?.trim();
     const location = /^ --> (.*):(\d+):(\d+)\s*$/mu.exec(result.stderr);
@@ -64,6 +68,7 @@ export async function compilerVerdict(testCase: ConformanceCase): Promise<Compil
     }
     return {
       ok: false,
+      warnings: [],
       message,
       hint,
       file: location ? pathKey(location[1]!) : undefined,
@@ -95,7 +100,19 @@ export function lspVerdict(testCase: ConformanceCase): LspVerdict {
 export function conformanceProblems(compiler: CompilerVerdict, lsp: LspVerdict): string[] {
   const lspMessages = lsp.entryErrors.map((diagnostic) => `${diagnostic.range.start.line}: ${diagnostic.message}`);
   if (compiler.ok) {
-    return lspMessages.length === 0 ? [] : [`compiler accepts, LSP reports ${JSON.stringify(lspMessages)}`];
+    if (lspMessages.length > 0) {
+      return [`compiler accepts, LSP reports ${JSON.stringify(lspMessages)}`];
+    }
+    // The same warnings: on the same line of the same file, with the compiler's text.
+    const lspWarnings = [...lsp.diagnosticsByFile].flatMap(([file, diagnostics]) => diagnostics
+      .filter((diagnostic) => diagnostic.severity === DiagnosticSeverity.Warning)
+      .map((diagnostic) => `${file}:${diagnostic.range.start.line}: ${diagnostic.message}`));
+    const missing = compiler.warnings.filter((warning) => !lspWarnings.includes(warning));
+    const extra = lspWarnings.filter((warning) => !compiler.warnings.includes(warning));
+    return [
+      ...missing.map((warning) => `compiler warning '${warning}' has no LSP warning with that text on that line`),
+      ...extra.map((warning) => `LSP warning '${warning}' is not a compiler warning`),
+    ];
   }
   if (lspMessages.length === 0) {
     return [`compiler rejects (${compiler.message} at ${compiler.file}:${compiler.line}), LSP reports no error`];

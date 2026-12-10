@@ -1,0 +1,6 @@
+module app {
+class P { I16 x; }
+I16 main() { P p = Init<P>();
+Print(p);
+ret 0; }
+}

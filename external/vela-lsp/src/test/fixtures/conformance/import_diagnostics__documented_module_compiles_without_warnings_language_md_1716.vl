@@ -1,0 +1,14 @@
+module app {
+    I16 absAsm(I16 x) {
+        I16 out = 0;
+        ASM(
+            [[in]] R0 = x;
+            [[out]] R0 = out;
+        ) {
+            ABS R0, R0
+        }
+        ret out;
+    }
+
+    I16 main() { ret absAsm(-42); }
+}

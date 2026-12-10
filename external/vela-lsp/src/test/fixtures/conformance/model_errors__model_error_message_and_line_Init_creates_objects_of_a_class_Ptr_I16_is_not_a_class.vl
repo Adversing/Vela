@@ -1,0 +1,4 @@
+module app {
+I16 main() { Ptr<I16> q = Init<Ptr<I16>>();
+ret 0; }
+}

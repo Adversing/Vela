@@ -1,0 +1,18 @@
+module app {
+    class Counter {
+        I16 value;
+        [[static]] I16 created = 0;
+        [[static]] Counter instance = Init<Counter>();
+
+        OnAlloc() { created++; }
+
+        [[visible, static]] Ref<Counter> GetInstance() { ret instance.Reference(); }
+        [[visible]] I16 Next() { value++; ret value; }
+    }
+
+    I16 main() {
+        I16 a = Counter::GetInstance().Next();
+        I16 b = Counter::GetInstance().Next();
+        ret Counter::created * 100 + b * 10 + a;
+    }
+}

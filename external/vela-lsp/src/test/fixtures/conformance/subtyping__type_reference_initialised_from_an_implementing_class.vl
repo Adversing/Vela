@@ -9,6 +9,6 @@ module app {
         I16 Area() { ret side * side; }
     }
 
-    I16 main() { Shape s = Init<Sq>(s: 3); I16 area = s.Area(); Free(s); ret area; }
+    I16 main() { Ptr<Shape> s = Init<Ptr<Sq>>(s: 3); I16 area = s.Area(); Free(s); ret area; }
     
 }

@@ -1,0 +1,4 @@
+module app {
+class Counter { I16 value; [[static]] I16 Get() { ret value; } }
+I16 main() { ret 0; }
+}

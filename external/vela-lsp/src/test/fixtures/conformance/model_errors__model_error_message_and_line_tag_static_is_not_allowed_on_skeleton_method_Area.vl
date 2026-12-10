@@ -1,0 +1,4 @@
+module app {
+type Shape { [[static]] skeleton I16 Area(); }
+I16 main() { ret 0; }
+}

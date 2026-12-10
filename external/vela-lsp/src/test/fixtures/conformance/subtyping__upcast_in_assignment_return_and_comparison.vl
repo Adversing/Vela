@@ -9,11 +9,11 @@ module app {
         I16 Who() { ret 2; }
     }
 
-    Base Make() { ret Init<Derived>(); }
+    Ptr<Base> Make() { ret Init<Ptr<Derived>>(); }
     I16 main() {
-        Derived d = Init<Derived>();
-        Base b = Make();
-        Base same = null;
+        Ptr<Derived> d = Init<Ptr<Derived>>();
+        Ptr<Base> b = Make();
+        Ptr<Base> same = null;
         same = d;
         I16 r = 0;
         if (same == d) { r = r + 1; }

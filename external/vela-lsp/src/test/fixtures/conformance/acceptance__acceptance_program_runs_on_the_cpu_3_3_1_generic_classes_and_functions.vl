@@ -1,0 +1,23 @@
+
+module app {
+    import stdlib::types::array::{Array};
+    class P { I16 x; OnAlloc(I16 v) { x = v; } }
+    class Pair<A, B> {
+        A left;
+        B right;
+        OnAlloc(A l, B r) { left = l; right = r; }
+        B Right() { ret right; }
+    }
+    T Pick<T>(B8 first, T a, T b) { if (first) { ret a; } ret b; }
+    I16 main() {
+        Array<P> items = Init<Array<P>>(cap: 4);
+        items.Push(Init<P>(5));
+        items.Push(Init<P>(6));
+        Pair<U8, P> pair = Init<Pair<U8, P>>(3, items.Get(1));
+        I16 r = Pick(true, items.Get(0), pair.Right()).x * 100
+              + Pick<I16>(false, 1, pair.left) * 10
+              + items.GetLength();
+        items.At(0).x = 9;
+        ret r + items.Get(0).x * 1000;
+    }
+}

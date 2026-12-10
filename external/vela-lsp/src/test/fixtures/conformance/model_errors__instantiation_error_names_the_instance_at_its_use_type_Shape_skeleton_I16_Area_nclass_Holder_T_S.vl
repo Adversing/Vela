@@ -1,0 +1,6 @@
+module app {
+type Shape { skeleton I16 Area(); }
+class Holder<T : Shape> { T item; }
+I16 main() { Holder<I16> h = Init<Holder<I16>>();
+ret 0; }
+}

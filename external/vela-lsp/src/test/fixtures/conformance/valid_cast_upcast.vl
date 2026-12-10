@@ -9,10 +9,8 @@ module app {
     }
     I16 main() {
         Square q = Init<Square>(w: 3);
-        Shape s = q;
-        Shape t = Cast<Shape>(q);
-        I16 area = s.Area() + t.Area();
-        Free(q);
-        ret area;
+        Ref<Shape> s = q.Reference();
+        Ptr<Shape> t = q.Pointer();
+        ret s.Area() + t.Area();
     }
 }

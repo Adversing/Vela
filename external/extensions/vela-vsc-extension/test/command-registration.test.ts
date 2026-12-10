@@ -33,7 +33,8 @@ describe("command registration", () => {
 
     expect(source).toContain("{ language: \"vela\", scheme: \"file\" }");
     expect(source).toContain("{ language: \"vela\", scheme: \"vela-stdlib\" }");
-    expect(source).toContain("{ language: \"vela\", scheme: \"vela-builtin\" }");
+    // The prelude is a stdlib file (vela-stdlib:/core/prelude.vl): no builtins document remains.
+    expect(source).not.toContain("vela-builtin");
     expect(source).not.toContain("{ language: \"vela-asm\"");
   });
 

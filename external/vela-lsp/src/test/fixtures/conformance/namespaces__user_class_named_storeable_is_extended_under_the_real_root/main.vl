@@ -4,8 +4,6 @@ module app {
     class Child : Storeable { I16 y; }
     I16 main() {
         Child c = Init<Child>();
-        I16 r = c.Get() * 10 + c.GetSize();
-        Free(c);
-        ret r;
+        ret c.Get() * 10 + c.GetSize();
     }
 }

@@ -1,0 +1,7 @@
+module app {
+    I16 Diff(I16 a, I16 b) { ret a - b; }
+
+    I16 main() {
+        ret Diff(b: 1, a: 9) * 10 + Diff(5, b: 3);
+    }
+}

@@ -1,0 +1,5 @@
+module app {
+class A { Ptr<Self> Me() { ret self; } }
+class B : A { Ptr<A> Me() { ret null; } }
+I16 main() { ret 0; }
+}

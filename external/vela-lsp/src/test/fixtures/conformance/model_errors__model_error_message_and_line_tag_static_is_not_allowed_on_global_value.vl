@@ -1,0 +1,4 @@
+module app {
+[[static]] I16 value = 1;
+I16 main() { ret 0; }
+}

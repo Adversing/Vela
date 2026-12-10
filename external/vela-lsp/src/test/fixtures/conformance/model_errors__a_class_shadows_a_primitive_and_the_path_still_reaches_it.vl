@@ -1,0 +1,13 @@
+
+module app {
+    class I16 {
+        U8 low;
+        OnAlloc(U8 v) { low = v; }
+    }
+
+    stdlib::core::prelude::I16 main() {
+        I16 boxed = Init<I16>(4);
+        stdlib::core::prelude::I16 plain = 3;
+        ret plain * 10 + Cast<stdlib::core::prelude::I16>(boxed.low);
+    }
+}

@@ -1,0 +1,3 @@
+module app {
+I16 main() { ret 0; }
+}

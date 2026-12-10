@@ -1,0 +1,5 @@
+module app {
+class P { I16 x; }
+I16 F(Self s) { ret 0; }
+I16 main() { ret 0; }
+}

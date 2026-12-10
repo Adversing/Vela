@@ -51,10 +51,10 @@ describe("inline ASM rules of the code generator", () => {
   });
 });
 
-describe("conditions on a dereferenced Bool", () => {
-  const bool = "    import stdlib::types::{bool};\n";
-  // PROMPT 3.6: `*false` is the Bool object itself, which is never a value, whatever the condition.
-  const objectValue = "a Bool object cannot be used as a value; objects are used by reference";
+describe("conditions take a B8", () => {
+  const bool = "    import stdlib::types::bool::{Bool};\n";
+  // PROMPT 3.6: `false` is a B8 value, not a pointer, so `*false` is rejected on its operand, whatever the condition.
+  const notPointer = "dereference requires a pointer, got B8";
   it.each([
     "        if (*false) { ret 1; }",
     "        while (*false) { ret 1; }",
@@ -63,10 +63,18 @@ describe("conditions on a dereferenced Bool", () => {
     "        if (*false || true) { ret 1; }",
     "        if (!*false) { ret 1; }",
   ])("rejects %s", (body) => {
-    expect(errors(body, bool)).toEqual([{ message: objectValue, text: "*false", line: 4 }]);
+    expect(errors(body, bool)).toEqual([{ message: notPointer, text: "false", line: 4 }]);
   });
 
-  it("keeps accepting Bool references", () => {
-    expect(errors("        Bool flag = true;\n        if (flag && !false || flag.Not()) { ret 1; }\n        while (true) { ret 2; }", bool)).toEqual([]);
+  it.each([
+    ["        Bool flag = true; if (flag) { ret 1; }", "condition must be B8, got Bool", "flag"],
+    ["        I16 n = 1; if (n) { ret 1; }", "condition must be B8, got I16", "n"],
+    ["        Bool flag = true; Ptr<Bool> p = flag.Pointer(); if (*p) { ret 1; }", "cannot dereference a pointer to an object with *; use p.x or p[0]", "*p"],
+  ])("rejects a condition that is not a B8: %s", (body, message, text) => {
+    expect(errors(body, bool)).toEqual([{ message, text, line: 4 }]);
+  });
+
+  it("accepts B8 conditions, from literals, comparisons and methods of a Bool", () => {
+    expect(errors("        Bool flag = true;\n        if (flag.IsTrue() && !false || flag.Not()) { ret 1; }\n        while (true) { ret 2; }", bool)).toEqual([]);
   });
 });

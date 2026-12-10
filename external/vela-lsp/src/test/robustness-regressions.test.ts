@@ -125,7 +125,8 @@ describe("server and workspace robustness", () => {
         : encodedUri;
       const source = "module app { I16 CanonicalProbe() { ret 1; } I16 main() { ret CanonicalProbe(); } }";
       const index = new WorkspaceIndex(join(tempRoot, "server"));
-      index.configure([tempRoot], {});
+      // Every analysis loads the prelude from the stdlib.
+      index.configure([tempRoot], { stdlibPath: resolve("..", "..", "stdlib") });
 
       const first = index.updateOpenDocument(windowsVariant, source, 1);
       const second = index.updateOpenDocument(canonicalUri, source, 2);
@@ -139,14 +140,16 @@ describe("server and workspace robustness", () => {
       expect(() => index.updateOpenDocument(`${canonicalUri}?revision=1`, source, 3)).toThrow(/query or fragment/i);
       expect(() => index.updateOpenDocument(`${canonicalUri}#fragment`, source, 3)).toThrow(/query or fragment/i);
       expect(index.canonicalUri("https://example.test/CanonicalProbe.vl")).toBe("https://example.test/CanonicalProbe.vl");
-      expect(index.allFiles()).toHaveLength(1);
+      // One workspace file for every spelling of its URI; the stdlib files the analysis loads are the default library.
+      const workspaceFiles = () => index.allFiles().filter((state) => !state.defaultLibrary);
+      expect(workspaceFiles()).toHaveLength(1);
       const definitions = index.allSymbols().filter((symbol) => symbol.name === "CanonicalProbe");
       expect(definitions).toHaveLength(1);
       expect(index.referencesFor(definitions[0]!.id, false)).toHaveLength(1);
       expect(index.diagnostics(windowsVariant)).toEqual(index.diagnostics(canonicalUri));
 
       index.removeFile(encodedUri);
-      expect(index.allFiles()).toHaveLength(0);
+      expect(workspaceFiles()).toHaveLength(0);
       expect(index.allSymbols().filter((symbol) => symbol.name === "CanonicalProbe")).toHaveLength(0);
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
@@ -253,7 +256,8 @@ describe("server and workspace robustness", () => {
     let remover: ReturnType<typeof spawn> | undefined;
     try {
       const index = new WorkspaceIndex(join(tempRoot, "server"));
-      index.configure([tempRoot], {});
+      // Every analysis loads the prelude from the stdlib.
+      index.configure([tempRoot], { stdlibPath: resolve("..", "..", "stdlib") });
       const stableUri = pathToFileURL(join(tempRoot, "stable.vl")).toString();
       index.indexWorkspace();
       writeFileSync(join(tempRoot, "stable.vl"), "module stable { I16 RefreshedProbe() { ret 1; } I16 main() { ret RefreshedProbe(); } }");

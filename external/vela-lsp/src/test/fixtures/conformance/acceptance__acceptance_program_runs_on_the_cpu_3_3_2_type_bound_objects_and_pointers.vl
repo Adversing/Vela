@@ -1,0 +1,41 @@
+
+module app {
+    type Shape { skeleton I16 Area(); }
+    class Square : Shape {
+        I16 side;
+        OnAlloc(I16 s) { side = s; }
+        I16 Area() { ret side * side; }
+    }
+    class Rect : Shape {
+        I16 w;
+        I16 h;
+        OnAlloc(I16 a, I16 b) { w = a; h = b; }
+        I16 Area() { ret w * h; }
+    }
+    class Shelf<T : Shape> {
+        Ptr<T> items;
+        I16 count;
+        OnAlloc(I16 cap) { items = Malloc(cap * SizeOf<T>()); }
+        U0 Add(T item) { items[count] = item; count++; }
+        I16 Total() {
+            I16 sum = 0;
+            I16 i = 0;
+            while (i < count) { sum = sum + items[i].Area(); i++; }
+            ret sum;
+        }
+        OnFree { Free<U0>(items); }
+    }
+    I16 main() {
+        Ptr<Square> sq = Init<Ptr<Square>>(3);
+        Ptr<Rect> rc = Init<Ptr<Rect>>(2, 5);
+        Shelf<Ptr<Shape>> mixed = Init<Shelf<Ptr<Shape>>>(2);
+        mixed.Add(sq);
+        mixed.Add(rc);
+        Shelf<Square> squares = Init<Shelf<Square>>(1);
+        squares.Add(Init<Square>(4));
+        I16 r = mixed.Total() * 100 + squares.Total();
+        Free(sq);
+        Free(rc);
+        ret r;
+    }
+}

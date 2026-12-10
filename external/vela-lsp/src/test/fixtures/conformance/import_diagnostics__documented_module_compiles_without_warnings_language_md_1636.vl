@@ -1,0 +1,21 @@
+module app {
+    type Drawable {
+        skeleton U0 Draw();
+    }
+
+    class Circle : Drawable {
+        U0 Draw() { Print(1); }
+    }
+
+    class Square : Drawable {
+        U0 Draw() { Print(2); }
+    }
+
+    I16 main() {
+        Circle c = Init<Circle>();
+        Ptr<Square> s = Init<Ptr<Square>>();
+        {c, s}.Draw();
+        Free(s);
+        ret 0;
+    }
+}

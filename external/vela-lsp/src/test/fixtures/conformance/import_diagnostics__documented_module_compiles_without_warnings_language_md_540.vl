@@ -1,0 +1,19 @@
+module app {
+    class Base {
+        I16 Who() { ret 1; }
+    }
+
+    class Derived : Base {
+        I16 Who() { ret 2; }
+    }
+
+    I16 Use(Ref<Base> b) { ret b.Who(); }
+
+    I16 main() {
+        Derived d = Init<Derived>();
+        Ptr<Base> p = d.Pointer();             // upcast
+        Ptr<Derived> back = Cast<Ptr<Derived>>(p);
+        Ptr<U0> raw = p;
+        ret Use(d.Reference()) + back.Who() + Cast<Ptr<Base>>(raw).Who();
+    }
+}

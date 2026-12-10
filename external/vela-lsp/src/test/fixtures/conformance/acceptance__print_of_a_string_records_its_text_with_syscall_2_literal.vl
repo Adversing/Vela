@@ -1,0 +1,19 @@
+
+        module app {
+            import stdlib::types::string::{String};
+
+            class P {
+                I16 n;
+                OnAlloc(I16 v) { n = v; }
+                String Describe() {
+                    if (n == 7) { ret "seven"; }
+                    ret "other";
+                }
+            }
+
+            I16 main() {
+                Print("Vela");
+                ret 0;
+            }
+        }
+    

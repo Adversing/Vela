@@ -322,6 +322,16 @@ for locals, at the end of the statement for temporaries, at the return of a
 function for its by-value parameters, and before an assignment overwrites an
 object. `Free` calls it through the vtable, so the dynamic class decides.
 
+A temporary built in the right operand of `&&` or `||` is destroyed on that
+operand's path, right after the operand's `B8` value is computed and before
+the branch on it, so a short-circuited operand destroys nothing. Other
+temporaries of the statement are still destroyed at its end.
+
+An assignment through `p[i]`, with `p` a `Ptr` or a `Ref`, overwrites an object
+whose class may be a subclass of the static one. When the static class needs
+destruction, the compiler calls the destruction word of the object's vtable,
+as `Free` does, then copies the new object, vtable included.
+
 ### Vtable Layout
 
 ```text
@@ -352,8 +362,12 @@ A virtual call loads the object's vtable pointer, reads the selected method
 slot, places the target address in `R12`, and branches through the runtime
 helper identified internally as `__vdispatch`.
 
-A call on an object value knows the class and is always direct. A call through
-a `Ptr` or a `Ref` is direct when devirtualization proves the concrete class,
+A call on an object in an exact place knows the class and is always direct.
+Exact places are locals, by-value parameters, globals, static fields,
+temporaries and the fields of any object. `p[i]`, with `p` a `Ptr` or a `Ref`,
+is not exact: the object may be of a subclass, so a call on it, also as a
+target of `{a, b}.M()`, is virtual like a call through `p`. A call through
+a `Ptr`, a `Ref` or `p[i]` is direct when devirtualization proves the concrete class,
 or when every class below the pointer's static class or `type` shares one
 implementation of the slot.
 
@@ -496,7 +510,7 @@ removes arithmetic identities such as addition by zero.
 
 ### Devirtualization
 
-A call on an object value is direct from the start. The devirtualizer
+A call on an object in an exact place is direct from the start. The devirtualizer
 recognizes heap objects allocated by `__malloc` and initialized with a known
 vtable. A virtual call can become a direct call only when the
 receiver's class is known on every reachable incoming path. Conflicting class

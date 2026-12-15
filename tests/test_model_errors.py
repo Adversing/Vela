@@ -24,6 +24,15 @@ def failure(body: str) -> SemanticError:
     return caught.value
 
 
+# The declarations of the temporary-address cases: lines 2-6.
+TEMPORARIES = (
+    "class Cell { I16 v; OnAlloc(I16 x) { v = x; } }\n"
+    "Cell Make() { ret Init<Cell>(7); }\n"
+    "class Pair { Cell c; OnAlloc() { c = Init<Cell>(2); } }\n"
+    "Pair MakePair() { ret Init<Pair>(); }\n"
+    "Ptr<Cell> g = null;\n"
+)
+
 CASES = [
     # §3.1 prelude
     ("primitive Foo;\nI16 main() { ret 0; }",
@@ -82,6 +91,21 @@ CASES = [
      "stores the address of local 'p', which is destroyed when main returns", 6),
     ("class P { I16 x; }\nI16 main() { P p = Init<P>();\nFree(p.Pointer());\nret 0; }",
      "frees the address of local 'p', which is destroyed when main returns", 4),
+    # P0.3 addresses of temporaries
+    (TEMPORARIES + "Ptr<Cell> F() { ret Init<Cell>(1).Pointer(); }\nI16 main() { ret 0; }",
+     "returns the address of a temporary Cell, which is destroyed at the end of the statement", 7),
+    (TEMPORARIES + "I16 main() { Ptr<Cell> p = Make().Pointer();\nret 0; }",
+     "stores the address of a temporary Cell, which is destroyed at the end of the statement", 7),
+    (TEMPORARIES + "I16 main() { Ptr<Cell> p = null;\np = Init<Cell>(3).Pointer();\nret 0; }",
+     "stores the address of a temporary Cell, which is destroyed at the end of the statement", 8),
+    (TEMPORARIES + "I16 main() { g = Make().Pointer();\nret 0; }",
+     "stores the address of a temporary Cell, which is destroyed at the end of the statement", 7),
+    (TEMPORARIES + "I16 main() { Free(Make().Pointer());\nret 0; }",
+     "frees the address of a temporary Cell, which is destroyed at the end of the statement", 7),
+    (TEMPORARIES + "I16 main() { Ptr<Cell> p = MakePair().c.Pointer();\nret 0; }",
+     "stores the address of a temporary Pair, which is destroyed at the end of the statement", 7),
+    (TEMPORARIES + "I16 main() { Ref<Cell> r = Make().Reference();\nret 0; }",
+     "stores the address of a temporary Cell, which is destroyed at the end of the statement", 7),
     # §3.2 static members
     ("class P { I16 x; [[static]] I16 Get() { ret self.x; } }\nI16 main() { ret 0; }",
      "'self' is not available in a static method", 2),

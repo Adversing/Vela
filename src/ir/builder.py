@@ -253,6 +253,17 @@ class IRBuilder:
     def _destroy(self, addr: str, ct: ClassType) -> None:
         self._call(f"{ct.name}.{DESTROY_METHOD}", [addr])
 
+    def _destroy_virtual(self, addr: str, static: ClassType | TypeDeclType) -> None:
+        """Destroy the object at ``addr`` as its dynamic class, through the vtable's destruction slot."""
+        self._emit(IRInstr(op=IROp.PARAM, src1=addr, imm=0))
+        self._emit(IRInstr(op=IROp.VCALL, dest=self._tmp(), src1=addr, label=DESTROY_METHOD,
+                           imm=DESTROY_SLOT, arg_count=1, receiver_class=static.name))
+
+    def _is_exact(self, place: Expr) -> bool:
+        """Whether the object in ``place`` has exactly its static class: all but `p[i]` through a Ptr or Ref."""
+        return not (isinstance(place, IndexExpr)
+                    and isinstance(self._concrete(place.obj.inferred_type), (PtrType_, RefType)))
+
     def _destroy_all(self, skip: str | None = None) -> None:
         for scope in reversed(self._scopes):
             for addr, ct in reversed(scope):
@@ -417,7 +428,11 @@ class IRBuilder:
         self._store(value, addr, ty)
 
     def _assign_object(self, target: Expr, value: Expr, ct: ClassType) -> None:
-        """Destroy the object in the place, then copy or move the new one into it."""
+        """Destroy the object in the place, then copy or move the new one into it.
+
+        Through `p[i]` the object there may be of a subclass: it is destroyed as its dynamic class.
+        A copyable class destroys nothing, so `p[i]` may still fill `Malloc` memory with one.
+        """
         destructible = self._tc.is_destructible(ct)
         if not destructible and not self._is_temporary(value) and isinstance(
                 self._concrete(value.inferred_type), ClassType):
@@ -428,8 +443,10 @@ class IRBuilder:
         staged = self._frame(ct)
         self._build_object_into(value, staged, ct)
         addr = self._place_addr(target)
-        if destructible:
+        if destructible and self._is_exact(target):
             self._destroy(addr, ct)
+        elif destructible:
+            self._destroy_virtual(addr, ct)
         self._copy(ct, staged, addr)
 
     def _apply_compound_op(self, op: str, lhs: str, rhs: str, ty: VelaType) -> str:
@@ -546,6 +563,12 @@ class IRBuilder:
         self._emit(IRInstr(op=IROp.CMP, src1=value, src2=self._const(0)))
         self._emit(IRInstr(op=IROp.BRANCH_EQ, label=false_label))
 
+    def _build_operand_branch(self, expr: Expr, false_label: str) -> None:
+        """`_build_branch` for an operand that may not run: its temporaries end on its own path."""
+        saved, self._temps = self._temps, []
+        self._build_branch(expr, false_label)
+        self._temps = saved
+
     def _makes_temporaries(self, node: object) -> bool:
         if isinstance(node, (CallExpr, MethodCallExpr)):
             ty = self._concrete(node.inferred_type)
@@ -566,12 +589,12 @@ class IRBuilder:
         if isinstance(expr, BinaryExpr):
             if expr.op == "&&":
                 self._build_condition(expr.left, false_label)
-                self._build_condition(expr.right, false_label)
+                self._build_operand_branch(expr.right, false_label)
                 return
             if expr.op == "||":
                 right_label = f"__or_{self._next_uid()}_true"
                 self._build_condition_true(expr.left, right_label)
-                self._build_condition(expr.right, false_label)
+                self._build_operand_branch(expr.right, false_label)
                 self._emit(IRInstr(op=IROp.LABEL, label=right_label))
                 return
             if expr.op in ("==", "!=") and isinstance(self._concrete(expr.left.inferred_type), ClassType):
@@ -895,8 +918,8 @@ class IRBuilder:
         slot = self._object_result(expr.inferred_type, dest)
         args = [obj, *([slot] if slot is not None else []), *values]
         result = self._tmp()
-        if isinstance(receiver, ClassType):
-            # An object by value has exactly its static class: call the implementation directly.
+        if isinstance(receiver, ClassType) and self._is_exact(expr.obj):
+            # An object in an exact place has exactly its static class: call the implementation directly.
             entry = self._tc.vtables[receiver.name].entry_at(
                 self._tc.vtables[receiver.name].slot_for(expr.method))
             self._call(entry.mangled_name, args, result)
@@ -950,7 +973,7 @@ class IRBuilder:
                     value = copy
                 values.append(value)
             receiver = self._concrete(target.inferred_type)
-            if isinstance(receiver, ClassType):
+            if isinstance(receiver, ClassType) and self._is_exact(target):
                 vt = self._tc.vtables[receiver.name]
                 self._call(vt.entry_at(vt.slot_for(expr.method)).mangled_name, [obj, *values], self._tmp())
             else:
@@ -1012,9 +1035,7 @@ class IRBuilder:
         end_label = f"__free_skip_{self._next_uid()}"
         self._emit(IRInstr(op=IROp.CMP, src1=pointer, src2=self._const(0)))
         self._emit(IRInstr(op=IROp.BRANCH_EQ, label=end_label))
-        self._emit(IRInstr(op=IROp.PARAM, src1=pointer, imm=0))
-        self._emit(IRInstr(op=IROp.VCALL, dest=self._tmp(), src1=pointer, label=DESTROY_METHOD,
-                           imm=DESTROY_SLOT, arg_count=1, receiver_class=pointee.name))
+        self._destroy_virtual(pointer, pointee)
         self._call("__free", [pointer])
         self._emit(IRInstr(op=IROp.LABEL, label=end_label))
 

@@ -1716,6 +1716,7 @@ class TypeChecker:
         ty = self._var_type(node)
         if node.initializer is not None:
             self._check_conversion(ty, node.initializer, "init")
+            self._reject_temporary_address("stores", node.initializer)
             self._require_static_initializer(node, ty)
         if self._current_instance is None or not self._current_instance.abstract:
             self.globals.append((node.key, ty, node.initializer))
@@ -2026,6 +2027,7 @@ class TypeChecker:
         origin = None
         if stmt.initializer is not None:
             self._check_conversion(ty, stmt.initializer, "init")
+            self._reject_temporary_address("stores", stmt.initializer)
             origin = self._local_address(stmt.initializer)
         elif isinstance(ty, RefType):
             raise SemanticError(f"a {ty} variable needs an initializer", stmt.location,
@@ -2074,6 +2076,7 @@ class TypeChecker:
                     hint="compound assignment is integer and F16 arithmetic",
                 )
         self._check_conversion(target_ty, stmt.value, "assign")
+        self._reject_temporary_address("stores", stmt.value)
         origin = self._local_address(stmt.value)
         if origin is None:
             return
@@ -2105,6 +2108,7 @@ class TypeChecker:
                 hint="use 'ret;' or change the function return type",
             )
         self._check_conversion(expected, stmt.value, "return", actual=actual)
+        self._reject_temporary_address("returns", stmt.value)
         origin = self._local_address(stmt.value)
         if origin is not None:
             raise self._dangling_error("returns", origin, stmt.value)
@@ -2802,6 +2806,7 @@ class TypeChecker:
                     span=self._expr_span(value),
                     hint="only values returned by Malloc, Init<Ptr<T>>, null, or pointer expressions can be freed",
                 )
+            self._reject_temporary_address("frees", value)
             origin = self._local_address(value)
             if origin is not None:
                 raise self._dangling_error("frees", origin, value)
@@ -3037,6 +3042,28 @@ class TypeChecker:
             span=self._expr_span(expr),
             hint="keep objects that must outlive the call on the heap, as with Init<Ptr<T>>(...)",
         )
+
+    def _temporary_address(self, expr: Expr | None) -> VelaType | None:
+        """The class of the temporary whose memory ``expr``, a Ptr or Ref, points into; None if it does not."""
+        if not (isinstance(expr, MethodCallExpr) and self._returns_self_address(expr)):
+            return None
+        if isinstance(expr.obj.inferred_type, (PtrType_, RefType)):
+            return self._temporary_address(expr.obj)
+        root = expr.obj
+        while isinstance(root, FieldAccessExpr) and is_object(root.obj.inferred_type):
+            root = root.obj
+        return root.inferred_type if self._is_temporary_object(root) else None
+
+    def _reject_temporary_address(self, verb: str, expr: Expr | None) -> None:
+        """The address of a temporary is only an argument or a receiver within its statement."""
+        temporary = self._temporary_address(expr)
+        if temporary is not None:
+            raise SemanticError(
+                f"{verb} the address of a temporary {temporary}, which is destroyed at the end of the statement",
+                getattr(expr, "location", None),
+                span=self._expr_span(expr),
+                hint=f"bind the object to a local first, or build it on the heap with Init<Ptr<{temporary}>>(...)",
+            )
 
     # -------------------------------------------------------------------- ASM
 

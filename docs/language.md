@@ -490,8 +490,10 @@ the object, vtable included; `GetSize()` reads the same size from the vtable.
 
 On a `Ptr<Point>` or a `Ref<Point>`, `.field` and `.Method()` reach the object
 pointed to, like `->` in C, and a call through them is virtual. `p[i]` is the
-`i`-th object, with stride `SizeOf<Point>()`. Indexing a `Ptr<Base>` that
-points to `Derived` objects with `p[i]`, `i != 0`, is undefined, as in C++.
+`i`-th object, with stride `SizeOf<Point>()`. A call through `p[i]` is virtual
+too: `p[0].Speak()` runs the same method as `p.Speak()`, since the object may
+be of a subclass. Indexing a `Ptr<Base>` that points to `Derived` objects with
+`p[i]`, `i != 0`, is undefined, as in C++.
 
 `*` and `&` apply only to values that are not objects: primitives, `Ptr` and
 `Ref` (section 10). `t.Pointer()` and `t.Reference()` give the address of an
@@ -915,6 +917,12 @@ of its statement: `I16 n = Make().Get();` destroys the result of `Make()`
 after reading it. Objects of copyable classes need no destruction and generate
 no code for it (section 12).
 
+A temporary created in the right operand of `&&` or `||`, which may not be
+evaluated, is destroyed at the end of that operand, and only when the operand
+was evaluated: in `if (ready && Make().Ok())`, the result of `Make()` is
+destroyed after `Ok()` returns when `ready` holds, and never built otherwise.
+The operand's value is a `B8`, so nothing can keep a reference to it.
+
 ### Assignment
 
 An assignment target shall be a variable, field, dereference, or indexed
@@ -927,6 +935,13 @@ element. The supported assignment operators are:
 Assigning to an object place (`t = ...`, `p.f = ...`, `p[i] = ...`) first
 destroys the object there, then copies or moves the new one in. For a class
 that is not copyable the assigned value shall be a temporary.
+
+Through `p[i]`, where `p` is a `Ptr<C>` or a `Ref<C>`, the object there may be
+of a subclass of `C`. When `C` is not copyable, it is destroyed through the
+vtable, as `Free` does, so the `OnFree` of its dynamic class runs. The new
+object is then copied or moved in, vtable included: after the assignment the
+object has the class of the assigned value. A copyable `C` destroys nothing,
+so `p[i]` can also fill `Malloc` memory, where no object lives yet (section 10).
 
 ## 9. Expressions
 
@@ -1074,6 +1089,28 @@ It is a compile-time error when a local address:
 
 Passing a local address as an argument is allowed. The limits of this check
 are listed in section 17.
+
+The **address of a temporary** is the result of a method that returns
+`Ptr<Self>` or `Ref<Self>`, such as `Pointer()` and `Reference()`, called on a
+temporary object (the object result of a function, of a method or of
+`Init<C>`) or on a field, at any depth, of one. The temporary is destroyed at
+the end of its statement, so its address is usable only within that
+statement: as an argument of a call, as in `Use(Make().Pointer())`, or as the
+receiver of `.field` or `.Method()`, as in `Make().Pointer().v`. With `C` the
+class of the temporary (`Pair` in `MakePair().c.Pointer()`), it is a
+compile-time error when the address of a temporary:
+
+- initializes a variable, a global or a static field, or is assigned to any
+  place: `stores the address of a temporary C, which is destroyed at the end of the statement`;
+- is returned with `ret`:
+  `returns the address of a temporary C, which is destroyed at the end of the statement`;
+- is passed to `Free`:
+  `frees the address of a temporary C, which is destroyed at the end of the statement`.
+
+The hint is `bind the object to a local first, or build it on the heap with
+Init<Ptr<C>>(...)`. An address taken through a receiver that is already a
+pointer is not the address of a temporary: with `Ptr<Cell> Heap()`,
+`Ptr<Cell> h = Heap().Pointer();` is valid.
 
 ### Autoboxing
 
@@ -1757,3 +1794,7 @@ module app {
   cannot be assigned into it; build such objects with `Init<Ptr<T>>`.
 - Indexing with `p[i]`, `i != 0`, a `Ptr<Base>` that points to `Derived`
   objects is undefined.
+- Assigning through `p[i]` destroys the object there only when the static
+  class of `p[i]` is not copyable: with a copyable `Base` and a `Derived` that
+  declares `OnFree`, `p[0] = ...` does not run that `OnFree`, because `Malloc`
+  memory filled through `p[i]` holds no object to destroy.

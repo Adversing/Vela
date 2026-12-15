@@ -1,0 +1,16 @@
+
+module app {
+    import stdlib::types::array::{Array};
+    I16 main() {
+        I16 i = 0;
+        B8 flag = false;
+        while (i < 50) {
+            if (flag && Init<Array<I16>>(4).IsEmpty()) { }
+            flag = !flag;
+            i++;
+        }
+        Array<I16> a = Init<Array<I16>>(4);
+        a.Push(7);
+        ret a.Get(0);
+    }
+}

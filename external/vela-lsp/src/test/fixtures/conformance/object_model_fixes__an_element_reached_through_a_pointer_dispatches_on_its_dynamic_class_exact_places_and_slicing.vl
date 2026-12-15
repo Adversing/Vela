@@ -1,0 +1,17 @@
+
+module app {
+    class Animal { I16 a; I16 Speak() { ret 1; } }
+    class Dog : Animal {
+        I16 b;
+        OnAlloc() { b = 40; }
+        I16 Speak() { ret 2 + b; }
+    }
+    class Pen { Animal pet; }
+    I16 main() {
+        Ptr<Animal> p = Init<Ptr<Dog>>();
+        Animal a = p[0];
+        Ptr<Animal> q = a.Pointer();
+        Ptr<Pen> pens = Init<Ptr<Pen>>();
+        ret q.Speak() * 1000 + pens[0].pet.Speak() * 100 + p.Speak();
+    }
+}

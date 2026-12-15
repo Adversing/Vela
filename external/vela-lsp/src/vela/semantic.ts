@@ -2338,6 +2338,7 @@ class Analyzer {
     const type = this.varType(node);
     if (node.initializer) {
       this.checkConversion(type, node.initializer, "init");
+      this.rejectTemporaryAddress("stores", node.initializer);
       this.requireStaticInitializer(node, type, node.initializer);
     }
   }
@@ -2668,6 +2669,7 @@ class Analyzer {
       this.checkStorage(type, `local variable '${stmt.name}'`, stmt.nameRange, "local");
       if (stmt.initializer) {
         this.checkConversion(type, stmt.initializer, "init");
+        this.rejectTemporaryAddress("stores", stmt.initializer);
         origin = this.localAddress(stmt.initializer);
       } else if (type.kind === "ref") {
         throw semanticError("vela.sem.refInitializer", `a ${typeToString(type)} variable needs an initializer`, stmt.nameRange,
@@ -2718,6 +2720,7 @@ class Analyzer {
       }
     }
     this.checkConversion(targetType, stmt.value, "assign");
+    this.rejectTemporaryAddress("stores", stmt.value);
     const origin = this.localAddress(stmt.value);
     if (origin === undefined) {
       return;
@@ -2748,6 +2751,7 @@ class Analyzer {
         "use 'ret;' or change the function return type");
     }
     this.checkConversion(expected, stmt.value, "return", actual);
+    this.rejectTemporaryAddress("returns", stmt.value);
     const origin = this.localAddress(stmt.value);
     if (origin !== undefined) {
       throw this.danglingError("returns", origin, stmt.value);
@@ -3398,6 +3402,7 @@ class Analyzer {
         throw semanticError("vela.sem.freeNonPointer", `Free expects a pointer, got ${typeToString(actual)}`, value.range,
           "only values returned by Malloc, Init<Ptr<T>>, null, or pointer expressions can be freed");
       }
+      this.rejectTemporaryAddress("frees", value);
       const origin = this.localAddress(value);
       if (origin !== undefined) {
         throw this.danglingError("frees", origin, value);
@@ -3653,6 +3658,33 @@ class Analyzer {
     return semanticError("vela.sem.danglingAddress",
       `${verb} the address of local '${origin}', which is destroyed when ${this.currentFunction?.name ?? "<unknown>"} returns`, expr.range,
       "keep objects that must outlive the call on the heap, as with Init<Ptr<T>>(...)");
+  }
+
+  /** The class of the temporary whose memory `expr`, a Ptr or Ref, points into; undefined if it does not. */
+  private temporaryAddress(expr: ExprNode): VelaType | undefined {
+    if (expr.kind !== "MethodCallExpr" || !this.returnsSelfAddress(expr)) {
+      return undefined;
+    }
+    const receiver = expr.obj.inferredType;
+    if (receiver?.kind === "ptr" || receiver?.kind === "ref") {
+      return this.temporaryAddress(expr.obj);
+    }
+    let root = expr.obj;
+    while (root.kind === "FieldAccessExpr" && root.obj.inferredType !== undefined && isObject(root.obj.inferredType)) {
+      root = root.obj;
+    }
+    return this.isTemporaryObject(root) ? root.inferredType : undefined;
+  }
+
+  /** The address of a temporary is only an argument or a receiver within its statement. */
+  private rejectTemporaryAddress(verb: "returns" | "stores" | "frees", expr: ExprNode): void {
+    const temporary = this.temporaryAddress(expr);
+    if (temporary !== undefined) {
+      const name = typeToString(temporary);
+      throw semanticError("vela.sem.danglingAddress",
+        `${verb} the address of a temporary ${name}, which is destroyed at the end of the statement`, expr.range,
+        `bind the object to a local first, or build it on the heap with Init<Ptr<${name}>>(...)`);
+    }
   }
 
   // ---------------------------------------------------------------------- ASM

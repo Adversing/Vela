@@ -1,0 +1,18 @@
+
+module app {
+    I16 total = 0;
+    class Animal {
+        I16 Speak() { ret 1; }
+        U0 Count() { total = total + 1; }
+    }
+    class Dog : Animal {
+        I16 Speak() { ret 2; }
+        U0 Count() { total = total + 10; }
+    }
+    I16 main() {
+        Ptr<Animal> p = Init<Ptr<Dog>>();
+        Animal a = Init<Animal>();
+        {p[0], a}.Count();
+        ret p[0].Speak() * 1000 + p.Speak() * 100 + total;
+    }
+}

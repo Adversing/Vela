@@ -1,0 +1,21 @@
+
+module app {
+    I16 log = 0;
+    class Animal {
+        I16 a;
+        OnFree { log = log * 10 + 1; }
+        I16 Speak() { ret 1; }
+    }
+    class Dog : Animal {
+        I16 b;
+        OnFree { log = log * 10 + 2; }
+        I16 Speak() { ret 2; }
+    }
+    I16 main() {
+        Ptr<Animal> p = Init<Ptr<Dog>>();
+        p[0] = Init<Animal>();
+        I16 after = p.Speak();
+        Free(p);
+        ret log * 10 + after;
+    }
+}

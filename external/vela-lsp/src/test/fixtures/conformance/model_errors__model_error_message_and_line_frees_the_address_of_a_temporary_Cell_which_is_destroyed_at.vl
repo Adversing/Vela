@@ -1,0 +1,9 @@
+module app {
+class Cell { I16 v; OnAlloc(I16 x) { v = x; } }
+Cell Make() { ret Init<Cell>(7); }
+class Pair { Cell c; OnAlloc() { c = Init<Cell>(2); } }
+Pair MakePair() { ret Init<Pair>(); }
+Ptr<Cell> g = null;
+I16 main() { Free(Make().Pointer());
+ret 0; }
+}

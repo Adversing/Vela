@@ -1,0 +1,13 @@
+
+module app {
+    class Cell { I16 v; OnAlloc(I16 x) { v = x; } }
+    Cell Make() { ret Init<Cell>(7); }
+    Ptr<Cell> heap = null;
+    Ptr<Cell> Heap() { ret heap; }
+    I16 Get(Ptr<Cell> c) { ret c.v; }
+    I16 main() {
+        heap = Init<Ptr<Cell>>(3);
+        Ptr<Cell> h = Heap().Pointer();
+        ret Get(Init<Cell>(5).Pointer()) * 100 + Make().Pointer().v * 10 + h.v;
+    }
+}

@@ -1,0 +1,16 @@
+
+module app {
+    import stdlib::types::array::{Array};
+    I16 log = 0;
+    class Animal { I16 a; I16 Speak() { ret 1; } }
+    class Dog : Animal { OnFree { log = log + 1; } I16 Speak() { ret 2; } }
+    I16 main() {
+        Ptr<I16> junk = Cast<Ptr<I16>>(Malloc(8));
+        junk[0] = 12345;
+        junk[1] = 4321;
+        Free<U0>(Cast<Ptr<U0>>(junk));
+        Array<Animal> xs = Init<Array<Animal>>(2);
+        xs.Push(Init<Animal>());
+        ret xs.Get(0).Speak() * 10 + log;
+    }
+}

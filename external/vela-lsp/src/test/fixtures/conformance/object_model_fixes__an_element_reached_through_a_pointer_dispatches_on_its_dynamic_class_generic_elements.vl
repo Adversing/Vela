@@ -1,0 +1,11 @@
+
+module app {
+    import stdlib::types::array::{Array};
+    class Animal { I16 a; I16 Speak() { ret 1; } }
+    class Dog : Animal { I16 Speak() { ret 2; } }
+    I16 main() {
+        Array<Animal> xs = Init<Array<Animal>>(2);
+        xs.Push(Init<Animal>());
+        ret xs.At(0).Speak() * 10 + xs.Get(0).Speak();
+    }
+}

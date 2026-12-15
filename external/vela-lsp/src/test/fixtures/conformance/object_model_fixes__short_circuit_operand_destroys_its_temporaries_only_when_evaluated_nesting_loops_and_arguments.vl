@@ -1,0 +1,33 @@
+
+module app {
+
+    I16 freed = 0;
+    class T {
+        I16 v;
+        OnAlloc(I16 x) { v = x; }
+        OnFree { freed = freed + 1; }
+        B8 Ok() { ret true; }
+    }
+    T Make() { ret Init<T>(1); }
+
+    B8 Id(B8 x) { ret x; }
+    I16 main() {
+        B8 no = false;
+        B8 yes = true;
+        if (no && (no || Make().Ok())) { }
+        I16 nested = freed;
+        if (yes && (no || Make().Ok())) { }
+        nested = nested * 10 + freed;
+        I16 before = freed;
+        I16 i = 0;
+        while (i < 5 && Make().Ok()) { i++; }
+        I16 loop = freed - before;
+        before = freed;
+        B8 r1 = Id(no && Make().Ok());
+        B8 r2 = Id(yes && Make().Ok());
+        I16 values = 0;
+        if (r2) { values = 1; }
+        if (r1) { values = values + 10; }
+        ret nested * 1000 + loop * 100 + (freed - before) * 10 + values;
+    }
+}

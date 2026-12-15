@@ -57,3 +57,12 @@
 - Grammar scopes for type parameters and arguments, named arguments,
   `primitive`, `Self` and the prelude's names; snippets for `SizeOf<T>()`, the
   `Int` and `Array` imports, generic classes and functions, and `Init<Ptr<T>>`.
+- Fix: a temporary in the right operand of `&&` or `||` is destroyed only when
+  that operand is evaluated, never when it is short-circuited.
+- Fix: a call on `p[i]` through a `Ptr` or a `Ref` is virtual, like `p.M()`, also
+  in `{p[0], a}.M()`; assigning to `p[i]` of a class that is not copyable
+  destroys the object there as its dynamic class, then copies the new one,
+  vtable included.
+- Fix: storing, returning or freeing the address of a temporary, as in
+  `Ref<Array<I16>> r = Init<Array<I16>>(4).Reference();`, is a compile error in
+  the compiler and the server alike.

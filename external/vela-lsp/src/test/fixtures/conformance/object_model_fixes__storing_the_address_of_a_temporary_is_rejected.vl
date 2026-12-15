@@ -1,0 +1,11 @@
+
+module app {
+    import stdlib::types::array::{Array};
+    I16 main() {
+        Ref<Array<I16>> r = Init<Array<I16>>(4).Reference();
+        Array<I16> other = Init<Array<I16>>(4);
+        other.Push(9);
+        r.Push(1);
+        ret other.Get(0);
+    }
+}

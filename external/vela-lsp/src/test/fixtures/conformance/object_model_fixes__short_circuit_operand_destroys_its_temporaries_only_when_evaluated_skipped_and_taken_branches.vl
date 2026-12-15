@@ -1,0 +1,27 @@
+
+module app {
+
+    I16 freed = 0;
+    class T {
+        I16 v;
+        OnAlloc(I16 x) { v = x; }
+        OnFree { freed = freed + 1; }
+        B8 Ok() { ret true; }
+    }
+    T Make() { ret Init<T>(1); }
+
+    B8 Both(B8 flag) { ret flag && Make().Ok(); }
+    I16 main() {
+        B8 no = false;
+        B8 yes = true;
+        if (no && Make().Ok()) { ret 900; }
+        if (yes || Make().Ok()) { }
+        B8 b = no && Make().Ok();
+        B8 c = Both(false);
+        while (no && Make().Ok()) { }
+        I16 skipped = freed;
+        if (yes && Make().Ok()) { }
+        B8 d = Both(true);
+        ret skipped * 100 + freed;
+    }
+}

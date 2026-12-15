@@ -1735,7 +1735,7 @@ module app {
 
 - Declarations whose names begin with `__` are reserved.
 - Imports cannot rename (`as`) or re-export, and paths cannot start with
-  `self::`, `super::` or `crate::`.
+  `self::`, `super::` or `module::`.
 - Heap memory is managed by hand with `Init<Ptr<T>>`, `Malloc` and `Free`;
   objects in variables are destroyed automatically.
 - Pointer indexing has no bounds checks.

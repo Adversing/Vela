@@ -1,0 +1,24 @@
+
+module app {
+    class Cell { I16 v; OnAlloc(I16 x) { v = x; } }
+    class Holder { Ptr<Cell> p; }
+    Holder Make(I16 depth) {
+        if (depth > 0) { ret Make(depth - 1); }
+        Cell x = Init<Cell>(5);
+        Holder h = Init<Holder>();
+        h.p = x.Pointer();
+        ret h;
+    }
+    I16 Peek(Ptr<Cell> c) { ret c.v; }
+    I16 Clobber(I16 depth) {
+        if (depth > 0) { ret Clobber(depth - 1); }
+        Cell y = Init<Cell>(99);
+        Cell z = Init<Cell>(98);
+        ret Peek(y.Pointer()) + Peek(z.Pointer());
+    }
+    I16 main() {
+        Holder h = Make(1);
+        Clobber(1);
+        ret h.p.v;
+    }
+}

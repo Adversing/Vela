@@ -252,6 +252,8 @@ export class WorkspaceIndex {
       // the new snapshot so a closed file is never returned solely because it
       // survived the earlier stat.
       const importersOfLateRemovals = this.removeClosedFilesLostDuringIndex(errors);
+      // The pass's answers predate the removals: the importers look at the disk again.
+      this.passAnswers = { pathKinds: new Map(), importRoots: new Map() };
       this.analyzeAffectedFiles(importersOfLateRemovals, true);
       return { files: this.files.size, errors: [...errors] };
     } finally {

@@ -1,0 +1,9 @@
+module app {
+I16 freed = 0;
+class Res { I16 v; OnAlloc(I16 x) { v = x; } OnFree { freed = freed + 1; } }
+class Taker { U0 Take(Res r) { } }
+I16 main() { Taker a = Init<Taker>();
+Taker b = Init<Taker>();
+{a, b}.Take(Init<Res>(1));
+ret 0; }
+}

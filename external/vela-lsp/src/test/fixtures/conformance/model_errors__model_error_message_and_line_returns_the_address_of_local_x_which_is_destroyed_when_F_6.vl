@@ -1,0 +1,12 @@
+module app {
+class Cell { I16 v; OnAlloc(I16 x) { v = x; } }
+class Holder { Ptr<Cell> p; }
+class Wrap { Holder h; }
+class Ctor { Ptr<Cell> p; OnAlloc(Ptr<Cell> q) { p = q; } }
+Holder g = Init<Holder>();
+Ptr<Cell> F() { Cell x = Init<Cell>(1);
+Holder h = Init<Holder>();
+h.p = x.Pointer();
+ret h.p; }
+I16 main() { ret 0; }
+}

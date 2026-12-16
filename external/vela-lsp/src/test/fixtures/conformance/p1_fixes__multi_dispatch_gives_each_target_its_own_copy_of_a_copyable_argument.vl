@@ -1,0 +1,14 @@
+
+module app {
+    class Pt { I16 x; I16 y; OnAlloc(I16 a, I16 b) { x = a; y = b; } }
+    class Acc {
+        I16 sum;
+        U0 Add(Pt p) { sum = sum + p.x * 10 + p.y; p.x = 0; }
+    }
+    I16 main() {
+        Acc a = Init<Acc>();
+        Acc b = Init<Acc>();
+        {a, b}.Add(Init<Pt>(1, 2));
+        ret a.sum * 100 + b.sum;
+    }
+}

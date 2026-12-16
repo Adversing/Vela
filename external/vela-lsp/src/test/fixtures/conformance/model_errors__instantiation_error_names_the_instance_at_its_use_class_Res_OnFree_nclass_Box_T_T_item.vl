@@ -1,0 +1,11 @@
+module app {
+class Res { OnFree {} }
+class Box<T> { T item; }
+class Taker<T> { U0 Take(Box<T> r) { } }
+class Fwd<T> { Taker<T> a;
+Taker<T> b;
+U0 Send() { {a, b}.Take(Init<Box<T>>()); } }
+I16 main() { Fwd<Res> f = Init<Fwd<Res>>();
+f.Send();
+ret 0; }
+}

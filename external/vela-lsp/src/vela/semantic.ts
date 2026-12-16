@@ -2706,7 +2706,7 @@ class Analyzer {
         "assign to a variable, field, pointer dereference, or indexed pointer element");
     }
     const targetType = this.checkExpr(target, true);
-    if (target.kind === "FieldAccessExpr" && this.isTemporaryObject(target.obj)) {
+    if (target.kind === "FieldAccessExpr" && this.isTemporaryObject(this.objectRoot(target))) {
       throw semanticError("vela.sem.temporaryField", "cannot assign to a field of a temporary object", target.range, "store the object in a variable first");
     }
     if (stmt.op !== "=") {
@@ -2731,6 +2731,11 @@ class Analyzer {
       if (sym) this.localAddresses.set(sym, origin);
     } else if (!this.isLocalPlace(target)) {
       throw this.danglingError("stores", origin, stmt.value);
+    } else {
+      // The local whose memory receives the address now holds it: `h.p = x.Pointer();`.
+      const root = this.localRoot(target);
+      const holder = root === undefined ? undefined : this.scope.lookup(root);
+      if (holder) this.localAddresses.set(holder, origin);
     }
   }
 
@@ -2986,7 +2991,7 @@ class Analyzer {
           `cannot take address of local or parameter '${operand.name}'; only globals, fields, dereferences and indexed pointers are addressable`, expr.range);
       }
     } else if (!(operand.kind === "DerefExpr" || operand.kind === "FieldAccessExpr" || operand.kind === "IndexExpr")
-      || (operand.kind === "FieldAccessExpr" && this.isTemporaryObject(operand.obj))) {
+      || (operand.kind === "FieldAccessExpr" && this.isTemporaryObject(this.objectRoot(operand)))) {
       throw semanticError("vela.sem.addressOfExpression", "address-of requires an addressable expression", expr.range);
     }
     return { kind: "ptr", inner: unspelled(operandType) };
@@ -3125,6 +3130,15 @@ class Analyzer {
         expr.range, "a multi-dispatch call discards results, so its method shall return U0");
     }
     this.checkCallArguments(`${owner.name}.${expr.method}`, method.params.map((param) => param.name), signature.params, expr.args, expr.range, method);
+    // Each target owns the object it receives: only a copyable class can give one to each.
+    for (const arg of expr.args) {
+      const type = signature.params[this.paramIndexes.get(arg)!]!;
+      if (type.kind === "class" && this.isDestructible(type)) {
+        const name = typeToString(type);
+        throw semanticError("vela.sem.multiDispatchCopy", `cannot pass a ${name} object to several targets: ${name} is not copyable`, arg.value.range,
+          `pass a Ref<${name}> or a Ptr<${name}>, or call each target separately`);
+      }
+    }
     return U0;
   }
 
@@ -3598,7 +3612,12 @@ class Analyzer {
 
   // ----------------------------------------------------------- local addresses
 
-  /** The local variable whose memory `expr`, a Ptr or Ref, points into; undefined if it does not. */
+  /**
+   * The local variable whose memory `expr` points into; undefined if it does not.
+   *
+   * `expr` is a Ptr or Ref, or an object that holds one in a field: a local marked by an
+   * assignment to its fields, a field of such a local, or `Init<C>(...)` given such an argument.
+   */
   private localAddress(expr: ExprNode): string | undefined {
     if (expr.kind === "AddressOfExpr") {
       return this.localRoot(expr.operand);
@@ -3606,6 +3625,19 @@ class Analyzer {
     if (expr.kind === "IdentifierExpr" && expr.segments.length === 1) {
       const sym = this.scope.lookup(expr.name);
       return sym ? this.localAddresses.get(sym) : undefined;
+    }
+    if (expr.kind === "FieldAccessExpr" && expr.inferredType !== undefined
+      && (isObject(expr.inferredType) || expr.inferredType.kind === "ptr" || expr.inferredType.kind === "ref")) {
+      const root = this.objectRoot(expr);
+      return root.kind === "IdentifierExpr" ? this.localAddress(root) : undefined;
+    }
+    if (expr.kind === "CallExpr" && this.intrinsicCalls.get(expr) === INIT_KEY && expr.inferredType !== undefined && isObject(expr.inferredType)) {
+      for (const arg of expr.args) {
+        const origin = this.localAddress(arg.value);
+        if (origin !== undefined) {
+          return origin;
+        }
+      }
     }
     if (expr.kind === "BinaryExpr" && (expr.op === "+" || expr.op === "-")) {
       return this.localAddress(expr.left) ?? this.localAddress(expr.right);
@@ -3628,11 +3660,17 @@ class Analyzer {
     return (returnType?.kind === "ptr" || returnType?.kind === "ref") && containsSelf(returnType);
   }
 
-  /** The local variable or by-value parameter whose memory the place `place` is part of. */
-  private localRoot(place: ExprNode): string | undefined {
+  /** The object that holds the place `place` through by-value fields: `a` for `a.b.c`. */
+  private objectRoot(place: ExprNode): ExprNode {
     while (place.kind === "FieldAccessExpr" && place.obj.inferredType !== undefined && isObject(place.obj.inferredType)) {
       place = place.obj;
     }
+    return place;
+  }
+
+  /** The local variable or by-value parameter whose memory the place `place` is part of. */
+  private localRoot(place: ExprNode): string | undefined {
+    place = this.objectRoot(place);
     if (place.kind === "IdentifierExpr") {
       const kind = this.refKinds.get(place);
       return (kind === "local" || kind === "param") && place.inferredType !== undefined && isObject(place.inferredType) ? place.name : undefined;
@@ -3662,6 +3700,9 @@ class Analyzer {
 
   /** The class of the temporary whose memory `expr`, a Ptr or Ref, points into; undefined if it does not. */
   private temporaryAddress(expr: ExprNode): VelaType | undefined {
+    if (expr.kind === "AddressOfExpr") {
+      return this.temporaryRoot(expr.operand);
+    }
     if (expr.kind !== "MethodCallExpr" || !this.returnsSelfAddress(expr)) {
       return undefined;
     }
@@ -3669,11 +3710,22 @@ class Analyzer {
     if (receiver?.kind === "ptr" || receiver?.kind === "ref") {
       return this.temporaryAddress(expr.obj);
     }
-    let root = expr.obj;
-    while (root.kind === "FieldAccessExpr" && root.obj.inferredType !== undefined && isObject(root.obj.inferredType)) {
-      root = root.obj;
+    return this.temporaryRoot(expr.obj);
+  }
+
+  /** The class of the temporary whose memory the place `place` is part of, as `localRoot` finds a local. */
+  private temporaryRoot(place: ExprNode): VelaType | undefined {
+    place = this.objectRoot(place);
+    if (this.isTemporaryObject(place)) {
+      return place.inferredType;
     }
-    return this.isTemporaryObject(root) ? root.inferredType : undefined;
+    if (place.kind === "FieldAccessExpr" || place.kind === "IndexExpr") {
+      return this.temporaryAddress(place.obj);
+    }
+    if (place.kind === "DerefExpr") {
+      return this.temporaryAddress(place.operand);
+    }
+    return undefined;
   }
 
   /** The address of a temporary is only an argument or a receiver within its statement. */

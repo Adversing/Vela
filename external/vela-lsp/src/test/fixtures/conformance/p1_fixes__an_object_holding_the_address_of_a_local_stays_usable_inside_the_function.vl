@@ -1,0 +1,22 @@
+
+module app {
+    class Cell { I16 v; OnAlloc(I16 x) { v = x; } }
+    class Holder { Ptr<Cell> p; }
+    I16 Read(Holder h) { ret h.p.v; }
+    Holder FromHeap() {
+        Holder h = Init<Holder>();
+        h.p = Init<Ptr<Cell>>(7);
+        ret h;
+    }
+    I16 main() {
+        Cell x = Init<Cell>(5);
+        Holder h = Init<Holder>();
+        h.p = x.Pointer();
+        Holder copy = h;
+        I16 result = Read(h) * 100 + copy.p.v * 10;
+        Holder heap = FromHeap();
+        result = result + heap.p.v;
+        Free(heap.p);
+        ret result;
+    }
+}

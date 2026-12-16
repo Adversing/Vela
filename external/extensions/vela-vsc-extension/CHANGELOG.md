@@ -66,3 +66,19 @@
 - Fix: storing, returning or freeing the address of a temporary, as in
   `Ref<Array<I16>> r = Init<Array<I16>>(4).Reference();`, is a compile error in
   the compiler and the server alike.
+- Fix: `Init<Ptr<T>>(...)` on an exhausted heap returns null without building
+  anything: no write at address 0, `OnAlloc` does not run, and an object passed
+  to it by value is destroyed once.
+- Fix: a multi-dispatch argument of a class that is not copyable, as in
+  `{a, b}.Take(Init<Res>())`, is a compile error instead of an object freed
+  once per target.
+- Fix: returning, or storing outside the local variables, an object that holds
+  the address of a local (`h.p = x.Pointer(); ret h;`) is a compile error in
+  the compiler and the server alike.
+- Fix: functions whose frame is larger than 4095 bytes assemble and run.
+- Fix: the address of a temporary is rejected also through `&`
+  (`&MakePair().c.v`), a field reached by a `Ptr` or a `Ref`
+  (`&MakePair().Pointer().c.v`) and the assignment of a temporary's nested
+  field (`MakePair().c.v = 1;`).
+- Fix: a folder removed while the workspace is indexed gives its importers the
+  compiler's `undefined module or folder` error.

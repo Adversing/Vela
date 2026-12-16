@@ -242,6 +242,20 @@ reserve spill slots and frame objects
 ```
 
 Object locals and temporaries live in the frame at fixed offsets from `R11`.
+Each one has its own slot for the whole function; slots are not reused.
+
+A frame may exceed the 12-bit immediate range of 4095 bytes. A frame size or
+an `R11` offset up to 4095 is encoded as an immediate. A larger value is
+loaded with a wide load (`MOV Rd, =value`) first:
+
+- the prologue loads the size into `R12`, the scratch register, which holds
+  nothing on entry, then runs `SUB SP, SP, R12`; `R0` to `R3` keep the
+  arguments;
+- the address of a frame slot, a spill slot or a stack argument loads the
+  offset into the register that receives the address, then subtracts it
+  from `R11` (or adds it), so no other register is used.
+
+The epilogue restores `SP` from `R11` and does not depend on the frame size.
 Leaf functions with no spills, no frame objects and no callee-saved register
 use may omit the frame. A function whose inline assembly contains `BL` is not
 a leaf, and the values it keeps across that block are given callee-saved

@@ -2053,7 +2053,7 @@ class TypeChecker:
                 hint="assign to a variable, field, pointer dereference, or indexed pointer element",
             )
         target_ty = self._check_expr(target)
-        if isinstance(target, FieldAccessExpr) and self._is_temporary_object(target.obj):
+        if isinstance(target, FieldAccessExpr) and self._is_temporary_object(self._object_root(target)):
             raise SemanticError(
                 "cannot assign to a field of a temporary object",
                 getattr(target, "location", None),
@@ -2085,6 +2085,11 @@ class TypeChecker:
             self._local_addresses[id(symbol)] = origin
         elif not self._is_local_place(target):
             raise self._dangling_error("stores", origin, stmt.value)
+        else:
+            # The local whose memory receives the address now holds it: `h.p = x.Pointer();`.
+            holder = self.scopes.current.lookup(self._local_root(target))
+            if holder is not None:
+                self._local_addresses[id(holder)] = origin
 
     def _check_return(self, stmt: ReturnStmt) -> None:
         fn = self._current_func
@@ -2415,7 +2420,7 @@ class TypeChecker:
                     expr.location,
                 )
         elif not isinstance(operand, (DerefExpr, FieldAccessExpr, IndexExpr)) or (
-                isinstance(operand, FieldAccessExpr) and self._is_temporary_object(operand.obj)):
+                isinstance(operand, FieldAccessExpr) and self._is_temporary_object(self._object_root(operand))):
             raise SemanticError("address-of requires an addressable expression", expr.location)
         return PtrType_(inner=unspelled(ot))
 
@@ -2551,6 +2556,16 @@ class TypeChecker:
             )
         self._check_call_arguments(f"{owner}.{expr.method}", [p.name for p in method.params], params,
                                    expr.args, expr)
+        # Each target owns the object it receives: only a copyable class can give one to each.
+        for arg in expr.args:
+            ty = params[arg.param_index]
+            if isinstance(ty, ClassType) and self.is_destructible(ty):
+                raise SemanticError(
+                    f"cannot pass a {ty} object to several targets: {ty} is not copyable",
+                    getattr(arg.value, "location", None),
+                    span=self._expr_span(arg.value),
+                    hint=f"pass a Ref<{ty}> or a Ptr<{ty}>, or call each target separately",
+                )
         expr.owner_key = owner.name
         return U0
 
@@ -2993,12 +3008,23 @@ class TypeChecker:
     # --------------------------------------------------------- local addresses
 
     def _local_address(self, expr: Expr | None) -> str | None:
-        """The local variable whose memory ``expr``, a Ptr or Ref, points into; None if it does not."""
+        """The local variable whose memory ``expr`` points into; None if it does not.
+
+        ``expr`` is a Ptr or Ref, or an object that holds one in a field: a local
+        marked by an assignment to its fields, a field of such a local, or
+        `Init<C>(...)` given such an argument.
+        """
         if isinstance(expr, AddressOfExpr):
             return self._local_root(expr.operand)
         if isinstance(expr, IdentifierExpr) and "::" not in expr.name:
             symbol = self.scopes.current.lookup(expr.name)
             return self._local_addresses.get(id(symbol)) if symbol is not None else None
+        if isinstance(expr, FieldAccessExpr) and (
+                is_object(expr.inferred_type) or isinstance(expr.inferred_type, (PtrType_, RefType))):
+            root = self._object_root(expr)
+            return self._local_address(root) if isinstance(root, IdentifierExpr) else None
+        if isinstance(expr, CallExpr) and expr.intrinsic == INIT_KEY and is_object(expr.inferred_type):
+            return next((origin for arg in expr.args if (origin := self._local_address(arg.value))), None)
         if isinstance(expr, BinaryExpr) and expr.op in {"+", "-"}:
             return self._local_address(expr.left) or self._local_address(expr.right)
         if isinstance(expr, MethodCallExpr) and self._returns_self_address(expr):
@@ -3014,10 +3040,16 @@ class TypeChecker:
         ret = method.resolved_return if method is not None else None
         return isinstance(ret, (PtrType_, RefType)) and contains_self(ret)
 
-    def _local_root(self, place: Expr | None) -> str | None:
-        """The local variable or by-value parameter whose memory the place ``place`` is part of."""
+    @staticmethod
+    def _object_root(place: Expr | None) -> Expr | None:
+        """The object that holds the place ``place`` through by-value fields: `a` for `a.b.c`."""
         while isinstance(place, FieldAccessExpr) and is_object(place.obj.inferred_type):
             place = place.obj
+        return place
+
+    def _local_root(self, place: Expr | None) -> str | None:
+        """The local variable or by-value parameter whose memory the place ``place`` is part of."""
+        place = self._object_root(place)
         if isinstance(place, IdentifierExpr):
             local = place.ref_kind in {"local", "param"} and is_object(place.inferred_type)
             return place.name if local else None
@@ -3045,14 +3077,24 @@ class TypeChecker:
 
     def _temporary_address(self, expr: Expr | None) -> VelaType | None:
         """The class of the temporary whose memory ``expr``, a Ptr or Ref, points into; None if it does not."""
+        if isinstance(expr, AddressOfExpr):
+            return self._temporary_root(expr.operand)
         if not (isinstance(expr, MethodCallExpr) and self._returns_self_address(expr)):
             return None
         if isinstance(expr.obj.inferred_type, (PtrType_, RefType)):
             return self._temporary_address(expr.obj)
-        root = expr.obj
-        while isinstance(root, FieldAccessExpr) and is_object(root.obj.inferred_type):
-            root = root.obj
-        return root.inferred_type if self._is_temporary_object(root) else None
+        return self._temporary_root(expr.obj)
+
+    def _temporary_root(self, place: Expr | None) -> VelaType | None:
+        """The class of the temporary whose memory the place ``place`` is part of, as `_local_root` finds a local."""
+        place = self._object_root(place)
+        if self._is_temporary_object(place):
+            return place.inferred_type
+        if isinstance(place, (FieldAccessExpr, IndexExpr)):
+            return self._temporary_address(place.obj)
+        if isinstance(place, DerefExpr):
+            return self._temporary_address(place.operand)
+        return None
 
     def _reject_temporary_address(self, verb: str, expr: Expr | None) -> None:
         """The address of a temporary is only an argument or a receiver within its statement."""

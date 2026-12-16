@@ -33,6 +33,22 @@ TEMPORARIES = (
     "Ptr<Cell> g = null;\n"
 )
 
+# The declarations of the cases of objects holding a local address: lines 2-6.
+HOLDERS = (
+    "class Cell { I16 v; OnAlloc(I16 x) { v = x; } }\n"
+    "class Holder { Ptr<Cell> p; }\n"
+    "class Wrap { Holder h; }\n"
+    "class Ctor { Ptr<Cell> p; OnAlloc(Ptr<Cell> q) { p = q; } }\n"
+    "Holder g = Init<Holder>();\n"
+)
+
+# The declarations of the multi-dispatch cases: lines 2-4.
+TAKERS = (
+    "I16 freed = 0;\n"
+    "class Res { I16 v; OnAlloc(I16 x) { v = x; } OnFree { freed = freed + 1; } }\n"
+    "class Taker { U0 Take(Res r) { } }\n"
+)
+
 CASES = [
     # §3.1 prelude
     ("primitive Foo;\nI16 main() { ret 0; }",
@@ -106,6 +122,42 @@ CASES = [
      "stores the address of a temporary Pair, which is destroyed at the end of the statement", 7),
     (TEMPORARIES + "I16 main() { Ref<Cell> r = Make().Reference();\nret 0; }",
      "stores the address of a temporary Cell, which is destroyed at the end of the statement", 7),
+    # P1.6 the whole path to a temporary
+    (TEMPORARIES + "I16 main() { Ptr<Cell> p = MakePair().Pointer().c.Pointer();\nret 0; }",
+     "stores the address of a temporary Pair, which is destroyed at the end of the statement", 7),
+    (TEMPORARIES + "I16 main() { Ptr<I16> p = &MakePair().c.v;\nret 0; }",
+     "address-of requires an addressable expression", 7),
+    (TEMPORARIES + "I16 main() { MakePair().c.v = 1;\nret 0; }",
+     "cannot assign to a field of a temporary object", 7),
+    (TEMPORARIES + "I16 main() { Ptr<I16> p = &MakePair().Pointer().c.v;\nret 0; }",
+     "stores the address of a temporary Pair, which is destroyed at the end of the statement", 7),
+    # P1.3 objects that hold the address of a local
+    (HOLDERS + "Holder F() { Cell x = Init<Cell>(1);\nHolder h = Init<Holder>();\nh.p = x.Pointer();\nret h; }\n"
+     "I16 main() { ret 0; }",
+     "returns the address of local 'x', which is destroyed when F returns", 10),
+    (HOLDERS + "Ctor F() { Cell x = Init<Cell>(1);\nCtor c = Init<Ctor>(x.Pointer());\nret c; }\nI16 main() { ret 0; }",
+     "returns the address of local 'x', which is destroyed when F returns", 9),
+    (HOLDERS + "Ctor F() { Cell x = Init<Cell>(1);\nret Init<Ctor>(x.Pointer()); }\nI16 main() { ret 0; }",
+     "returns the address of local 'x', which is destroyed when F returns", 8),
+    (HOLDERS + "I16 main() { Cell x = Init<Cell>(1);\nHolder h = Init<Holder>();\nh.p = x.Pointer();\ng = h;\nret 0; }",
+     "stores the address of local 'x', which is destroyed when main returns", 10),
+    (HOLDERS + "Wrap F() { Cell x = Init<Cell>(1);\nWrap w = Init<Wrap>();\nw.h.p = x.Pointer();\nret w; }\n"
+     "I16 main() { ret 0; }",
+     "returns the address of local 'x', which is destroyed when F returns", 10),
+    (HOLDERS + "Holder F() { Cell x = Init<Cell>(1);\nHolder h = Init<Holder>();\nh.p = x.Pointer();\nHolder k = h;\n"
+     "ret k; }\nI16 main() { ret 0; }",
+     "returns the address of local 'x', which is destroyed when F returns", 11),
+    (HOLDERS + "Ptr<Cell> F() { Cell x = Init<Cell>(1);\nHolder h = Init<Holder>();\nh.p = x.Pointer();\nret h.p; }\n"
+     "I16 main() { ret 0; }",
+     "returns the address of local 'x', which is destroyed when F returns", 10),
+    (HOLDERS + "Ptr<Cell> F() { Cell x = Init<Cell>(1);\nHolder h = Init<Holder>();\nh.p = x.Pointer();\n"
+     "Ptr<Cell> q = h.p;\nret q; }\nI16 main() { ret 0; }",
+     "returns the address of local 'x', which is destroyed when F returns", 11),
+    # P1.2 a multi-dispatch argument that is not copyable
+    (TAKERS + "I16 main() { Taker a = Init<Taker>();\nTaker b = Init<Taker>();\n{a, b}.Take(Init<Res>(1));\nret 0; }",
+     "cannot pass a Res object to several targets: Res is not copyable", 7),
+    (TAKERS + "I16 main() { Taker a = Init<Taker>();\n{a}.Take(Init<Res>(1));\nret 0; }",
+     "cannot pass a Res object to several targets: Res is not copyable", 6),
     # §3.2 static members
     ("class P { I16 x; [[static]] I16 Get() { ret self.x; } }\nI16 main() { ret 0; }",
      "'self' is not available in a static method", 2),
@@ -187,6 +239,11 @@ def test_model_error_message_and_line(body, message, line):
     ("I16 main() { I16 x = 1;\nPtr<I16> p = x.Pointer();\nret 0; }", "take its address with &x"),
     ("I16 main() { I16 x = 1;\nB8 b = Cast<B8>(x);\nret 0; }", "compare instead: x != 0"),
     ("I16 main() { I16 x = 1;\nif (x) { ret 1; }\nret 0; }", "compare the value, as in x != 0"),
+    (TAKERS + "I16 main() { Taker a = Init<Taker>();\n{a}.Take(Init<Res>(1));\nret 0; }",
+     "pass a Ref<Res> or a Ptr<Res>, or call each target separately"),
+    (HOLDERS + "Holder F() { Cell x = Init<Cell>(1);\nHolder h = Init<Holder>();\nh.p = x.Pointer();\nret h; }\n"
+     "I16 main() { ret 0; }",
+     "keep objects that must outlive the call on the heap, as with Init<Ptr<T>>(...)"),
     ("class P { I16 x; }\nT Pick<T>(B8 f, T a, T b) { ret a; }\nI16 main() { P p = Init<P>();\nI16 n = 1;\nP v = Pick(true, n, p);\nret 0; }",
      "write the type arguments, as in Pick<I16>(...)"),
 ])
@@ -201,6 +258,11 @@ def test_model_error_hint(body, hint):
      "Array<Res> cannot be instantiated: Array.Get copies a T and Res is not copyable; use Array<Ptr<Res>>", 4),
     ("class Box<T> { T v;\nRef<T> Get() { ret Cast<Ref<T>>(Cast<I16>(self)); } }\nI16 main() { Box<I16> b;\nret 0; }",
      "Box<I16> cannot be instantiated: 'I16' does not satisfy the bound Storeable of T in Ref", 4),
+    # A generic method forwards an object of its type argument to several targets.
+    ("class Res { OnFree {} }\nclass Box<T> { T item; }\nclass Taker<T> { U0 Take(Box<T> r) { } }\n"
+     "class Fwd<T> { Taker<T> a;\nTaker<T> b;\nU0 Send() { {a, b}.Take(Init<Box<T>>()); } }\n"
+     "I16 main() { Fwd<Res> f = Init<Fwd<Res>>();\nf.Send();\nret 0; }",
+     "Fwd<Res> cannot be instantiated: cannot pass a Box<Res> object to several targets: Box<Res> is not copyable", 8),
 ])
 def test_instantiation_error_names_the_instance_at_its_use(body, message, line):
     error = failure(body)

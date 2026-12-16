@@ -50,7 +50,9 @@ module prelude {
     Builds an object of class T with the arguments of its effective `OnAlloc`.
 
     `Init<T>(...)` constructs an object by value; `Init<Ptr<T>>(...)` allocates
-    it on the heap and returns the pointer.
+    it on the heap and returns the pointer. When the heap is exhausted,
+    `Init<Ptr<T>>(...)` returns null: the object is not built and `OnAlloc`
+    does not run.
     */
     [[intrinsic, visible]] T Init<T : Storeable>(...);
 

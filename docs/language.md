@@ -1090,10 +1090,53 @@ It is a compile-time error when a local address:
 Passing a local address as an argument is allowed. The limits of this check
 are listed in section 17.
 
+A local object, or a by-value parameter, **holds a local address** when:
+
+- a local address is assigned to one of its fields, at any depth:
+  `h.p = x.Pointer();`, `w.h.p = x.Pointer();`;
+- it is initialized with `Init<C>(...)` by value and an argument is a local
+  address, or an object that holds one: `Holder h = Init<Holder>(x.Pointer());`;
+- it is initialized or assigned from an object that holds one:
+  `Holder k = h;`.
+
+The temporary built by `Init<C>(...)` with such an argument holds one too.
+Such an object, or any field of it that is an object, a `Ptr` or a `Ref`
+(`ret h.p;`), is subject to the same errors as the local address it holds:
+returning it is
+`returns the address of local 'x', which is destroyed when F returns`, and
+storing it outside the local variables is
+`stores the address of local 'x', which is destroyed when F returns`.
+Passing it by value as an argument is allowed.
+
+```vl
+module app {
+    class Cell { I16 v; OnAlloc(I16 x) { v = x; } }
+    class Holder { Ptr<Cell> p; }
+
+    I16 Read(Holder h) { ret h.p.v; }
+
+    I16 Use() {
+        Cell x = Init<Cell>(5);
+        Holder h = Init<Holder>();
+        h.p = x.Pointer();
+        // Allowed: the frame of Use still exists during the call.
+        // In a function that returns a Holder, `ret h;` is the error
+        // "returns the address of local 'x', which is destroyed when Use returns".
+        ret Read(h);
+    }
+
+    I16 main() { ret Use(); }
+}
+```
+
 The **address of a temporary** is the result of a method that returns
 `Ptr<Self>` or `Ref<Self>`, such as `Pointer()` and `Reference()`, called on a
 temporary object (the object result of a function, of a method or of
-`Init<C>`) or on a field, at any depth, of one. The temporary is destroyed at
+`Init<C>`) or on a field, at any depth, of one. The path from the address to
+the temporary is followed whole: through a field, a `p[i]` or a `*p` reached
+by a `Ptr` or a `Ref`, it continues into the address that `Ptr` or `Ref`
+holds. So `MakePair().Pointer().c.Pointer()` and `&MakePair().Pointer().c.v`
+are addresses of a temporary `Pair`. The temporary is destroyed at
 the end of its statement, so its address is usable only within that
 statement: as an argument of a call, as in `Use(Make().Pointer())`, or as the
 receiver of `.field` or `.Method()`, as in `Make().Pointer().v`. With `C` the
@@ -1111,6 +1154,11 @@ The hint is `bind the object to a local first, or build it on the heap with
 Init<Ptr<C>>(...)`. An address taken through a receiver that is already a
 pointer is not the address of a temporary: with `Ptr<Cell> Heap()`,
 `Ptr<Cell> h = Heap().Pointer();` is valid.
+
+A field of a temporary object, at any depth through its by-value fields, is
+not addressable and cannot be assigned: `&Make().v` and `&MakePair().c.v` are
+`address-of requires an addressable expression`, and `MakePair().c.v = 1;` is
+`cannot assign to a field of a temporary object`.
 
 ### Autoboxing
 
@@ -1182,7 +1230,10 @@ class (section 12).
   `Point p = Init<Point>(...)` the object is built directly in `p`; elsewhere
   it is a temporary.
 - `Init<Ptr<Point>>(...)` allocates the object on the heap, builds it and
-  returns a `Ptr<Point>`.
+  returns a `Ptr<Point>`. When the heap is exhausted it returns null: the
+  object is not built and `OnAlloc` does not run. The arguments are still
+  evaluated, and a by-value object argument that `OnAlloc` would have owned
+  is destroyed once, as if `OnAlloc` had run.
 - Any other type argument is
   `Init creates objects of a class; 'I16' is not a class`, with the actual
   type: `Init<I16>`, `Init<Ptr<I16>>`, `Init<Shape>` and `Init<Ref<P>>` are
@@ -1664,6 +1715,15 @@ siblings whose common ancestor lacks the method.
 The method, as declared in the common ancestor, shall return `U0`. The
 arguments are checked once against its parameter list.
 
+Each target receives its own copy of a by-value object argument, and the
+method it runs owns that copy. So an argument for a by-value parameter whose
+class is not copyable is an error, whatever the number of targets:
+`{a, b}.Take(Init<Res>(1))` is
+`cannot pass a Res object to several targets: Res is not copyable`, with the
+hint `pass a Ref<Res> or a Ptr<Res>, or call each target separately`. In a
+generic body whose parameter class depends on a type argument it is an
+error of the instance, like the other copy errors (section 12).
+
 ### Semantics
 
 Arguments are evaluated once, before the targets. Then, for each target from
@@ -1789,7 +1849,10 @@ module app {
   return type: never a field, a global or a type argument.
 - The dangling-pointer check (§10) does not follow an address through
   function calls (except the methods that return `Ptr<Self>` or `Ref<Self>`),
-  `Cast`, `Ptr<U0>` or inline assembly.
+  `Cast`, `Ptr<U0>` or inline assembly. For an object that holds a local
+  address it does not follow an object returned by a function, an address
+  that a method stores, as in `h.SetP(x.Pointer())`, nor an address passed
+  to `Init<Ptr<C>>(...)`.
 - `Malloc` memory is not initialized, so an object that is not copyable
   cannot be assigned into it; build such objects with `Init<Ptr<T>>`.
 - Indexing with `p[i]`, `i != 0`, a `Ptr<Base>` that points to `Derived`

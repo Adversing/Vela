@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from src.ir.instructions import IROp, IRInstr
 from src.codegen.register_allocator import RegisterAllocator
-from src.codegen.calling_convention import emit_prologue, emit_epilogue, ARG_REGS
+from src.codegen.calling_convention import emit_prologue, emit_epilogue, ARG_REGS, MAX_IMMEDIATE
 from src.codegen.memory_layout import MemoryLayout
 from src.codegen.runtime import emit_runtime
 from src.codegen.cpu_target import (
@@ -409,15 +409,26 @@ class AsmEmitter:
     def _is_physical_reg(self, value: str | None) -> bool:
         return bool(value and value.startswith("R") and value[1:].isdigit())
 
+    @staticmethod
+    def _frame_address(lines: list[str], dest: str, op: str, offset: int) -> None:
+        """``dest`` = R11 ``op`` ``offset``, using no register but ``dest``.
+
+        An offset above the 12-bit immediate is loaded into ``dest`` by a wide load first.
+        """
+        if offset > MAX_IMMEDIATE:
+            lines.append(f"    MOV {dest}, ={offset}")
+            lines.append(f"    {op} {dest}, R11, {dest}")
+            return
+        lines.append(f"    MOV {dest}, R11")
+        if offset:
+            lines.append(f"    {op} {dest}, {dest}, V{offset}")
+
     def _spill_address_offset(self, allocator: RegisterAllocator, vreg: str) -> int:
         return len(allocator.callee_saved_used) * 2 + allocator.spills[vreg]
 
     def _load_spill(self, lines: list[str], allocator: RegisterAllocator,
                     vreg: str, scratch: str) -> str:
-        offset = self._spill_address_offset(allocator, vreg)
-        lines.append(f"    MOV {scratch}, R11")
-        if offset:
-            lines.append(f"    SUB {scratch}, {scratch}, V{offset}")
+        self._frame_address(lines, scratch, "SUB", self._spill_address_offset(allocator, vreg))
         lines.append(f"    MOVM {scratch}, [{scratch}]")
         self._separate_self_addressed_load(lines, scratch)
         return scratch
@@ -430,10 +441,7 @@ class AsmEmitter:
     def _store_spill(self, lines: list[str], allocator: RegisterAllocator,
                      vreg: str, value_reg: str) -> None:
         addr_scratch = "R10" if value_reg != "R10" else "R12"
-        offset = self._spill_address_offset(allocator, vreg)
-        lines.append(f"    MOV {addr_scratch}, R11")
-        if offset:
-            lines.append(f"    SUB {addr_scratch}, {addr_scratch}, V{offset}")
+        self._frame_address(lines, addr_scratch, "SUB", self._spill_address_offset(allocator, vreg))
         lines.append(f"    SAVEM {value_reg}, [{addr_scratch}]")
 
     def _read_reg(self, lines: list[str], vreg: str | None,
@@ -447,9 +455,7 @@ class AsmEmitter:
             idx = int(vreg[5:])
             if idx < 4:
                 return ARG_REGS[idx]
-            offset = 4 + (idx - 4) * 2
-            lines.append(f"    MOV {scratch}, R11")
-            lines.append(f"    ADD {scratch}, {scratch}, V{offset}")
+            self._frame_address(lines, scratch, "ADD", 4 + (idx - 4) * 2)
             lines.append(f"    MOVM {scratch}, [{scratch}]")
             self._separate_self_addressed_load(lines, scratch)
             return scratch
@@ -599,8 +605,7 @@ class AsmEmitter:
             d = dreg(instr.dest)
             offset = (len(allocator.callee_saved_used) * 2 + allocator.spill_size
                       + self._frame_slots[id(instr)])
-            lines.append(f"    MOV {d}, R11")
-            lines.append(f"    SUB {d}, {d}, V{offset}")
+            self._frame_address(lines, d, "SUB", offset)
             store(instr.dest, d)
 
         elif op == IROp.LOAD_GLOBAL_ADDR:

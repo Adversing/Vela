@@ -6,6 +6,8 @@ FP_REG = "R11"
 SCRATCH_REG = "R12"
 SP_REG = "SP"
 LR_REG = "R14"
+# The largest immediate an Operand2 encodes (12 bits); a larger value needs a wide load.
+MAX_IMMEDIATE = 4095
 
 
 def emit_prologue(callee_saved_used: set[str], local_size: int, is_leaf: bool) -> list[str]:
@@ -28,8 +30,11 @@ def emit_prologue(callee_saved_used: set[str], local_size: int, is_leaf: bool) -
         lines.append(f"    SUB SP, SP, V2")
         lines.append(f"    SAVEM {reg}, [SP]")
 
-    # allocate locals
-    if local_size > 0:
+    # allocate locals: R12 is scratch, free on entry (R0-R3 hold the arguments)
+    if local_size > MAX_IMMEDIATE:
+        lines.append(f"    MOV R12, ={local_size}")
+        lines.append("    SUB SP, SP, R12")
+    elif local_size > 0:
         lines.append(f"    SUB SP, SP, V{local_size}")
 
     return lines

@@ -1016,12 +1016,27 @@ class IRBuilder:
         params = self._tc.signature(owner.on_alloc)[1] if owner is not None else []
         # The arguments are complete before the object's memory changes.
         values = self._build_args(expr.args, params)
-        if isinstance(ty, PtrType_):
-            addr = self._tmp()
-            self._call("__malloc", [self._const(self._size(ct))], addr)
-        else:
+        if not isinstance(ty, PtrType_):
             addr = dest if dest is not None else self._temp(ct)
+            self._construct_at(ct, addr, values)
+            return addr
+        addr = self._tmp()
+        self._call("__malloc", [self._const(self._size(ct))], addr)
+        # An exhausted heap gives null: nothing is built, and the arguments OnAlloc would own are destroyed here.
+        owned = [(value, param) for value, param in zip(values, map(self._concrete, params))
+                 if self._tc.is_destructible(param)]
+        uid = self._next_uid()
+        end_label = f"__init_end_{uid}"
+        null_label = f"__init_null_{uid}" if owned else end_label
+        self._emit(IRInstr(op=IROp.CMP, src1=addr, src2=self._const(0)))
+        self._emit(IRInstr(op=IROp.BRANCH_EQ, label=null_label))
         self._construct_at(ct, addr, values)
+        if owned:
+            self._emit(IRInstr(op=IROp.BRANCH, label=end_label))
+            self._emit(IRInstr(op=IROp.LABEL, label=null_label))
+            for value, param in owned:
+                self._destroy(value, param)
+        self._emit(IRInstr(op=IROp.LABEL, label=end_label))
         return addr
 
     def _build_free(self, pointer: str, pointee: VelaType) -> None:
